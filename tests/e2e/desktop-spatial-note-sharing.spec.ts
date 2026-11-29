@@ -468,10 +468,24 @@ for (const touch of [false, true])
             await pin.evaluate(node => node.addEventListener('click', e => e.stopImmediatePropagation(), { capture: true, once: true }));
           }
           await pin.tap();
-          await expect(reading).toBeFocused();
+          const pinCard = other.getByRole('region', { name: '選んだピンの記録', ...exact });
+          await expect(readingCanvas).toBeVisible();
+          await expect(pinCard).toBeVisible();
+          await expect(pinCard).toContainText(sharedBody);
+          await expect(other.locator('.lv-mobile-pin-callout > .lv-caption-window-line')).toBeVisible();
+          await expect(pinCard.locator('img')).toHaveCount(0);
+          const cardLayout = await pinCard.evaluate(node => {
+            const body = node.querySelector('p:not(.lv-mobile-pin-status)')!, action = node.querySelector('div > button:last-child')!;
+            return { bodyScrolls: body.scrollHeight > body.clientHeight,
+              actionVisible: action.getBoundingClientRect().bottom <= node.getBoundingClientRect().bottom };
+          });
+          expect(cardLayout).toEqual({ bodyScrolls: true, actionVisible: true });
           await expect(other.locator('.lv-caption-window')).toHaveCount(0);
+          await pinCard.getByRole('button', { name: '記録を開く', ...exact }).tap();
+          await expect(reading).toBeFocused();
         } else await other.locator('.lv-caption-select').filter({ hasText: '塗装の確認' }).click();
-        await expect(other.getByText(sharedBody, exact).first()).toBeVisible();
+        await expect(touch ? other.getByRole('region', { name: '記録の詳細', ...exact }).getByText(sharedBody, exact)
+          : other.getByText(sharedBody, exact).first()).toBeVisible();
         const selectedPin = other.locator('.lv-development-pin[aria-current="true"]');
         await expect(selectedPin).toBeVisible();
         await expect(selectedPin).toHaveAccessibleName(sharedTitle);
@@ -495,7 +509,11 @@ for (const touch of [false, true])
           const box = node.getBoundingClientRect();
           return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === node;
         })).toBe(true);
-        if (touch) await selectedPin.tap(); else await selectedPin.click();
+        if (touch) {
+          await selectedPin.tap();
+          await expect(other.getByRole('region', { name: '選んだピンの記録', ...exact })).toBeVisible();
+          await other.getByRole('region', { name: '選んだピンの記録', ...exact }).getByRole('button', { name: '記録を開く', ...exact }).tap();
+        } else await selectedPin.click();
         await photoArea.getByRole('button', { name: '画像を表示', ...exact }).click();
         await other.getByRole('dialog', { name: 'メディアビューア', ...exact }).getByRole('button', { name: '閉じる', ...exact }).click();
         await expect(photoArea.getByRole('button', { name: '画像を表示', ...exact })).toBeFocused();
@@ -540,6 +558,8 @@ for (const touch of [false, true])
           await expect(back).toBeEnabled();
           await back.press('Enter');
           await expect(receivingProjection).toHaveValue('orthographic');
+          await expect(other.getByRole('region', { name: '選んだピンの記録', ...exact })).toBeVisible();
+          await other.getByRole('region', { name: '選んだピンの記録', ...exact }).getByRole('button', { name: '記録を開く', ...exact }).tap();
           await photo.scrollIntoViewIfNeeded();
           await expect(returnTo3D).toBeInViewport();
           await returnTo3D.tap();

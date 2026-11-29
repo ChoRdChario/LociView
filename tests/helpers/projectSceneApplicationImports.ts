@@ -363,6 +363,7 @@ export const projectSceneApplicationImports:Readonly<Record<string,readonly stri
     "../ui/projectScene/captionListControls",
     "../ui/projectScene/captionListState",
     "../ui/projectScene/captionWindowControls",
+    "../ui/projectScene/mobilePinCallout",
     "../ui/projectScene/captionWindowState",
     "../ui/projectScene/mediaPreview",
     "../ui/projectScene/mediaPreviewResources",

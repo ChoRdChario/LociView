@@ -43,6 +43,7 @@ test('image details, Scene keyboard focus and dismissible header sheets retain P
     for (const axis of ['X', 'Y', 'Z']) await page.getByRole('region', { name: '位置の調整', exact: true }).getByLabel('位置 ' + axis, { exact: true }).fill(axis === 'Y' ? '.5' : '0');
     await page.getByRole('button', { name: 'ここに記録を作る', exact: true }).click(); await ready('ピンの位置を確定しました。');
     const detail = page.getByRole('region', { name: '記録の詳細', exact: true }); await detail.getByLabel('タイトル', { exact: true }).fill('細部の記録'); await finishCaptionEditing(page, {}, 15000);
+    await detail.getByLabel('本文', { exact: true }).fill('模型のこの部分に残した記録です。'); await finishCaptionEditing(page, {}, 15000);
     const choose = page.waitForEvent('filechooser'); await page.getByLabel('メディアを追加', { exact: true }).click(); await (await choose).setFiles({ name: '細部の写真.png', mimeType: 'image/png', buffer: png }); await finishCaptionEditing(page, {}, 15000);
     const notice=page.locator('main.lv-project-workspace > header > .lv-operation-status'),help = page.locator('details[aria-label="ヘルプ"]'), helpSummary = help.locator(':scope > summary');
     await expect(notice).toBeEmpty();await expect(detail.locator('[data-save-state]')).toHaveAttribute('data-save-state','saved');await helpSummary.click();
@@ -112,8 +113,34 @@ test('image details, Scene keyboard focus and dismissible header sheets retain P
     await expect(phone.getByRole('button', { name: '3D', exact: true })).toBeEnabled({ timeout: 90_000 }); await phone.getByRole('button', { name: '3D', exact: true }).tap();
     const phoneCanvas = phone.getByLabel('3Dモデルの表示', { exact: true }), pin = phone.locator('.lv-project-marker').first();
     await expect(phoneCanvas).toHaveAttribute('aria-busy', 'false', { timeout: 90_000 }); await expect(pin).toBeVisible(); await pin.tap();
+    const pinCard = phone.getByRole('region', { name: '選んだピンの記録', exact: true });
+    await expect(phoneCanvas).toBeVisible(); await expect(pinCard).toBeVisible();
+    await expect(pinCard.getByRole('heading')).toBeVisible();
+    await expect(pinCard).toContainText('模型のこの部分に残した記録です。');
+    await expect(phone.locator('.lv-mobile-pin-callout > .lv-caption-window-line')).toBeVisible();
+    await expect(pinCard.locator('img')).toHaveCount(0);
+    await phone.screenshot({ path: info.outputPath('phone-pin-linked-record.png') });
+    for (const size of [{ width: 320, height: 568 }, { width: 844, height: 390 }]) {
+      await phone.setViewportSize(size);
+      await expect(pinCard).toBeVisible();
+      await expect.poll(() => pin.evaluate(node => {
+        const box = node.getBoundingClientRect();
+        return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === node;
+      })).toBe(true);
+      await phone.screenshot({ path: info.outputPath(`phone-pin-${size.width}x${size.height}.png`) });
+    }
+    await phone.setViewportSize({ width: 390, height: 844 });
+    await phone.setViewportSize({ width: 1280, height: 800 });
+    await expect(phone.locator('.lv-caption-window')).toHaveCount(1);
+    await expect(pinCard).toBeHidden();
+    await phone.setViewportSize({ width: 390, height: 844 });
+    await pin.tap(); await expect(pinCard).toBeVisible();
+    await pinCard.getByRole('button', { name: '記録の窓を閉じる', exact: true }).tap();
+    await expect(pinCard).toBeHidden(); await expect(pin).toBeFocused();
+    await pin.tap(); await expect(pinCard).toBeVisible();
+    await pinCard.getByRole('button', { name: '記録を開く', exact: true }).tap();
     const showPhoto = phone.getByRole('region', { name: '記録の詳細', exact: true }).getByRole('button', { name: '画像を表示', exact: true }).first();
-    await expect(phone.locator('.lv-caption-window')).toHaveCount(0);
+    await expect(phone.locator('.lv-caption-windows')).toBeHidden();
     await expect(showPhoto).toBeVisible(); await showPhoto.tap();
     const phoneDialog = phone.getByRole('dialog', { name: 'メディアビューア', exact: true }), phoneImage = phoneDialog.locator('img');
     await expect.poll(() => phoneImage.evaluate(n => (n as HTMLImageElement).naturalWidth)).toBe(2048);

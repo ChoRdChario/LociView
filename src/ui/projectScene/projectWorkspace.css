@@ -161,6 +161,7 @@
   .lv-project-body[data-surface="panel"] > .lv-project-stage, .lv-project-body[data-surface="stage"] > aside { display: none; }
   .lv-project-body > aside { overflow-y: auto; border-left: 0; }
   .lv-project-camera { right: 6px; top: 8px; bottom: auto; }
+  .lv-stage-display:has(> .lv-mobile-pin-callout:not([hidden])) > .lv-camera-positions { display: none; }
   .lv-project-body [role="tab"] { white-space: normal; flex: 1 1 21%; }
   .lv-project-workspace > header > .lv-operation-status:not(:empty) { bottom: 4px; max-height: 18dvh; }
 }

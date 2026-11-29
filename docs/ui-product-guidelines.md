@@ -430,6 +430,14 @@ arrange them without altering Project data. Use the familiar
 `×` for closing, with an accessible name. Do not repeat `選択中 01` when the list
 highlight and window title already convey the same state.
 
+On a small touch screen, selecting a 3D pin keeps the 3D stage visible and shows
+one compact record window linked to that pin. Another pin replaces that window;
+the full text and photos open through `記録を開く`. The compact window does not
+prepare photos while the 3D stage is active. If the pin moves offscreen, keep
+the selected record visible and offer `位置を表示`. Selecting a list row continues
+to open the full detail directly. Desktop keeps its independent comparison
+windows. These display choices do not change the saved Caption or pin.
+
 PO2026-11-02 adds ordinary left-drag orbit and right-drag pan on the Desktop
 canvas, including over pin hit areas. Middle-button orbit, Shift+middle pan and
 wheel/Ctrl+middle zoom remain available. Shift+left pin addition and active

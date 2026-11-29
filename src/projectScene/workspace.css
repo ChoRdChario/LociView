@@ -239,6 +239,20 @@
 .lv-caption-window .lv-caption-window-resize { flex: 0 0 44px; width: 44px; margin-left: auto; padding: 0; border: 0; background: transparent; font-size: 20px; cursor: nwse-resize; touch-action: none; }
 .lv-caption-window[data-gesture="resize"] { border-color: var(--lv-action); }
 .lv-caption-window-line { position: absolute; height: 1px; background: #f7f6f1; box-shadow: 0 0 0 1px #252820b3; transform-origin: 0 0; pointer-events: none; }
+.lv-mobile-pin-callout { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
+.lv-mobile-pin-card { position: absolute; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; box-sizing: border-box; overflow: hidden;
+  border: 1px solid var(--lv-line); border-radius: 6px; background: var(--lv-panel); color: var(--lv-ink);
+  box-shadow: 0 6px 22px #25282066; pointer-events: auto; }
+.lv-mobile-pin-card > header { grid-row: 1; display: flex; align-items: center; min-width: 0; border-bottom: 1px solid var(--lv-rule); }
+.lv-mobile-pin-card h3 { flex: 1; min-width: 0; margin: 0; padding: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
+.lv-mobile-pin-card > header > button { flex: 0 0 44px; min-height: 44px; border: 0; background: transparent; font-size: 20px; }
+.lv-project-shell .lv-project-workspace .lv-mobile-pin-card > header > button,
+.lv-review-workspace .lv-mobile-pin-card > header > button { border: 0; background: transparent; }
+.lv-mobile-pin-card > .lv-mobile-pin-status { grid-row: 2; max-height: 32px; margin: 0; padding: 2px 8px; overflow: auto; color: var(--lv-action); font-size: 12px; line-height: 1.25; }
+.lv-mobile-pin-card > p:not(.lv-mobile-pin-status) { grid-row: 3; min-height: 0; margin: 0; padding: 6px 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.lv-mobile-pin-card > div { grid-row: 4; display: flex; justify-content: end; gap: 4px; padding: 0 6px 6px; }
+.lv-mobile-pin-card > div > button { min-height: 44px; padding: 0 8px; }
+.lv-mobile-pin-card :focus-visible { outline: 2px solid var(--lv-action); outline-offset: -2px; }
 .lv-caption-window-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .lv-development-window-actions { border-top: 1px solid var(--lv-rule); padding-top: 8px; font-size: 12px; }
 .lv-development-window-actions .lv-caption-window-tools { margin-top: 8px; }

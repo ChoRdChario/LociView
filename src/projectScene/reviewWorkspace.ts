@@ -1,6 +1,7 @@
 import { createCaptionListControls } from '../ui/projectScene/captionListControls';
-import { captionListPlanIsCurrent, planCaptionList, type CaptionListContext, type CaptionListPlan } from '../ui/projectScene/captionListState';
+import { captionColorKey, captionListPlanIsCurrent, planCaptionList, type CaptionListContext, type CaptionListPlan } from '../ui/projectScene/captionListState';
 import { createCaptionWindowControls } from '../ui/projectScene/captionWindowControls';
+import { createMobilePinCallout, mobilePinIssue } from '../ui/projectScene/mobilePinCallout';
 import { captionWindowPlanIsCurrent, captionWindowView, newCaptionWindowMemory, planCaptionWindow, type CaptionWindowMemory, type CaptionWindowPlan } from '../ui/projectScene/captionWindowState';
 import type { SceneUiMemory } from '../ui/projectScene/navigationState';
 import type { ViewCameraIntent } from '../ui/projectScene/viewState';
@@ -76,6 +77,7 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     () => !disposed && !handoffBusy && !composing && !moving && !content.inert, activatePin);
   viewport.append(cameraSurface, renderStatus); stage.append(viewport); content.append(stage, sidebar); root.append(header, content);
   let readingDetail = false;
+  let mobilePinId: string | null = null;
   const mediaWork = createMediaResidencyGate(document, render, () => runtime?.idle?.() ?? Promise.resolve(), () => !disposed, () => !!phone?.matches && readingDetail);
   const mediaViewer = createMediaViewer(document, view.rasterResources,view.imageDimensions,mediaWork.acquire); root.append(mediaViewer.root);
   let memory: SceneUiMemory = position?.memory ?? { selectedCaptionId: null, search: '', pinColors: null, listScrollTop: 0, ownerFilter: { kind: 'all' } };
@@ -217,14 +219,15 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     if (disposed || !captionWindowPlanIsCurrent(plan, view.source, windowsMemory, memory.selectedCaptionId) || plan.kind === 'blocked') return false;
     windowsMemory = plan.memory; render(); return true;
   }
-  function selectCaption(captionId: string) {
+  function selectCaption(captionId: string, fromPin = false) {
     requestedPin = null; locationNotice = '';
     memory = { ...memory, selectedCaptionId: captionId };
-    if (phone?.matches) { readingDetail = true; return; }
+    mobilePinId = fromPin && phone?.matches ? captionId : null;
+    if (phone?.matches) { readingDetail = !fromPin; return; }
     const plan = planCaptionWindow(view.source, windowsMemory, captionId, { kind: 'open', captionId });
     if (plan.kind === 'change') windowsMemory = plan.memory;
   }
-  function accept(plan: CaptionListPlan) {
+  function accept(plan: CaptionListPlan, fromPin = false) {
     if (disposed || !captionListPlanIsCurrent(plan, context())) return;
     if (plan.kind === 'blocked') { failure = plan.reason; paint(); return; }
     if (plan.kind === 'change' && (plan.intent === 'scroll' || plan.intent === 'search')) {
@@ -235,9 +238,9 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     }
     if (plan.kind === 'change') {
       memory = plan.memory;
-      if (plan.intent === 'select' && memory.selectedCaptionId) selectCaption(memory.selectedCaptionId);
+      if (plan.intent === 'select' && memory.selectedCaptionId) selectCaption(memory.selectedCaptionId, fromPin);
     } else if (plan.kind === 'unchanged' && plan.explicitSelection) {
-      selectCaption(plan.explicitSelection.captionId);
+      selectCaption(plan.explicitSelection.captionId, fromPin);
     } else if (plan.kind === 'effect' && plan.action === 'review') {
       selectCaption(plan.captionId);
     } else return;
@@ -248,7 +251,8 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
       plan.kind === 'unchanged' && !!plan.explicitSelection || plan.kind === 'effect';
     const revealSelection = plan.kind === 'change' && plan.intent === 'revealSelection';
     if (explicitlySelected || revealSelection) list.revealSelected();
-    if (explicitlySelected && phone?.matches && !selectedText.hidden) {
+    if (explicitlySelected && phone?.matches && fromPin) mobilePinCallout.focus();
+    else if (explicitlySelected && phone?.matches && !selectedText.hidden) {
       revealReading(selectedText, 'start');
       selectedText.focus({ preventScroll: true });
     }
@@ -275,6 +279,10 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     return { root, render: thumbs.render, dispose() { thumbs.dispose(); root.remove(); } };
   };
   const windows = createCaptionWindowControls(document, windowPlan, active => { moving = active; paint(); }, gallery);
+  const mobilePinCallout = createMobilePinCallout(document,
+    () => { if (!mobilePinId || !phone?.matches) return; readingDetail = true; render(); revealReading(selectedText, 'start'); selectedText.focus({ preventScroll: true }); },
+    () => { const id = mobilePinId; mobilePinId = null; render(); const pin = id && pins.get(id); (pin && !pin.hidden ? pin : canvas).focus({ preventScroll: true }); },
+    () => { if (mobilePinId) returnToPin(mobilePinId, true); });
   const selectedMedia = make('section'); selectedMedia.setAttribute('aria-label', '選択中の記録のメディア');
   const selectedText = make('section'), recordTitle = make(switchScene && view.scenes.length > 1 ? 'h2' : 'h3'), recordBody = make('p');
   selectedText.setAttribute('aria-label', '記録の詳細'); selectedText.tabIndex = -1; selectedText.className = 'lv-caption-value';
@@ -362,7 +370,7 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     const sceneTitle = make('h2', view.sceneName); sceneTitle.title = view.sceneName;
     sceneHeader.append(sceneTitle);
   }
-  viewport.append(windows.root); readingContent.append(emptyCaptions, list.root, selectedText); sidebar.append(sceneHeader, readingContent);
+  viewport.append(windows.root, mobilePinCallout.root); readingContent.append(emptyCaptions, list.root, selectedText); sidebar.append(sceneHeader, readingContent);
   const views = make('details'); views.append(make('summary', 'その他の視点'));
   const cameraAction = (action: () => void) => {
     if (disposed || composing || moving) return; try { action(); failure = ''; } catch (error) { failure = (error as Error).message; } paint();
@@ -465,7 +473,7 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     if ((event.detail && suppressClick) || searchBlocked() || content.inert) return;
     const id = node.dataset.captionId;
     if (!id) return;
-    accept(planCaptionList(context(), { kind: 'select', captionId: pickPin(event, node, id) }));
+    accept(planCaptionList(context(), { kind: 'select', captionId: pickPin(event, node, id) }), true);
   }
   function pickPin(event: MouseEvent, node: HTMLButtonElement, id: string) {
     if (event.type !== 'pointerup' && !event.detail) return id; // Keyboard activation names the exact pin.
@@ -545,6 +553,8 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     }
     const bounds = canvas.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 }; windows.project({ ready, width: bounds.width, height: bounds.height,
       sourceToken: display.token, sceneId: display.sceneId, pins: ready ? observation!.pins : [] });
+    mobilePinCallout.project({ ready, width: bounds.width, height: bounds.height,
+      sourceToken: display.token, sceneId: display.sceneId, pins: ready ? observation!.pins : [] });
     if (requestedPin) {
       if (requestedPin.id !== memory.selectedCaptionId || handoffBusy || content.inert || observation?.issue || observation?.dragging) {
         requestedPin = null;
@@ -572,10 +582,11 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
       const selectedCaption = view.source.captions.find(row => row.id === memory.selectedCaptionId);
       const selectedWindowVisible = !phone?.matches && !!memory.selectedCaptionId &&
         captionWindowView(view.source, windowsMemory, memory.selectedCaptionId).visibleIds.includes(memory.selectedCaptionId);
-      const item = selectedWindowVisible ? undefined : selectedCaption;
+      const mobileCalloutVisible = !!(phone?.matches && mobilePinId && !readingDetail);
+      const item = selectedWindowVisible || mobileCalloutVisible ? undefined : selectedCaption;
       const detailChanged = readingContent.dataset.detail !== String(!!item);
       readingContent.dataset.detail = String(!!item);
-      selectedText.hidden = !selectedCaption;
+      selectedText.hidden = !selectedCaption || mobileCalloutVisible;
       returnTo3D.hidden = !phone?.matches || !item || !readingDetail;
       readingBadge.hidden = !returnTo3D.hidden;
       recordTitle.hidden = recordBody.hidden = !item;
@@ -584,10 +595,20 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
       recordBody.textContent = item?.body.kind === 'value' ? item.body.value : '';
       if (panelCaption !== memory.selectedCaptionId) { panelGallery?.dispose(); panelCaption = memory.selectedCaptionId;
         panelGallery = panelCaption ? gallery(panelCaption) : null; if (panelGallery) selectedMedia.append(panelGallery.root); }
-      selectedMedia.hidden = selectedWindowVisible || !selectedCaption;
+      selectedMedia.hidden = !item;
       panelGallery?.render(!selectedMedia.hidden); mediaViewer.render();
       windows.render({ source: view.source, memory: windowsMemory, selectedId: memory.selectedCaptionId,
       visible: !phone?.matches, moveBlock: composing ? '文字の入力を確定してください。' : null });
+      const selectedColor = selectedCaption && captionColorKey(selectedCaption.color);
+      const pinFiltered = !!selectedCaption && !!memory.pinColors && (!selectedColor || !memory.pinColors.includes(selectedColor));
+      const pinIssue = selectedCaption && mobilePinIssue(selectedCaption.pin);
+      mobilePinCallout.render(phone?.matches && mobilePinId && selectedCaption?.id === mobilePinId
+        ? { id: mobilePinId, title: selectedCaption.title.kind === 'value' ? selectedCaption.title.value || '無題' : '無題',
+          body: selectedCaption.body.kind === 'value' ? selectedCaption.body.value : '本文の更新候補を確認してください。',
+          warning: selectedCaption.needsReview || selectedCaption.pin === 'needsReview' ? '要確認：ピン位置を確認してください。' : undefined,
+          pinIssue: pinIssue || undefined, filtered: pinFiltered, locateAvailable: !pinFiltered && !pinIssue,
+          sceneId: view.source.sceneId, sourceToken: display.token } : null,
+      !!phone?.matches && !readingDetail && document.hidden !== true && !mediaWork.active);
       const empty=view.source.captions.length===0;emptyCaptions.hidden=!empty;list.root.hidden=windows.tools.hidden=empty;
       if (detailChanged) list.revealSelected();
       display = view.display(memory.pinColors, memory.selectedCaptionId); runtime?.setActive(!handoffBusy && !mediaWork.active && document.hidden !== true); runtime?.update(display); paint(); }
@@ -605,7 +626,17 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     catch (error) { failure = (error as Error).message; } paint();
   });
   document.addEventListener?.('visibilitychange',render);
-  const layoutChanged = () => { if (!phone?.matches) requestStage(); render(); };
+  const layoutChanged = () => {
+    if (!phone?.matches) {
+      requestStage();
+      if (mobilePinId && memory.selectedCaptionId === mobilePinId) {
+        const plan = planCaptionWindow(view.source, windowsMemory, mobilePinId, { kind: 'open', captionId: mobilePinId });
+        if (plan.kind === 'change') windowsMemory = plan.memory;
+      }
+      mobilePinId = null;
+    }
+    render();
+  };
   phone?.addEventListener?.('change',layoutChanged);
   if (reading?.picked && reading.captionId) selectCaption(reading.captionId);
   render();
@@ -628,7 +659,7 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     attempt(() => document.removeEventListener?.('focusin', dismissFiles));
     attempt(() => document.removeEventListener?.('visibilitychange',render));
     attempt(() => phone?.removeEventListener?.('change',layoutChanged));
-    for (const stop of [() => cameraGizmo.dispose(), stopHelp, () => list.dispose(), () => panelGallery?.dispose(), () => windows.dispose()]) attempt(stop);
+    for (const stop of [() => cameraGizmo.dispose(), stopHelp, () => list.dispose(), () => panelGallery?.dispose(), () => windows.dispose(), () => mobilePinCallout.dispose()]) attempt(stop);
     const media = attempt(() => mediaViewer.dispose()); attempt(() => runtime?.dispose()); pins.clear(); attempt(() => root.remove());
     const viewport = attempt(() => runtime?.idle?.());
     void Promise.allSettled([media, viewport]).then(results => {

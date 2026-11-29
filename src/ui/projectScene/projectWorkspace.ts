@@ -10,6 +10,7 @@ import { captionIncludePlanIsCurrent, newCaptionIncludeMemory, planCaptionInclud
 import { acceptCaptionAutosave, beginCaptionDraft, captionApplyIsCurrent, hasCaptionDraft, planCaptionApply, reanchorCaptionAutosave, settleCaptionAutosaveNoops, type CaptionDraft, type CaptionApplyPlan, type CaptionTextPreview, type DetailContext } from './captionDetailState';
 import { createCaptionAutosave } from './captionAutosave';
 import { createCaptionWindowControls } from './captionWindowControls';
+import { createMobilePinCallout, mobilePinIssue } from './mobilePinCallout';
 import { captionWindowPlanIsCurrent, captionWindowView, newCaptionWindowMemory, planCaptionWindow, type CaptionWindowMemory, type CaptionWindowPlan } from './captionWindowState';
 import { createMediaViewer } from './mediaPreview';
 import { createMediaResidencyGate } from './mediaPreviewResources';
@@ -404,6 +405,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   const startup = ports.read().state, preferred = ports.initialSceneId;
   let sceneId = (preferred && fieldValue(startup.scenes[preferred]?.lifecycle)?.state === 'active' ? preferred : chooseStartupScene(startup).sceneId) ?? '',
     disposed = false, busy = false, composing = false, feedback = '';
+  let mobilePin: { sceneId: string; captionId: string } | null = null;
   let draft: CaptionDraft | null = null, pin: WorkspacePinProposal | null = null, choosing = false, placingCaption: string | null = null;
   let sceneEdit: SceneEdit | null = null, sceneInputScope: { token: string; sceneId: string } | null = null;
   let pinAction: PinAction | null = null;
@@ -581,8 +583,8 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       else { list.render(next); updateCaptionNavigation(next); }
       return;
     }
-    if (plan.kind === 'change') { memories.set(sceneId, plan.memory); if (plan.intent === 'select') { resetDraft(); if(!reading)openCaptionWindow(memory().selectedCaptionId!); captionSurface = 'detail'; } }
-    if (plan.kind === 'unchanged' && plan.explicitSelection) { if(!reading)openCaptionWindow(plan.explicitSelection.captionId); captionSurface = 'detail'; }
+    if (plan.kind === 'change') { memories.set(sceneId, plan.memory); if (plan.intent === 'select') { mobilePin = null; resetDraft(); if(!reading)openCaptionWindow(memory().selectedCaptionId!); captionSurface = 'detail'; } }
+    if (plan.kind === 'unchanged' && plan.explicitSelection) { mobilePin = null; if(!reading)openCaptionWindow(plan.explicitSelection.captionId); captionSurface = 'detail'; }
     if (plan.kind === 'effect' && plan.action === 'review') {
       selectCaption(plan.captionId); feedback = '記録の競合・配置先・メディアの状態を確認してください。';
     }
@@ -869,7 +871,15 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     }
   }
   document.defaultView?.addEventListener('resize',positionHeaderSheets);
-  document.defaultView?.addEventListener('resize',render);
+  const renderResponsive = () => {
+    if (!mobileLayout?.matches && mobilePin?.sceneId === sceneId) {
+      if (memory().selectedCaptionId === mobilePin.captionId) openCaptionWindow(mobilePin.captionId);
+      mobilePin = null;
+    }
+    render();
+  };
+  document.defaultView?.addEventListener('resize',renderResponsive);
+  mobileLayout?.addEventListener?.('change',renderResponsive);
   document.addEventListener?.('visibilitychange', render);
   const visualViewport = document.defaultView?.visualViewport;
   function positionMobileEditor() {
@@ -972,6 +982,11 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     windowMoving = active; if (rendering) renderAgain = true; else render();
   }, captionId => mediaManager!.gallery(captionId));
   stageDisplay.append(windows.root);
+  const mobilePinCallout = createMobilePinCallout(document,
+    () => { if (!mobilePin || !mobileLayout?.matches) return; task = 'captions'; captionSurface = 'detail'; compactSurface = 'panel'; render(); detailHeading.focus({ preventScroll: true }); },
+    () => { const id = mobilePin?.captionId; mobilePin = null; render(); const marker = id && markerById.get(`${sceneId}:${id}`); (marker && !marker.hidden ? marker : canvas).focus({ preventScroll: true }); },
+    () => { if (mobilePin && canLocatePin(mobilePin.captionId)) showPinLocation(mobilePin.captionId, false, true); });
+  stageDisplay.append(mobilePinCallout.root);
   models = createProjectModels(document, panelHost); panels.set('models', models);
   pinScale = createProjectPinScale(document,panelHost); panels.set('captions',pinScale);
   list.root.insertBefore(pinScale.root, list.list);
@@ -1022,6 +1037,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   }
   function resetDraft() { autosave?.cancel(); captionEpoch++; captionToken = null; draft = null; draft = beginCaptionDraft(detailContext().source); }
   function selectCaption(captionId: string, { openWindow = true }: { openWindow?: boolean } = {}) {
+    mobilePin = null;
     memories.set(sceneId, { ...memory(), selectedCaptionId: captionId }); resetDraft();
     if (openWindow) openCaptionWindow(captionId);
     captionSurface = 'detail';
@@ -1399,10 +1415,10 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     const select = () => {
       if (disposed || dirty() || busy || ports.otherPending() ||
         !projectCaptions(provider(), sceneId).some(caption => caption.id === target)) return;
-      selectCaption(target);
-      if (mobileLayout?.matches) { task = 'captions'; compactSurface = 'panel'; }
+      selectCaption(target, { openWindow: !mobileLayout?.matches });
+      if (mobileLayout?.matches) { mobilePin = { sceneId, captionId: target }; task = 'captions'; compactSurface = 'stage'; }
       render();
-      if (mobileLayout?.matches) detailHeading.focus({ preventScroll: true });
+      if (mobileLayout?.matches) mobilePinCallout.focus();
       else list.revealSelected();
     };
     if (needsCaptionFlush()) void afterCaptionFlush(select); else select();
@@ -1484,6 +1500,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       move.node.hidden=!move.visible&&!retained;move.node.style.left=`${move.x}px`;move.node.style.top=`${move.y}px`;move.node.style.opacity=move.visible?'':'0';
     }
     windows.project({ready:true,sourceToken:frame.input.token,sceneId:frame.input.sceneId,width:frame.width,height:frame.height,pins:frame.pins});
+    mobilePinCallout.project({ready:true,sourceToken:frame.input.token,sceneId:frame.input.sceneId,width:frame.width,height:frame.height,pins:frame.pins});
     paintLocatePin(selectedPin, false);
     cameraGizmo.render({...baseline.gizmo,camera:frame.camera,axis:frame.axis,navigating:frame.navigating,selectedPinOffscreen:selectedPin?.visible===false});
     lastPresentationGeneration=frame.generation;return true;
@@ -1609,6 +1626,20 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       const selectedWindowVisible = windowsVisible && !!selected &&
         captionWindowView(captionList.source, windowMemory(), selected).visibleIds.includes(selected);
       windows.render({ source: captionList.source, preview: textPreview(), memory: windowMemory(), selectedId: selected, moveBlock: windowBlock(), visible: windowsVisible });
+      const pinnedCaption = mobilePin?.sceneId === sceneId && mobilePin.captionId === selected
+        ? captions.find(caption => caption.id === selected) : undefined;
+      const pinPreview = textPreview();
+      const pinColor = pinnedCaption && captionColorKey(pinnedCaption.color);
+      const pinFiltered = !!pinnedCaption && !!memory().pinColors && (!pinColor || !memory().pinColors!.includes(pinColor));
+      const pinBody = pinnedCaption?.body.kind === 'value' ? pinnedCaption.body.value : '本文の更新候補を確認してください。';
+      mobilePinCallout.render(pinnedCaption ? { id: pinnedCaption.id,
+        title: pinPreview?.captionId === pinnedCaption.id && pinPreview.title !== undefined ? pinPreview.title.trim() || '無題' : captionTitle(pinnedCaption),
+        body: pinPreview?.captionId === pinnedCaption.id ? pinPreview.body ?? pinBody : pinBody,
+        warning: pinnedCaption.needsReview || pinnedCaption.pin === 'needsReview' ? '要確認：ピン位置を確認してください。' : undefined,
+        pinIssue: mobilePinIssue(pinnedCaption.pin),
+        filtered: pinFiltered, locateAvailable: !pinFiltered && canLocatePin(pinnedCaption.id),
+        sceneId, sourceToken: p.token } : null,
+      !!mobileLayout?.matches && compactSurface === 'stage' && document.hidden !== true && !mediaWork.active);
       addPin.disabled = (!!blocked || dirty()) && !canFlushCaption() || !sceneId;
       movePin.disabled = !!blocked || dirty() || !selected;movePin.hidden=!selected;
       excludeSelected.hidden = !selected; excludeSelected.disabled = !!blocked || dirty();
@@ -1726,6 +1757,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       const seen = viewport.read();
       const extent = canvas.getBoundingClientRect?.() ?? { width: 0, height: 0 };
       windows.project({ ready: seen.ready, sourceToken: seen.token, sceneId: seen.sceneId, width: extent.width, height: extent.height, pins: seen.pins });
+      mobilePinCallout.project({ ready: seen.ready, sourceToken: seen.token, sceneId: seen.sceneId, width: extent.width, height: extent.height, pins: seen.pins });
       viewportStatus.dataset.busy = String(!!ports.presentation?.()?.busy || !!seen.loading);
       canvas.setAttribute('aria-busy', viewportStatus.dataset.busy);
       const viewportFailure = [viewportFeedback, seen.issue, ports.presentation?.()?.reason].filter(Boolean).map(error => failurePresentation(error, '3Dを表示できません。記録は保持しています。「3D表示を再試行」を選択してください。'));
@@ -1832,11 +1864,11 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         document.removeEventListener?.('visibilitychange',render);document.removeEventListener?.('pointerdown',closeRecordSheets,true);document.removeEventListener?.('focusin',closeRecordSheets);document.removeEventListener?.('pointerdown',dismissHeaderSheets,true);document.removeEventListener?.('focusin',dismissHeaderSheets);
         cancelPinReturn(); locationCaptions = [];
         root.removeEventListener('pointerdown', cancelPinReturn, true); root.removeEventListener('keydown', cancelPinReturn, true); root.removeEventListener('wheel', cancelPinReturn, true);
-        otherProject.remove();document.defaultView?.clearTimeout(feedbackTimer);document.defaultView?.removeEventListener('resize',positionHeaderSheets);document.defaultView?.removeEventListener('resize',render);document.defaultView?.removeEventListener('resize',positionMobileEditor);visualViewport?.removeEventListener('resize',positionMobileEditor);root.removeEventListener('focusin',mobileFocusChanged);root.removeEventListener('focusout',mobileFocusChanged);
+        otherProject.remove();document.defaultView?.clearTimeout(feedbackTimer);document.defaultView?.removeEventListener('resize',positionHeaderSheets);document.defaultView?.removeEventListener('resize',renderResponsive);mobileLayout?.removeEventListener?.('change',renderResponsive);document.defaultView?.removeEventListener('resize',positionMobileEditor);visualViewport?.removeEventListener('resize',positionMobileEditor);root.removeEventListener('focusin',mobileFocusChanged);root.removeEventListener('focusout',mobileFocusChanged);
       });
       for (const stop of [finishMarkerNavigation, () => cameraGizmo.dispose(), stopHelp, () => stopPresentation?.(), cancelObservation]) attempt(stop);
       overlayBaseline=undefined;selectedMedia=null;pickerScope=null;storageEpoch++;gesture=null;gestureGeneration++;pressedPointers.clear();attempt(() => viewport.reservePointer(false));
-      for (const stop of [() => recovery?.dispose(), () => organization?.dispose(), () => windows.dispose(), () => mediaManager?.dispose(), () => list.dispose(), () => inclusion.dispose(), () => detail.dispose()]) attempt(stop);
+      for (const stop of [() => recovery?.dispose(), () => organization?.dispose(), () => windows.dispose(), () => mobilePinCallout.dispose(), () => mediaManager?.dispose(), () => list.dispose(), () => inclusion.dispose(), () => detail.dispose()]) attempt(stop);
       for (const panel of panels.values()) attempt(() => panel.dispose());
       const media = attempt(() => mediaViewer.dispose()); attempt(() => viewport.dispose()); attempt(() => root.remove());
       const idle = attempt(() => viewport.idle?.()), saving = attempt(() => autosave?.dispose());
