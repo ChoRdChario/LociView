@@ -29,4 +29,5 @@ jobs:
       - run: npm run build
         env:
           BASE_PATH: /${{ github.event.repository.name }}/
-      - run: npm run verify:heic-isolation
+      - run: npm run build:iphone-preview
+      - run: npm run verify:heic-isolation -- --artifact dist --artifact iphone-preview-dist

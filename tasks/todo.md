@@ -10,6 +10,7 @@ queue or renewed approval requirements.
 
 ## Current — iPhone Safari private preview
 
+- 2026-11-30 GitHub連動の私的検証配信: [仕様12](../docs/specs/12-private-iphone-preview-delivery.md)の範囲で、同じNetlifyサイトと保存領域を保ち、確認済みコミットだけを専用ブランチから自動配信する。現行Desktopビルドからソースマップ等を除いた配布フォルダを再現可能にした（20ファイル・14,818,133 bytes、内容のSHA-256一致）。そのフォルダでPC／タッチ相当のサンプル→記録・写真→保存→別環境再開など6ケースを通過。最終の全体チェックは160ファイル・3,769件成功、想定失敗16件・todo21件と全ビルド／オフライン分離を通過し、配布フォルダのHEIC隔離も通過。NetlifyのGitHub接続は所有者の一度の操作として最後にまとめる。接続後は配信コミット、全デプロイのログイン制限、未認証拒否を照合し、実機Safariの操作確認へ進む。公開Pages・一般公開・iPhoneオフライン合格は含めない。
 - 2026-11-29 Safari実機の初見操作: 「サンプルで試す」だけで本体保存の照合不一致となり、無関係な更新ファイル・保存フォームが並んで戻る操作も失敗した。OPFSの部分配列書き込みを独立したバイト列へ直し、同じ書き込み形の回帰試験と、失敗時は該当する復旧操作だけを出す画面試験を行う。元データと保存後の照合・中断復旧は維持する。専用ChromiumのPC／タッチ相当でサンプル→保存→再開まで確認し、実機Safariでの再確認は更新した私的候補で行う。
 - 2026-11-30: Safariが部分配列の範囲を無視して書く既知の不具合と一致する箇所を修正し、書き込み後の全量照合は保持。保存失敗時は関係する再試行だけを表示する。全体チェック通過（Vitest 3,769件成功、16件の既知の想定失敗、21件のtodo、各ビルドとオフライン隔離）。専用Chromiumでサンプル→記録・写真→保存→別環境で再開、および書き込み異常→再試行をPC／タッチ相当の7件で確認。修正版の私的配布物20ファイルは試験済みDesktopビルドとバイト一致し、ソースマップ・私的Ki-84原本を含まない。Netlifyの既存の私的サイトは旧版のままなので、同じサイトへ修正版をアップロード後、実機Safariで再試行と通常のサンプル操作を確認する。
 - Outcome: serve the exact `f6643bf` static Desktop candidate from a separate, access-restricted HTTPS URL for an iPhone open → record/photo → file-save → reopen check. Keep source maps, private Ki-84 files, and the repository tree out of the served directory; do not activate public Pages or claim native-app first-offline acceptance.

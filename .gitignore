@@ -13,3 +13,5 @@ validation-dist/
 /.artifacts/design-preview/
 desktop-dist/
 offline-desktop-dist/
+iphone-preview-dist/
+.netlify/

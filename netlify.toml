@@ -1,0 +1,12 @@
+"$schema" = "https://open-api.netlify.com/netlify.schema.json"
+
+# Only the verified private iPhone preview branch is connected to the
+# existing access-controlled Netlify site. The repository's Pages workflow
+# remains a separate public-release gate.
+[build]
+  command = "npm run build:iphone-preview && npm run verify:heic-isolation -- --artifact iphone-preview-dist"
+  publish = "iphone-preview-dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+  BASE_PATH = "/"

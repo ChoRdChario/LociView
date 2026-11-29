@@ -8,6 +8,7 @@
     "build": "vite build",
     "build:harness": "vite build --mode spark-harness",
     "build:desktop": "vite build --mode project-scene-desktop",
+    "build:iphone-preview": "npm run build:desktop && node scripts/prepare-iphone-preview.mjs",
     "build:offline": "vite build --mode project-scene-offline",
     "preview:offline": "vite preview --mode project-scene-offline --outDir offline-desktop-dist --host 127.0.0.1 --port 4183 --strictPort",
     "preview:desktop": "vite preview --mode project-scene-desktop --outDir desktop-dist --host 127.0.0.1 --port 4182 --strictPort",
