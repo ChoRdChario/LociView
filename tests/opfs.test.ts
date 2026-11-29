@@ -131,6 +131,15 @@ const joinBytes = (chunks: Uint8Array[]) => {
   for (const chunk of chunks) { result.set(chunk, at); at += chunk.length; } return result;
 };
 describe('OPFS bounded stream writes', () => {
+  it('passes a standalone tail buffer to OPFS writers that ignore typed-array view bounds', async () => {
+    const f = await streamSink();
+    // Safari has written the whole backing buffer for a short subarray view.
+    f.sink.write.mockImplementation(async chunk => { f.bytes.push(new Uint8Array(chunk.buffer).slice()); });
+    const chunks = [new Uint8Array(37).fill(1), new Uint8Array(11).fill(2)];
+    await f.fs.writeStream('sample.bin', sourceChunks(chunks).input);
+    expect(joinBytes(f.bytes)).toEqual(joinBytes(chunks));
+    expect(f.sink.close).toHaveBeenCalledOnce();
+  });
   it.each([0, 1, 200])('coalesces %i tiny chunks, flushes the exact tail before close and releases the reader', async count => {
     const f = await streamSink(), chunks = Array.from({ length: count }, (_, i) => new Uint8Array(37).fill(i % 256));
     const source = sourceChunks([new Uint8Array(0), ...chunks, new Uint8Array(0)]);

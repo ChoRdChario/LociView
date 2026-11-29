@@ -199,7 +199,9 @@ export class OpfsFS implements WorkspaceFS {
     const reader = stream.getReader();
     let pending: Uint8Array<ArrayBuffer> | undefined, used = 0;
     const flush = async () => {
-      if (used) { await writable.write(pending!.subarray(0, used)); used = 0; }
+      // WebKit can write an entire backing buffer instead of a short view.
+      // Pass only the owned bytes so the independent readback stays exact.
+      if (used) { await writable.write(pending!.slice(0, used)); used = 0; }
     };
     try {
       while (true) {

@@ -274,7 +274,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     for (const [control, blocked] of recoveryControls) control.disabled = inactive || blocked();
     workspaceInput.disabled = title.disabled = inactive || !!creationAttempt;
     cancelSelection.disabled = !!retirementFailure || busy && !nativeSelectionChecking || composing || !!creationAttempt;
-    cancelSelection.hidden = !selectionPending || !conversionPanel.hidden || !!pendingImport || !!firstRecovery;
+    cancelSelection.hidden = !selectionPending || !conversionPanel.hidden || !!pendingImport || !!firstRecovery || !!host?.hasPending();
     const reselect = !!selectedFileError && !inactive && !navigation.hidden && !cancelSelection.hidden && form.hidden;
     workspaceForm.dataset.reselect = String(reselect);
     if (!form.hidden) {
@@ -296,7 +296,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     legacy.disabled=fallback.disabled=inactive||composing;
     workbook.disabled = conversionTitle.disabled = relation.disabled = inactive;
     coldReport.disabled = inactive || composing || !!workspace?.hasChanges() || !!reviewWorkspace?.hasChanges() || !!receiveTools?.hasChanges(); back.disabled = inactive;
-    back.hidden = !host && !localRecovery || !!reviewWorkspace || !!workspace?.hasProjectHeader?.(); };
+    back.hidden = !host && !localRecovery || !!reviewWorkspace || !!workspace?.hasProjectHeader?.() || !!host?.hasPending() && !mayLeaveColdRecovery(); };
   title.addEventListener('compositionstart', () => { composing = true; creationDraft++; controls(); });
   title.addEventListener('compositionend', () => { composing = false; creationDraft++; controls(); });
   title.addEventListener('input', () => { creationDraft++; });
@@ -470,11 +470,12 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     clearRepairPanel(); recoveryControls.clear(); content.replaceChildren();
     if (host.read().state !== 'ready' || host.hasPending() && !(host.backupRestore.needsDisplay && !host.backupRestore.pending)) {
       prepared?.dispose();
+      status.textContent = '';
       const note = document.createElement('p'), retry = document.createElement('button');
       const diagnostic = host.authority.status?.().error;
       note.textContent = metadataFailureText(diagnostic) ?? diagnostic ?? '更新が未完了です。元の変更から再試行してください。';
       const owner = host, authority = owner.authority, scope = owner.imageScope();
-      retry.type = 'button'; retry.textContent = '更新を再試行';
+      retry.type = 'button'; retry.textContent = host.read().state === 'empty' ? '読み込みを再試行' : '更新を再試行';
       registerRecoveryControl(retry, () => host !== owner || !!owner.authority.readOnly || interruptedRecovery?.owner === owner);
       retry.addEventListener('click', () => { if (!retry.disabled) execute(async () => {
         if (host !== owner || owner.imageScope() !== scope) return;
@@ -490,7 +491,16 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
           throw error;
         }
       }); });
-      content.append(note, retry); if (receiveTools) { receiveTools.render(); content.append(receiveTools.root); }
+      const recoveryPanel = document.createElement('section'), recoveryHeading = document.createElement('h2');
+      recoveryPanel.className = 'lv-recovery-refusal'; recoveryPanel.setAttribute('aria-label', '操作の再開');
+      recoveryHeading.textContent = diagnostic?.startsWith('保存するデータを照合できません') ? '保存を確認できませんでした' : '操作を再開';
+      recoveryPanel.append(recoveryHeading, note, retry); content.append(recoveryPanel);
+      const fileRecoveryPending = host.workspaceFiles.initialImport || !!host.workspaceFiles.error || !!host.workspaceFiles.reviewCopyError ||
+        host.workspaceFiles.reviewCopies.some(j => !['completed', 'abandoned'].includes(j.state)) ||
+        host.workspaceFiles.jobs.some(j => !['completed', 'cancelled', 'abandoned'].includes(j.state)) ||
+        host.backupRestore.pending || host.backupRestore.needsDisplay || !!host.backupRestore.error ||
+        !!host.workspaceOutput.error || host.workspaceOutput.jobs.some(j => !['generated', 'file-verified', 'cancelled', 'abandoned'].includes(j.state));
+      if (fileRecoveryPending && receiveTools) { receiveTools.render(); content.append(receiveTools.root); }
       retry.hidden = host.mode?.current === 'view' || host.workspaceFiles.initialImport && host.read().state === 'empty' ||
         !!host.workspaceFiles.reviewCopyError || host.workspaceFiles.reviewCopies.some(j => !['completed', 'abandoned'].includes(j.state)) ||
         host.backupRestore.pending || !!host.workspaceFiles.jobs.some(j => !['completed', 'cancelled', 'abandoned'].includes(j.state));

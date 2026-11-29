@@ -53,6 +53,61 @@ for(const touch of [false,true])test(`Home sample follows normal inspection, sav
   expect(await page.evaluate(()=>new URL(location.href).searchParams.get('run'))).not.toBe(firstProject);expect(errors).toEqual([]);expect(remote).toEqual([]);
  }finally{await recipient.close();await context.close();await server.stop();}
 });
+for(const touch of [false,true])test(`Home sample survives OPFS writers that ignore subarray bounds (${touch?'touch':'PC'})`,async({browser})=>{
+ const server=await ownedServer(process.env.LOCIVIEW_E2E_ARTIFACT??'offline-desktop-dist');
+ const context=await browser.newContext({viewport:touch?{width:390,height:844}:{width:1280,height:720},hasTouch:touch,isMobile:touch,serviceWorkers:'block'});
+ try{
+  await context.addInitScript(()=>{
+   const original=FileSystemWritableFileStream.prototype.write;
+   FileSystemWritableFileStream.prototype.write=function(data:Parameters<typeof original>[0]){
+    if(data instanceof Uint8Array&&data.byteLength<data.buffer.byteLength){
+     (window as any).opfsSubviewWrites=((window as any).opfsSubviewWrites??0)+1;
+     return original.call(this,new Uint8Array(data.buffer as ArrayBuffer));
+    }
+    return original.call(this,data);
+   };
+  });
+  const page=await context.newPage();await page.goto(server.url);
+  await page.getByRole('button',{name:'サンプルで試す',exact:true}).click();
+  await expect(page.getByRole('button',{name:'閲覧する',exact:true})).toBeEnabled({timeout:90000});
+  expect(await page.evaluate(()=>(window as any).opfsSubviewWrites??0)).toBe(0);
+  await expect(page.getByRole('heading',{name:'保存を確認できませんでした'})).toHaveCount(0);
+ }finally{await context.close();await server.stop();}
+});
+for(const touch of [false,true])test(`Home sample save failure shows only its recovery and retries (${touch?'touch':'PC'})`,async({browser},info)=>{
+ const server=await ownedServer(process.env.LOCIVIEW_E2E_ARTIFACT??'offline-desktop-dist');
+ const context=await browser.newContext({viewport:touch?{width:390,height:844}:{width:1280,height:720},hasTouch:touch,isMobile:touch,serviceWorkers:'block'});
+ try{
+  await context.addInitScript(()=>{
+   const original=FileSystemFileHandle.prototype.createWritable;
+   let corruptOnce=true;
+   FileSystemFileHandle.prototype.createWritable=async function(...args:Parameters<typeof original>){
+    const writer=await original.apply(this,args);
+    if(corruptOnce&&this.name.endsWith('.bin')){
+     corruptOnce=false;
+     const write=writer.write.bind(writer);
+     writer.write=(data:Parameters<typeof write>[0])=>{
+      if(data instanceof Uint8Array){const altered=new Uint8Array(data.byteLength+1);altered.set(data);return write(altered);}
+      return write(data);
+     };
+    }
+    return writer;
+   };
+  });
+  const page=await context.newPage();await page.goto(server.url);
+  await page.getByRole('button',{name:'サンプルで試す',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'保存を確認できませんでした',exact:true})).toBeVisible({timeout:90000});
+  const retry=page.getByRole('button',{name:'読み込みを再試行',exact:true});await expect(retry).toBeEnabled();
+  await expect(page.getByRole('heading',{name:'更新ファイル',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'ファイルに保存',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'選択を取り消す',exact:true})).toHaveCount(0);
+  await expect(page.getByText('プロジェクトを変換しています。',{exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'別のプロジェクトを開く',exact:true})).toBeHidden();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+  await page.screenshot({path:info.outputPath(`sample-recovery-${touch?'touch':'pc'}.png`)});
+  await retry.click();await expect(page.getByRole('button',{name:'閲覧する',exact:true})).toBeEnabled({timeout:90000});
+ }finally{await context.close();await server.stop();}
+});
 test('PCトップから旧データの画面を経由しても新規作成はProjectSceneへ戻り、SWを登録しない',async({page,context},info)=>{
  const remote:string[]=[];await context.route('**/*',route=>{const u=new URL(route.request().url());if(u.origin===desktopOrigin||['blob:','data:'].includes(u.protocol))return route.continue();remote.push(u.origin);return route.abort('blockedbyclient');});
  await context.addInitScript(()=>{(window as any).swAttempts=0;const original=ServiceWorkerContainer.prototype.register;ServiceWorkerContainer.prototype.register=function(...args:Parameters<typeof original>){(window as any).swAttempts++;return original.apply(this,args);};});

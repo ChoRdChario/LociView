@@ -13098,6 +13098,9 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     const afterSave = owned(createValidationWorkspace(new RecordedDocument().asDocument(), { ...ports, open: async () => reopened }, id));
     const afterRoot = record(afterSave.root);
     await vi.waitFor(() => expect(all(afterRoot).some(n => n.textContent === '更新を再試行')).toBe(true));
+    expect(all(afterRoot).some(n => n.tag === 'h2' && n.textContent === '操作を再開')).toBe(true);
+    expect(all(afterRoot).some(n => n.textContent === '更新ファイル' || n.textContent === 'バックアップから復元' || n.textContent === 'ファイルに保存')).toBe(false);
+    expect(all(afterRoot).find(n => n.tag === 'button' && n.textContent === '別のプロジェクトを開く')!.hidden).toBe(true);
     all(afterRoot).find(n => n.textContent === '更新を再試行')!.fire('click');
     await vi.waitFor(() => expect(all(afterRoot).some(n => n.textContent.startsWith('検証用プロジェクト。'))).toBe(true));
     await afterSave.dispose();

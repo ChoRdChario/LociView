@@ -8,6 +8,14 @@ and [earlier working records](../docs/history/development-through-2026-10-28/tas
 retain qualifications and failures. Their Current/Next headings are not an active
 queue or renewed approval requirements.
 
+## Current — iPhone Safari private preview
+
+- 2026-11-29 Safari実機の初見操作: 「サンプルで試す」だけで本体保存の照合不一致となり、無関係な更新ファイル・保存フォームが並んで戻る操作も失敗した。OPFSの部分配列書き込みを独立したバイト列へ直し、同じ書き込み形の回帰試験と、失敗時は該当する復旧操作だけを出す画面試験を行う。元データと保存後の照合・中断復旧は維持する。専用ChromiumのPC／タッチ相当でサンプル→保存→再開まで確認し、実機Safariでの再確認は更新した私的候補で行う。
+- 2026-11-30: Safariが部分配列の範囲を無視して書く既知の不具合と一致する箇所を修正し、書き込み後の全量照合は保持。保存失敗時は関係する再試行だけを表示する。全体チェック通過（Vitest 3,769件成功、16件の既知の想定失敗、21件のtodo、各ビルドとオフライン隔離）。専用Chromiumでサンプル→記録・写真→保存→別環境で再開、および書き込み異常→再試行をPC／タッチ相当の7件で確認。修正版の私的配布物20ファイルは試験済みDesktopビルドとバイト一致し、ソースマップ・私的Ki-84原本を含まない。Netlifyの既存の私的サイトは旧版のままなので、同じサイトへ修正版をアップロード後、実機Safariで再試行と通常のサンプル操作を確認する。
+- Outcome: serve the exact `f6643bf` static Desktop candidate from a separate, access-restricted HTTPS URL for an iPhone open → record/photo → file-save → reopen check. Keep source maps, private Ki-84 files, and the repository tree out of the served directory; do not activate public Pages or claim native-app first-offline acceptance.
+- Checks: verify source identity, build and inspect only the deliverable, then exercise the same files and actions locally before the physical Safari check. Record the actual URL/expiration and browser result separately from app-packaging acceptance. Stop this hosting path if a restricted URL cannot be established or a different source tree would be served.
+- 2026-11-29: ChoRd Netlify Free team owner confirmed. Separate project `lociview-iphone-private` was set to team-login-only before upload and read back afterward. Exact HEAD source `f6643bf` built as a 20-file, 14,816,677-byte static candidate without source maps or private data; ZIP and SHA-256 manifest are under `.artifacts/iphone-preview/` outside the served folder. The existing Desktop entry test passed for PC and touch (3/3) against this candidate. PO uploaded the prepared folder; Netlify deploy `6b0c12f322341331973d7522` is ready at `https://lociview-iphone-private.netlify.app/`. Unauthenticated HTTPS HEAD to the stable URL, a direct JS asset and the immutable deploy URL returned 401. Physical Safari operation, authenticated hosted-page check, and optional ChoRd DNS remain pending; connected Netlify tools have no upload/domain mutation operation, and browser control failed during initialization.
+
 ## Current — 各画面で対象・次の操作・結果・戻り先を追えるか
 
 - 確定済みタグの読み直しを[仕様06e §13.2](../docs/specs/06e-selected-generation-output-read-proposal.md)の範囲だけ減らす。現行版と同じKi-84に8件付けて回数と時間を比較し、今回の照合・過去の改変を厳密な経路で検出・編集待ち中の検索と中断復旧をPC／タッチで確認する。別種の操作への展開と実機iPhoneは残す。
