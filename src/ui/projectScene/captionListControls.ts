@@ -336,5 +336,5 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
     const index = captionId === null ? undefined : layout.index(captionId);
     return { previous: index !== undefined && index > 0, next: index !== undefined && index + 1 < (currentView?.rows.length ?? 0) };
   }
-  return { root, list, tools, searchId: search.id, render, acceptScroll, neighbors, revealSelected, restoreFirstRow, focusSelection, focusSearch: () => search.focus?.({ preventScroll: true }), dispose, isComposing: () => composing };
+  return { root, list, tools, colorBar, searchId: search.id, render, acceptScroll, neighbors, revealSelected, restoreFirstRow, focusSelection, focusSearch: () => search.focus?.({ preventScroll: true }), dispose, isComposing: () => composing };
 }

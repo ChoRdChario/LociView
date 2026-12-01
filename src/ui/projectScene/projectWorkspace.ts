@@ -30,6 +30,7 @@ import type { ProjectTask, ProjectPanel, ProjectPanelHost, ProjectModelPanel } f
 import { contextHelp, mountContextHelp } from './contextHelp';
 import { editOnly, displayMode } from './modePresentation';
 import { createCameraGizmo } from './cameraGizmo';
+import { saveStatus } from './saveStatus';
 
 const id = (prefix: string) => `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`;
 const emptyMemory = (): SceneUiMemory => ({ selectedCaptionId: null, search: '', listScrollTop: 0, pinColors: null, ownerFilter: { kind: 'all' } });
@@ -463,29 +464,14 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   const panelInput = () => !!organization?.hasChanges() || [...panels.values()].some(p => p.hasChanges());
   const dirty = (includeSearchComposition = true) => draftInput(includeSearchComposition) || !!recovery?.hasChanges() || !!pending || panelInput() || !!mediaManager?.hasChanges() || windowMoving || viewport.read().dragging;
   const readDuringOutput = () => !!ports.readDuringOutput?.() && !busy && !dirty(false);
-  function localSaveText(summary: ReturnType<typeof ports.projectStatus>, hasDraft: boolean, saving: boolean, failed: boolean): string {
-    if (saving) return '保存中…';
-    if (failed) return '保存できませんでした。入力を保持しています。再試行してください。';
-    if (hasDraft) {
-      if (draft?.composing) return '入力中';
-      if (autosave && (hasCaptionDraft(draft) || selectedMedia)) return '保存待ち';
-      if (positionInput()) return pin || numericTarget ? '位置を確認中' : '位置を選択中';
-      if (deletion) return '削除を確認中';
-      if (panels.get('materials')?.hasChanges()) return '描画の変更を確認中';
-      return '変更を確認中';
-    }
-    if (summary.resumable) return autosave ? '保存済み' : '再開できます';
-    return '再開データを確認してください。';
-  }
-  function fileSaveText(summary: ReturnType<typeof ports.projectStatus>, working: boolean): string {
-    if (working) return '作成中…';
-    if (summary.backup === 'verified') return '選択ファイルと一致';
-    if (summary.backup === 'download-started') return 'ダウンロード開始';
-    if (summary.backup === 'unavailable') return 'ファイル操作を確認';
-    if (summary.backupOutdated) return '変更あり';
-    if (summary.backupCreated === false) return 'このブラウザでの作成記録なし';
-    if (summary.backupCreated) return '作成記録あり・照合前';
-    return '保存未確認';
+  function draftSaveText(hasDraft: boolean): string | null {
+    if (!hasDraft) return null;
+    if (draft?.composing) return '入力中';
+    if (autosave && (hasCaptionDraft(draft) || selectedMedia)) return '保存待ち';
+    if (positionInput()) return pin || numericTarget ? '位置を確認中' : '位置を選択中';
+    if (deletion) return '削除を確認中';
+    if (panels.get('materials')?.hasChanges()) return '描画を確認中';
+    return '変更を確認中';
   }
   let externalBusy = false, outputReading = false;
   const readingDuringTagSave = () => busy && (pending?.owner === 'tag' || pending?.owner === 'attachCreatedTag') && !externalBusy && !ports.otherPending();
@@ -989,7 +975,8 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   stageDisplay.append(mobilePinCallout.root);
   models = createProjectModels(document, panelHost); panels.set('models', models);
   pinScale = createProjectPinScale(document,panelHost); panels.set('captions',pinScale);
-  list.root.insertBefore(pinScale.root, list.list);
+  const pinOptions = make('div'); pinOptions.className = 'lv-caption-pin-options';
+  list.root.insertBefore(pinOptions, list.list); pinOptions.append(list.colorBar, pinScale.root);
   const drawingNotice = make('p'); drawingNotice.className = 'lv-drawing-notice';
   const views=createProjectViews(document,panelHost), materials=createProjectMaterials(document,panelHost,drawingNotice);panels.set('views',views);panels.set('materials',materials);
   const cameraPositions=make('details'),cameraSheet=make('div');cameraPositions.className='lv-camera-positions';cameraPositions.setAttribute('aria-label','カメラ位置');
@@ -1475,8 +1462,12 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     const card = windowBody?.parentElement;
     if (windowBody && card?.dataset.active === 'true') {
       if (locatePin.parentElement !== card) card.insertBefore(locatePin, windowBody);
-    } else if (locatePin.parentElement !== captionSubject) {
-      captionSubject.append(locatePin);
+    } else {
+      const parent = mobileLayout?.matches ? captionNavigation : captionSubject;
+      if (locatePin.parentElement !== parent) {
+        if (parent === captionNavigation) parent.insertBefore(locatePin, windowTarget);
+        else parent.append(locatePin);
+      }
     }
   }
   function paintViewportPresentation(frame:WorkspaceViewportPresentation):boolean {
@@ -1542,33 +1533,27 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       positionHeaderSheets();
       const summary = ports.projectStatus();
       projectTitle.textContent = summary.title?.trim() || '名前を確認できないプロジェクト';
+      projectTitle.title = projectTitle.textContent;
       resumeNotice.textContent = ports.resumedLastProject?.() && summary.resumable && summary.title ? `最後のプロジェクトを再開しました：${summary.title}` : '';
       resumeNotice.hidden = !resumeNotice.textContent; otherProject.hidden = !ports.openProject;
       otherProject.disabled = !!ports.projectNavigationBlocked?.() || (busy || dirty()) && !canFlushCaption() || ports.otherPending() || !!ports.presentation?.()?.busy;
       const hasDraft = draftInput(false) || panelInput() || recovery?.hasChanges() || mediaManager?.hasChanges();
       const saving = busy || ports.status().kind === 'checking';
       const failed = pending || ports.status().kind === 'failed';
-      const awaitingReceiveFile = summary.receiveNeedsInput && !hasDraft && !saving && !pending;
-      const localText = awaitingReceiveFile ? '更新の受信を中断中。元のファイルを選び直してください。' : localSaveText(summary, !!hasDraft, saving, !!failed);
-      if (resumeStatus.textContent !== localText) resumeStatus.textContent = localText;
-      const fileWorking = readDuringOutput();
-      const fileSubject = fileWorking || summary.backup === 'unavailable' ? '書き出し' : 'バックアップ';
-      if (fileLabel.textContent !== fileSubject) fileLabel.textContent = fileSubject;
-      fileStatus.setAttribute('aria-label', `${fileSubject}の状態`);
-      resumeStatus.hidden = fileWorking;
-      browserState.hidden = resumeStatus.hidden;
-      fileStatus.hidden = !fileWorking && !!(hasDraft || saving || failed);
-      savedFileState.hidden = fileStatus.hidden;
-      resumeStatus.dataset.state = saving ? 'busy' : awaitingReceiveFile ? 'attention' : failed ? 'error' : hasDraft ? 'draft' : summary.resumable ? 'ready' : 'attention';
-      const fileText = fileSaveText(summary, fileWorking);
-      if (fileStateText.textContent !== fileText) fileStateText.textContent = fileText;
-      const fileName = fileWorking ? '' : summary.backupFileName ?? '';
-      if (fileNameText.textContent !== fileName) fileNameText.textContent = fileName;
-      fileNameText.hidden = !fileName; fileNameText.title = fileName;
-      fileStatus.dataset.fileBusy = String(fileWorking);
-      fileStatus.title = !fileWorking && summary.backup === 'download-started' ? [fileName, '保存先で完了を確認してください。'].filter(Boolean).join('\n') :
-        !fileWorking && summary.backup === 'unconfirmed' && summary.backupCreated === false ? '「ファイルに保存」で、このブラウザの作業をバックアップできます。' : '';
-      fileStatus.dataset.state = summary.backup === 'verified' ? 'verified' : summary.backup === 'unavailable' || summary.backupOutdated ? 'attention' : 'unconfirmed';
+      const saved = saveStatus({ summary, draft: draftSaveText(!!hasDraft), saving, failed: !!failed,
+        autosave: !!autosave, fileWorking: readDuringOutput() });
+      if (resumeStatus.textContent !== saved.browser.text) resumeStatus.textContent = saved.browser.text;
+      resumeStatus.hidden = browserState.hidden = saved.browser.hidden;
+      resumeStatus.dataset.state = saved.browser.state;
+      if (fileLabel.textContent !== saved.file.label) fileLabel.textContent = saved.file.label;
+      fileStatus.setAttribute('aria-label', `${saved.file.label}の状態`);
+      fileStatus.hidden = savedFileState.hidden = saved.file.hidden;
+      fileStatus.dataset.state = saved.file.state;
+      fileStatus.dataset.fileBusy = String(saved.file.busy);
+      fileStatus.title = saved.file.title;
+      if (fileStateText.textContent !== saved.file.text) fileStateText.textContent = saved.file.text;
+      if (fileNameText.textContent !== saved.file.name) fileNameText.textContent = saved.file.name;
+      fileNameText.hidden = !saved.file.name; fileNameText.title = saved.file.name;
       const nextGestureContext = JSON.stringify([p.token, sceneId, ports.readOnly, ports.imageScope(), ports.otherPending(), models?.hidden(), memory().pinColors]);
       if (gestureContext !== nextGestureContext) { gestureContext = nextGestureContext; gesture = null; gestureGeneration++; }
       const operationStatus=ports.status();

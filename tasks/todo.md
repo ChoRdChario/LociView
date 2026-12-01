@@ -1,6 +1,6 @@
 # LociView active work
 
-Updated2026-11-22. This is the single current plan and check record.
+Updated 2026-12-02. This is the single current plan and check record.
 [Inventory](implementation-inventory.md) owns route-specific coverage;
 [map](../PROJECT_MAP.md) and [document index](../docs/README.md) route contracts/code.
 Git owns checkpoint identity. [Retained checkpoint evidence](../docs/history/development-through-2026-10-29/tasks/todo-before-daily-authoring.md)
@@ -8,7 +8,15 @@ and [earlier working records](../docs/history/development-through-2026-10-28/tas
 retain qualifications and failures. Their Current/Next headings are not an active
 queue or renewed approval requirements.
 
-## Current — iPhone Safari private preview
+## Current — mobile recording space and save-state clarity
+
+- 2026-12-02: 保存状況の表示判定をUI内の純粋関数へ集約し、出力履歴の表示用走査を1回へ整理した。保存・照合・復旧の順序は変更していない。現在の失敗、受信中断、新しい出力、古い出力の表示優先順位を揃えた。
+- スマホの保存案内を全文読める幅へ広げ、一覧・位置・前後移動を1列へ配置。ピンカラー・倍率は常時表示し、倍率の操作域は44px。320pxでの最初の記録は約464→452px、390pxの3D領域は約667pxを維持。PCの比較窓は保持。詳しい画像・限定条件は[デザインレビュー](../docs/ui-design-review.md)。
+- 確認済み: PC／タッチの記録・写真・自動保存・外部出力・独立再開、保存失敗・再試行、短い入力領域とフォーカスの12ケース。配置の最終差分を同じ通し経路2ケースで再確認。表示単体の確認は1.39秒。実ファイル統合試験は残し、全体回帰やアプリの高速化率とは扱わない。
+- 検証: check:checkpoint通過（161ファイル・3,776件成功、既定の想定失敗16・todo21、各ビルド／オフライン分離）。HEIC隔離も通過。独立レビュー指摘後の差分はCSS・短い表示文言・ブラウザ配置検証のみで、表示／依存境界19件、型、PC／タッチ通し2件、各ビルドと隔離を再確認した。保存・復旧コードに後続変更はないため全体試験は重複実行していない。最終の独立確認で指摘3件の解消と本単位の完了への合意を得た。短縮した表示文言について既存テストに旧文言の完全一致がないことも検索で確認。検証済み差分だけをg0-baselineへ保存し、CIを確認する。
+- 残件／次: 実機SafariのIME・Files保存・メモリ・画面復帰、Ki-84／50万点GSの現候補での実測、対象配布物の安全性と第三者通知の確認。別機能の削減、保存契約の緩和、公開・私的配信の更新は今回行わない。
+
+## Previous — iPhone Safari private preview
 
 - 2026-12-01 ピン窓の本文と操作: 実機Safariで標準スクロールバーが消え、長い本文の続きが分からず、枠付きの「記録を開く」が窓の下部を占めた。本文が溢れる時だけ常時見える細い位置表示を置き、ピンを替えたら先頭を表示する。下部は44pxの押せる操作帯として装飾を抑えた。編集・共有のPC／タッチ、短文・長文・320px・横向き、スクロール・詳細・写真・復帰の対象試験を4件通過。独立レビューの音声読み上げ指摘を解消。全体チェックは160ファイル・3,769件成功、全ビルド・オフライン分離を通過。私的配布20ファイルのHEIC隔離と配布物からのPC／タッチ「開く→写真→保存→再開」3件も通過。データ・保存形式は変更していない。検証済みコミットのCIと私的配信は次に照合し、実機Safariでの指操作は別途確認する。
 
@@ -21,7 +29,7 @@ queue or renewed approval requirements.
 - Checks: verify source identity, build and inspect only the deliverable, then exercise the same files and actions locally before the physical Safari check. Record the actual URL/expiration and browser result separately from app-packaging acceptance. Stop this hosting path if a restricted URL cannot be established or a different source tree would be served.
 - 2026-11-29: ChoRd Netlify Free team owner confirmed. Separate project `lociview-iphone-private` was set to team-login-only before upload and read back afterward. Exact HEAD source `f6643bf` built as a 20-file, 14,816,677-byte static candidate without source maps or private data; ZIP and SHA-256 manifest are under `.artifacts/iphone-preview/` outside the served folder. The existing Desktop entry test passed for PC and touch (3/3) against this candidate. PO uploaded the prepared folder; Netlify deploy `6b0c12f322341331973d7522` is ready at `https://lociview-iphone-private.netlify.app/`. Unauthenticated HTTPS HEAD to the stable URL, a direct JS asset and the immutable deploy URL returned 401. Physical Safari operation, authenticated hosted-page check, and optional ChoRd DNS remain pending; connected Netlify tools have no upload/domain mutation operation, and browser control failed during initialization.
 
-## Current — 各画面で対象・次の操作・結果・戻り先を追えるか
+## Previous — 各画面で対象・次の操作・結果・戻り先を追えるか
 
 - 確定済みタグの読み直しを[仕様06e §13.2](../docs/specs/06e-selected-generation-output-read-proposal.md)の範囲だけ減らす。現行版と同じKi-84に8件付けて回数と時間を比較し、今回の照合・過去の改変を厳密な経路で検出・編集待ち中の検索と中断復旧をPC／タッチで確認する。別種の操作への展開と実機iPhoneは残す。
   - 現行 `1b11d64` と最終版を同じバックアップから専用Chromiumの独立環境へ復元。天蓋の同じ記録に8件のタグを交互に追加し、追加操作から所属が画面へ反映されるまで測定。1件目／8件の中央値／8件目はPC 1.26／1.49／1.83秒 → 1.11／1.18／1.25秒、タッチ相当1.03／1.29／1.56秒 → 1.00／1.01／1.08秒。

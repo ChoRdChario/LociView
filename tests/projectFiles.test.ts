@@ -8459,6 +8459,19 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     expect(named('バックアップの状態', editor).children[0]!.textContent).toBe('ダウンロード開始');
     expect(named('バックアップの状態', editor).title).toBe(`${(downloads.mock.contexts[0] as unknown as HTMLAnchorElement).download}\n保存先で完了を確認してください。`);
     expect(named('バックアップの状態', editor).hidden).toBe(false);
+    // Reuse this completed operation to check display projection boundaries, without another ZIP/session fixture.
+    const visibleJobs = vi.spyOn(host.workspaceOutput, 'jobs', 'get');
+    try {
+      visibleJobs.mockReturnValue([{ ...backup, stale: undefined }]); selectedPin.fire('click');
+      expect(named('バックアップの状態', editor).children[0]!.textContent).toBe('ダウンロード開始');
+      visibleJobs.mockReturnValue([{ ...backup, state: 'file-verified', stale: undefined }]); selectedPin.fire('click');
+      expect(named('バックアップの状態', editor).children[0]!.textContent).toBe('作成記録あり・照合前');
+      visibleJobs.mockReturnValue([{ ...backup, state: 'file-verified', stale: false }]); selectedPin.fire('click');
+      expect(named('バックアップの状態', editor).children[0]!.textContent).toBe('選択ファイルと一致');
+      visibleJobs.mockReturnValue([backup, { ...backup, id: 'shared-repair', purpose: 'teamWorkspace', state: 'repair-required' }]); selectedPin.fire('click');
+      expect(named('書き出しの状態', editor).children[0]!.textContent).toBe('ファイル操作を確認');
+      expect(all(editor).find(n => n.className === 'lv-save-filename')!.textContent).toBe('');
+    } finally { visibleJobs.mockRestore(); selectedPin.fire('click'); }
     button('ファイルを選択', output).fire('click');
     const verify = named('保存したファイルを選択', output); Object.assign(verify, { files: [await host.workspaceOutput.download(backup.id)] }); verify.fire('change');
     await vi.waitFor(() => expect(named('バックアップの状態', editor).children[0]!.textContent).toBe('選択ファイルと一致'), { timeout: 10000 });

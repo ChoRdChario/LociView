@@ -215,24 +215,30 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
       const current = host.read(), provider = read(), jobs = host.workspaceOutput.jobs;
       const title = provider.inspection.candidates.fields.find(f => f.path.length === 2 && f.path[0] === 'project' && f.path[1] === 'title');
       const candidate = title?.valid && title.candidates.length === 1 ? title.candidates[0]?.value : undefined;
-      const matching = jobs.filter(job => job.purpose === 'backup' && job.token === provider.token && job.stale === false);
-      // A same-command generated row deliberately has no stale assertion. Its
-      // observed browser handoff is still reportable, never file verification.
-      const downloadStarted = jobs.some(job => job.purpose === 'backup' && job.token === provider.token && job.state === 'generated' &&
-        (job.stale === false || job.stale === undefined) && tools?.hasHandedOff(job.id));
+      let verified = false, downloadStarted = false, repairRequired = false, backupCreated = false, backupOutdated = false;
+      let backupFileName: string | undefined;
       const lastHandoff = tools?.latestHandoff();
-      const namedBackup = lastHandoff && jobs.find(job => job.id === lastHandoff.id && job.purpose === 'backup' && job.token === provider.token &&
-        job.state === 'generated' && job.stale !== true && tools?.hasHandedOff(job.id));
+      for (const job of jobs) {
+        repairRequired ||= job.state === 'repair-required';
+        if (job.purpose !== 'backup') continue;
+        const completed = job.state === 'generated' || job.state === 'file-verified';
+        const currentToken = job.token === provider.token;
+        backupCreated ||= completed;
+        backupOutdated ||= completed && (!currentToken || job.stale === true);
+        verified ||= currentToken && job.stale === false && job.state === 'file-verified';
+        // A same-command row has no stale assertion. Handoff is not verification.
+        if (currentToken && job.stale !== true && job.state === 'generated' && tools?.hasHandedOff(job.id)) {
+          downloadStarted = true;
+          if (job.id === lastHandoff?.id) backupFileName = lastHandoff.name;
+        }
+      }
       return { title: candidate?.kind === 'value' && typeof candidate.value === 'string' ? candidate.value : null,
         receiveNeedsInput: current.state === 'ready' && !!current.publication && current.source?.token === provider.token &&
           !host.backupRestore.pending && !host.backupRestore.needsDisplay && host.workspaceFiles.jobs.some(job => job.state === 'input-required'),
         resumable: current.state === 'ready' && !!current.publication && current.source?.token === provider.token && !host.hasPending(),
-        backupOutdated: jobs.some(job => job.purpose === 'backup' && (job.token !== provider.token || job.stale === true) && ['generated', 'file-verified'].includes(job.state)),
-        backupCreated: jobs.some(job => job.purpose === 'backup' && ['generated', 'file-verified'].includes(job.state)),
-        backupFileName: namedBackup ? lastHandoff.name : undefined,
-        backup: host.workspaceOutput.error || jobs.some(j => j.state === 'repair-required') ? 'unavailable' :
-          matching.some(job => job.state === 'file-verified') ? 'verified' :
-            downloadStarted ? 'download-started' : 'unconfirmed' };
+        backupOutdated, backupCreated, backupFileName,
+        backup: host.workspaceOutput.error || repairRequired ? 'unavailable' :
+          verified ? 'verified' : downloadStarted ? 'download-started' : 'unconfirmed' };
     },
     dispatch: (token, command) => host.dispatch(token, command), retry: async () => host.authority.retry!(),
     addMedia: async (token, input) => host.authority.addMediaFile!(token, input),
