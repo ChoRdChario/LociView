@@ -437,6 +437,10 @@ prepare photos while the 3D stage is active. If the pin moves offscreen, keep
 the selected record visible and offer `位置を表示`. Selecting a list row continues
 to open the full detail directly. Desktop keeps its independent comparison
 windows. These display choices do not change the saved Caption or pin.
+On iPhone, a native scrollbar may disappear while reading. Show a persistent,
+slim scroll-position cue only when the compact text overflows, and start at the
+top when another pin is selected. Make the entire quiet 44px bottom action row
+tappable instead of adding a large boxed button or an empty footer.
 
 PO2026-11-02 adds ordinary left-drag orbit and right-drag pan on the Desktop
 canvas, including over pin hit areas. Middle-button orbit, Shift+middle pan and

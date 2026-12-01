@@ -480,6 +480,15 @@ for (const touch of [false, true])
               actionVisible: action.getBoundingClientRect().bottom <= node.getBoundingClientRect().bottom };
           });
           expect(cardLayout).toEqual({ bodyScrolls: true, actionVisible: true });
+          const textArea = pinCard.locator('.lv-mobile-pin-reading > p'), rail = pinCard.locator('.lv-mobile-pin-scrollbar');
+          await expect(rail).toBeVisible();
+          await expect(textArea).toHaveAttribute('tabindex', '0');
+          await expect(pinCard.getByRole('region', { name: '記録の本文', ...exact })).toBeVisible();
+          await other.screenshot({ path: info.outputPath(`${kind}-pin-scroll-cue.png`) });
+          const beforeThumb = await rail.locator('span').evaluate(node => getComputedStyle(node).transform);
+          await textArea.evaluate(node => { node.scrollTop = node.scrollHeight; });
+          await expect.poll(() => textArea.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+          await expect.poll(() => rail.locator('span').evaluate(node => getComputedStyle(node).transform)).not.toBe(beforeThumb);
           await expect(other.locator('.lv-caption-window')).toHaveCount(0);
           await pinCard.getByRole('button', { name: '記録を開く', ...exact }).tap();
           await expect(reading).toBeFocused();

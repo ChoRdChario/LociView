@@ -249,9 +249,22 @@
 .lv-project-shell .lv-project-workspace .lv-mobile-pin-card > header > button,
 .lv-review-workspace .lv-mobile-pin-card > header > button { border: 0; background: transparent; }
 .lv-mobile-pin-card > .lv-mobile-pin-status { grid-row: 2; max-height: 32px; margin: 0; padding: 2px 8px; overflow: auto; color: var(--lv-action); font-size: 12px; line-height: 1.25; }
-.lv-mobile-pin-card > p:not(.lv-mobile-pin-status) { grid-row: 3; min-height: 0; margin: 0; padding: 6px 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
-.lv-mobile-pin-card > div { grid-row: 4; display: flex; justify-content: end; gap: 4px; padding: 0 6px 6px; }
-.lv-mobile-pin-card > div > button { min-height: 44px; padding: 0 8px; }
+.lv-mobile-pin-reading { grid-row: 3; position: relative; min-height: 0; }
+.lv-mobile-pin-reading > p { box-sizing: border-box; width: 100%; height: 100%; margin: 0; padding: 6px 18px 6px 8px; overflow: auto;
+  overscroll-behavior: contain; touch-action: pan-y; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; scrollbar-width: none; }
+.lv-mobile-pin-reading > p::-webkit-scrollbar { display: none; }
+.lv-mobile-pin-scrollbar { position: absolute; top: 5px; right: 6px; bottom: 5px; width: 5px; border-radius: 3px;
+  background: var(--lv-rule); pointer-events: none; }
+.lv-mobile-pin-scrollbar > span { position: absolute; top: 0; left: 0; width: 100%; border-radius: inherit; background: var(--lv-ink); }
+.lv-mobile-pin-actions { grid-row: 4; display: flex; min-height: 44px; border-top: 1px solid var(--lv-rule); }
+.lv-project-shell .lv-project-workspace .lv-mobile-pin-actions > button,
+.lv-review-workspace .lv-mobile-pin-actions > button { flex: 1 1 0; min-width: 0; min-height: 44px; margin: 0; padding: 0 6px;
+  border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--lv-ink); font-size: 13px; font-weight: 600; }
+.lv-project-shell .lv-project-workspace .lv-mobile-pin-actions > button:hover:not(:disabled),
+.lv-review-workspace .lv-mobile-pin-actions > button:hover:not(:disabled) { background: var(--lv-hover); }
+.lv-project-shell .lv-project-workspace .lv-mobile-pin-actions > button:not([hidden]) + button:not([hidden]),
+.lv-review-workspace .lv-mobile-pin-actions > button:not([hidden]) + button:not([hidden]) { border-left: 1px solid var(--lv-rule); }
+.lv-mobile-pin-actions > button > span { margin-inline-start: .4em; font-size: 18px; font-weight: 400; }
 .lv-mobile-pin-card :focus-visible { outline: 2px solid var(--lv-action); outline-offset: -2px; }
 .lv-caption-window-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .lv-development-window-actions { border-top: 1px solid var(--lv-rule); padding-top: 8px; font-size: 12px; }

@@ -41,19 +41,35 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
   dismiss.type = 'button';
   dismiss.textContent = '×';
   dismiss.setAttribute('aria-label', '記録の窓を閉じる');
+  const reading = document.createElement('div');
+  reading.className = 'lv-mobile-pin-reading';
   const body = document.createElement('p');
+  body.setAttribute('role', 'region');
+  body.setAttribute('aria-label', '記録の本文');
+  const scrollTrack = document.createElement('span');
+  scrollTrack.className = 'lv-mobile-pin-scrollbar';
+  scrollTrack.setAttribute('aria-hidden', 'true');
+  scrollTrack.hidden = true;
+  const scrollThumb = document.createElement('span');
+  scrollTrack.append(scrollThumb);
+  reading.append(body, scrollTrack);
   const status = document.createElement('p');
   status.className = 'lv-mobile-pin-status';
   const actions = document.createElement('div');
+  actions.className = 'lv-mobile-pin-actions';
   const showPin = document.createElement('button');
   showPin.type = 'button';
   showPin.textContent = '位置を表示';
   const detail = document.createElement('button');
   detail.type = 'button';
   detail.textContent = '記録を開く';
+  const arrow = document.createElement('span');
+  arrow.textContent = '›';
+  arrow.setAttribute('aria-hidden', 'true');
+  detail.append(arrow);
   header.append(title, dismiss);
   actions.append(showPin, detail);
-  card.append(header, status, body, actions);
+  card.append(header, status, reading, actions);
   root.append(line, card);
   dismiss.addEventListener('click', close);
   detail.addEventListener('click', openDetail);
@@ -66,14 +82,37 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
   let visible = false;
   let focusPending = false;
   let placementKey = '', corner = -1;
+  let readingKey = '', scrollLayoutKey = '';
+  let scrollFrame: number | undefined;
+
+  function updateScrollCue() {
+    const overflow = !root.hidden && body.clientHeight > 0 && body.scrollHeight > body.clientHeight + 1;
+    scrollTrack.hidden = !overflow;
+    body.tabIndex = overflow ? 0 : -1;
+    if (!overflow) return;
+    const trackHeight = scrollTrack.clientHeight;
+    const thumbHeight = Math.min(trackHeight, Math.max(18, trackHeight * body.clientHeight / body.scrollHeight));
+    const range = body.scrollHeight - body.clientHeight;
+    const progress = Math.max(0, Math.min(1, body.scrollTop / range));
+    scrollThumb.style.height = `${thumbHeight}px`;
+    scrollThumb.style.transform = `translateY(${(trackHeight - thumbHeight) * progress}px)`;
+  }
+  function scheduleScrollCue() {
+    if (scrollFrame !== undefined) return;
+    const view = document.defaultView;
+    if (!view?.requestAnimationFrame) { updateScrollCue(); return; }
+    scrollFrame = view.requestAnimationFrame(() => { scrollFrame = undefined; updateScrollCue(); });
+  }
+  body.addEventListener('scroll', updateScrollCue, { passive: true });
 
   function paint() {
     const width = projection?.width ?? 0, height = projection?.height ?? 0;
     const current = !!(projection?.ready && content && projection.sceneId === content.sceneId && projection.sourceToken === content.sourceToken);
     const pin = current ? projection!.pins.find(item => item.id === content?.id && item.visible && Number.isFinite(item.x) && Number.isFinite(item.y)) : null;
     root.hidden = !visible || !content || width < 180 || height < 160;
-    if (root.hidden || !content) return;
-    status.textContent = [content.warning, pin ? '' : content.pinIssue || (content.filtered ? 'ピンは色の絞り込みで非表示です。' : current ? 'ピンは画面外です。' : '3Dを準備しています。')].filter(Boolean).join(' ');
+    if (root.hidden || !content) { scrollLayoutKey = ''; scrollTrack.hidden = true; return; }
+    const nextStatus = [content.warning, pin ? '' : content.pinIssue || (content.filtered ? 'ピンは色の絞り込みで非表示です。' : current ? 'ピンは画面外です。' : '3Dを準備しています。')].filter(Boolean).join(' ');
+    if (status.textContent !== nextStatus) status.textContent = nextStatus;
     status.hidden = !status.textContent;
     showPin.hidden = !current || !!pin || !!content.filtered || !!content.pinIssue;
     showPin.disabled = !content.locateAvailable;
@@ -114,6 +153,8 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
     const y = pin ? Math.max(position.top, Math.min(pin.y, position.top + boxHeight)) : 0;
     const length = pin ? Math.hypot(pin.x - x, pin.y - y) : 0;
     Object.assign(card.style, { left: `${position.left}px`, top: `${position.top}px`, width: `${boxWidth}px`, height: `${boxHeight}px` });
+    const layoutKey = `${boxWidth}:${boxHeight}:${nextStatus}`;
+    if (layoutKey !== scrollLayoutKey) { scrollLayoutKey = layoutKey; scheduleScrollCue(); }
     line.hidden = length < 1;
     if (pin && !line.hidden) Object.assign(line.style, { left: `${x}px`, top: `${y}px`, width: `${length}px`,
       transform: `rotate(${Math.atan2(pin.y - y, pin.x - x)}rad)` });
@@ -125,12 +166,14 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
       content = next;
       visible = show;
       if (!next) focusPending = false;
+      const nextReadingKey = next ? `${next.sceneId}:${next.id}` : '';
+      if (nextReadingKey !== readingKey) { readingKey = nextReadingKey; body.scrollTop = 0; }
       if (title.textContent !== next?.title) title.textContent = next?.title ?? '';
-      if (body.textContent !== next?.body) body.textContent = next?.body ?? '';
+      if (body.textContent !== next?.body) { body.textContent = next?.body ?? ''; scheduleScrollCue(); }
       paint();
     },
     project(next: WindowProjection) { projection = next; paint(); },
     focus() { if (!root.hidden) title.focus({ preventScroll: true }); else focusPending = true; },
-    dispose() { root.remove(); },
+    dispose() { if (scrollFrame !== undefined) document.defaultView?.cancelAnimationFrame(scrollFrame); root.remove(); },
   };
 }

@@ -119,6 +119,15 @@ test('image details, Scene keyboard focus and dismissible header sheets retain P
     await expect(pinCard).toContainText('模型のこの部分に残した記録です。');
     await expect(phone.locator('.lv-mobile-pin-callout > .lv-caption-window-line')).toBeVisible();
     await expect(pinCard.locator('img')).toHaveCount(0);
+    await expect(pinCard.locator('.lv-mobile-pin-scrollbar')).toBeHidden();
+    const actionLayout = await pinCard.evaluate(node => {
+      const strip = node.querySelector<HTMLElement>('.lv-mobile-pin-actions')!;
+      const action = strip.querySelector<HTMLButtonElement>('button:last-child')!;
+      const stripBox = strip.getBoundingClientRect(), actionBox = action.getBoundingClientRect();
+      return { fullWidth: Math.abs(actionBox.width - stripBox.width) < 1, touchHeight: actionBox.height >= 44,
+        unboxed: getComputedStyle(action).borderTopWidth === '0px' };
+    });
+    expect(actionLayout).toEqual({ fullWidth: true, touchHeight: true, unboxed: true });
     await phone.screenshot({ path: info.outputPath('phone-pin-linked-record.png') });
     for (const size of [{ width: 320, height: 568 }, { width: 844, height: 390 }]) {
       await phone.setViewportSize(size);
