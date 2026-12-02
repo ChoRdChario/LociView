@@ -8,6 +8,7 @@ export { detectFormat, disposeModelResources, disposeMaterialResources, uploadMo
 
 /** One owned source/options snapshot; legacy objects are gone before main decode. */
 export async function loadModel(format: ModelFormat, bytes: Uint8Array, deps: LoadDeps = {}): Promise<LoadedModel> {
+  if (deps.preservePointRgb && format !== 'ply') throw Error('点群の色を確認できません。');
   const owned = {bytes:bytes.slice(),deps:{...deps,...(deps.gltfTextures?{gltfTextures:{...deps.gltfTextures}}:{})}};
   const old = await readOwnedLegacyModelTargets(format, owned.bytes, owned.deps);
   owned.deps.signal?.throwIfAborted();

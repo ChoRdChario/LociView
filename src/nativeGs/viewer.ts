@@ -940,7 +940,7 @@ export class NativeGsViewer {
     }
     const bytes = await collectStream(source);
     this.requireCurrentLoad(generation);
-    const loaded = await loadModel('ply', bytes, { signal });
+    const loaded = await loadModel('ply', bytes, { signal, preservePointRgb: true });
     try {
     this.requireCurrentLoad(generation);
     if (loaded.kind !== 'points' || loaded.stats.points !== representation.pointPly.pointCount || loaded.stats.triangles !== 0) {

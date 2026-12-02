@@ -277,6 +277,33 @@ ProjectScene通常入口、S1/S2/G1-B／adoption／公開は個別の未充足�
 復旧接続の実装を明示的に承認した。この許可の範囲で実装・検証を進め、実行結果は
 todoへ記録する。以前のscope確認は解消済みであり、再確認待ちではない。
 
+### 7.2 検査済みNative点群のRGB精度を維持する実装修正
+
+2026-12-02の観測: Nativeの既存ASCII XYZ/RGB点群は、180がlinear Float32、
+186が再量子化したnormalized Uint8を出すため、正しい入力でも本仕様の完全照合に
+失敗する。成分型・値の比較を緩めず、表示側で元の色精度を維持する。
+
+- 対象は既存 `inspectNativePointPlyV1` が許可した exact ASCII float XYZ／uchar RGB
+  のみ。Native表示から内部loaderへ限定オプションを渡す。一般PLY、mesh、binary、
+  aliases、GS、新形式のPoint profileには拡張しない。オプションもowned input keyに含める。
+  誤用防止として表示側もowned bytesの64KiB以内のヘッダで同じ6属性・単一vertex・
+  ASCIIを確認する。これは既存の全payload検査の代用ではない。非PLYでの指定は拒否する。
+- 186 PLYLoaderの公開custom-property読取で丸め前のRGBを一時属性として取得する。
+  point-only、位置との件数一致、非normalized Uint8・3成分を確認し、186の
+  `Color.setRGB(r/255,g/255,b/255,SRGBColorSpace)`からFloat32色属性を構成する。
+  180と同じ式・精度であり、旧proofの色値や旧engineのobjectは渡さない。
+  position／color／一時属性だけであること、余剰group／morph／indexがないこと、
+  ヘッダの点数、linear sRGBの作業色空間も照合し、一般Meshの頂点展開へ誤適用しない。
+- 一時属性は照合対象である元の属性ではなく、同じsourceを読むための内部作業領域。
+  構成後に外し、元のposition/colorその他の全属性・材質・pathを既存tableで照合する。
+  証明portは照合値のみ、旧root解放後に186を作る順序と採用前の全検査を維持する。
+- 生のRGBは構成中だけ所有し、表示・失敗・取消後の追加cacheは作らない。失敗時は
+  未採用geometryを解放する。原本・profile・ID・保存／復旧の検査は変更しない。
+
+受入れ: RGB端点と中間色・全256段階の原精度一致、原本不変、Point以外への誤用拒否、
+色や位置の改変拒否・失敗時解放、既存OBJ／GLB／Mesh系の回帰、Native実画面の
+PC／タッチ表示・保存・再開。実行結果と残る実機条件はtodoに記録する。
+
 ## 8. 代案と停止条件
 
 | 代案 | 今回採らない理由 |

@@ -8,7 +8,8 @@ export function modelInputKey(format:ModelFormat,bytes:Uint8Array,deps:LoadDeps)
 }
 function inputKey(format: ModelFormat, sha256: string, deps: LoadDeps): string {
   return JSON.stringify([format,sha256,deps.gltfTextures??null,
-    deps.mtlText===undefined?null:digestNativeBytes(new TextEncoder().encode(deps.mtlText)).sha256]);
+    deps.mtlText===undefined?null:digestNativeBytes(new TextEncoder().encode(deps.mtlText)).sha256,
+    ...(deps.preservePointRgb ? ['native-point-rgb-f32'] : [])]);
 }
 interface LegacyModelProof { readonly inputKey:string; readonly table:NeutralTargetTable }
 

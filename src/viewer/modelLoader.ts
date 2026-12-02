@@ -57,6 +57,8 @@ export function detectFormat(fileName: string, bytes: Uint8Array): ModelFormat |
 
 export interface LoadDeps {
   readonly rasterResources?: RasterResources;
+  /** Only after Native's exact ASCII float XYZ / uchar RGB admission. */
+  readonly preservePointRgb?: true;
   /** Preparation cancellation; never part of saved model semantics. */
   signal?: AbortSignal;
   /** OBJの.mtlテキスト（ZIP内の随伴ファイル解決。無ければ既定マテリアル） */
@@ -74,6 +76,7 @@ export async function loadCurrentModel(
   bytes: Uint8Array,
   deps: LoadDeps = {},
 ): Promise<LoadedModel> {
+  if (deps.preservePointRgb && format !== 'ply') throw Error('点群の色を確認できません。');
   const warnings: string[] = [];
   let root: THREE.Object3D;
 
@@ -92,7 +95,7 @@ export async function loadCurrentModel(
       break;
     }
     case 'ply': {
-      root = loadPly(bytes);
+      root = loadPly(bytes, deps.preservePointRgb);
       break;
     }
   }
@@ -462,8 +465,56 @@ function loadStl(bytes: Uint8Array): THREE.Object3D {
   return mesh;
 }
 
-function loadPly(bytes: Uint8Array): THREE.Object3D {
-  const geom = new PLYLoader().parse(new Uint8Array(bytes).buffer);
+const rawPointRgb = '__lociRawPointRgb';
+
+/** Bounded assertion of the already-admitted profile, not a second payload parser. */
+function requirePointColorHeader(bytes: Uint8Array): number {
+  const prefix = decoder.decode(bytes.subarray(0, 65536));
+  const end = /\nend_header\r?\n/.exec(prefix);
+  if (!end) throw Error('点群の色を確認できません。');
+  const header = prefix.slice(0, end.index + end[0].length);
+  if (/[^\x20-\x7e\r\n]/.test(header)) throw Error('点群の色を確認できません。');
+  const lines = header.split(/\r?\n/).filter(line => line !== '' && !line.startsWith('comment ') && !line.startsWith('obj_info '));
+  const formats = lines.filter(line => line.startsWith('format '));
+  const fields = lines.filter(line => !line.startsWith('format '));
+  const vertex = /^element vertex ([0-9]+)$/.exec(fields[1] ?? '');
+  const count = Number(vertex?.[1]);
+  const properties = ['float x', 'float y', 'float z', 'uchar red', 'uchar green', 'uchar blue'];
+  if (lines[0] !== 'ply' || formats.length !== 1 || formats[0] !== 'format ascii 1.0' ||
+      fields.length !== 9 || !Number.isSafeInteger(count) || count < 1 ||
+      properties.some((property, i) => fields[i + 2] !== `property ${property}`) || fields[8] !== 'end_header')
+    throw Error('点群の色を確認できません。');
+  return count;
+}
+
+function restorePointColorPrecision(geometry: THREE.BufferGeometry, count: number): void {
+  const position = geometry.getAttribute('position'), color = geometry.getAttribute('color');
+  const raw = geometry.getAttribute(rawPointRgb);
+  const attributes = Object.keys(geometry.attributes);
+  if (!THREE.ColorManagement.enabled || THREE.ColorManagement.workingColorSpace !== THREE.LinearSRGBColorSpace ||
+      geometry.index !== null || geometry.groups.length || Object.keys(geometry.morphAttributes).length ||
+      attributes.length !== 3 || !['position', 'color', rawPointRgb].every(name => attributes.includes(name)) ||
+      !position || position.count !== count || position.itemSize !== 3 || !(position.array instanceof Float32Array) || position.normalized ||
+      !color || color.count !== count || color.itemSize !== 3 ||
+      !(raw instanceof THREE.BufferAttribute) || !(raw.array instanceof Uint8Array) || raw.normalized ||
+      raw.itemSize !== 3 || raw.count !== count || raw.array.length !== count * 3)
+    throw Error('点群の色を確認できません。');
+  const colors = new Float32Array(raw.array.length), linear = new THREE.Color();
+  for (let i = 0; i < colors.length; i += 3) {
+    linear.setRGB(raw.array[i]! / 255, raw.array[i + 1]! / 255, raw.array[i + 2]! / 255, THREE.SRGBColorSpace);
+    colors[i] = linear.r; colors[i + 1] = linear.g; colors[i + 2] = linear.b;
+  }
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geometry.deleteAttribute(rawPointRgb);
+}
+
+function loadPly(bytes: Uint8Array, preservePointRgb = false): THREE.Object3D {
+  const loader = new PLYLoader();
+  const pointCount = preservePointRgb ? requirePointColorHeader(bytes) : undefined;
+  if (preservePointRgb) loader.setCustomPropertyNameMapping({ [rawPointRgb]: ['red', 'green', 'blue'] });
+  const geom = loader.parse(new Uint8Array(bytes).buffer);
+  try { if (pointCount !== undefined) restorePointColorPrecision(geom, pointCount); }
+  catch (error) { geom.dispose(); throw error; }
   const hasColors = geom.hasAttribute('color');
   const isMesh = geom.index !== null && geom.index.count > 0;
   if (isMesh) {
