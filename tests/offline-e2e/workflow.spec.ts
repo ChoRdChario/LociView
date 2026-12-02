@@ -1,3 +1,4 @@
+import { watchCandidatePolicy } from '../e2e/candidatePolicy';
 import {test, createBrowserProfile} from '../helpers/browserProfile';
 import { finishCaptionEditing, chooseHomeFiles, revealReviewFiles, chooseSharedScene, selectShareOutput, revealCaptionList, revealCoordinateAdd, revealFileSurface, revealProjectSelection, revealOfflineUtilities } from '../e2e/workspaceUi';
 import {expect,chromium,type BrowserContext,type Page,type TestInfo} from '@playwright/test';
@@ -40,6 +41,7 @@ async function backup(p:Page,info:TestInfo,name:string){
 }
 async function launch(profile:string,url:string,disconnected=false,errors:string[]=[],touch=false){
   const context=await chromium.launchPersistentContext(profile,{channel:'chromium',headless:true,viewport:{width:1440,height:1000},...(touch?{hasTouch:true,isMobile:true,deviceScaleFactor:2}:{}),serviceWorkers:'allow',acceptDownloads:true,offline:disconnected});context.setDefaultTimeout(20_000);
+  await watchCandidatePolicy(context, errors);
   await context.route('**/*',route=>{const u=new URL(route.request().url());return u.origin===new URL(url).origin||['blob:','data:'].includes(u.protocol)?route.continue():route.abort('blockedbyclient');});
   context.on('page',page=>page.on('pageerror',error=>errors.push(error.message)));for(const page of context.pages())page.on('pageerror',error=>errors.push(error.message));
   const page=context.pages()[0]??await context.newPage();return{context,page};
@@ -155,7 +157,11 @@ test('two-window update preserves unapplied input, rejects wrong200/missing reso
 test('a directory-base candidate cold-starts only its exact base/index and keeps cache ownership scoped',async()=>{
   const server=await ownedServer(resolve(builds(),'subpath'),'/LociView/'),owned=await profile(),errors:string[]=[];let context:BrowserContext|undefined;
   try{let live=await launch(owned,server.url,false,errors);context=live.context;await live.page.goto(server.url);await prepare(live.page);await context.close();context=undefined;await server.stop();
-    live=await launch(owned,server.url,true,errors);context=live.context;const response=await live.page.goto(server.url+'index.html?offline-check=1');expect(response?.fromServiceWorker()).toBe(true);await revealOfflineUtilities(live.page);await expect(offlineStatus(live.page)).toContainText('オフラインで起動できます');
+    live=await launch(owned,server.url,true,errors);context=live.context;const response=await live.page.goto(server.url+'index.html?offline-check=1');expect(response?.fromServiceWorker()).toBe(true);
+    const popup = live.page.waitForEvent('popup'); await live.page.getByRole('link', { name: '第三者ソフトウェアの通知', exact: true }).click();
+    const notice = await popup; await expect(notice.locator('body')).toContainText('Third-party software notices');
+    expect(new URL(notice.url()).pathname).toBe('/LociView/third-party/THIRD_PARTY_NOTICES.txt'); await notice.close();
+    await revealOfflineUtilities(live.page);await expect(offlineStatus(live.page)).toContainText('オフラインで起動できます');
     expect(await live.page.evaluate(async()=>(await navigator.serviceWorker.getRegistrations()).map(r=>new URL(r.scope).pathname))).toEqual(['/LociView/']);
     for(const [name,urls]of Object.entries(await cacheInventory(live.page))){expect(name).toContain(encodeURIComponent(server.url));expect(urls.every(url=>new URL(url).pathname.startsWith('/LociView/'))).toBe(true);}
     const unrelated=await context.newPage();await expect(unrelated.goto(server.url+'unrelated.html')).rejects.toThrow();await unrelated.close();expect(errors).toEqual([]);

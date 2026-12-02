@@ -8,7 +8,20 @@ and [earlier working records](../docs/history/development-through-2026-10-28/tas
 retain qualifications and failures. Their Current/Next headings are not an active
 queue or renewed approval requirements.
 
-## Current — mobile recording space and save-state clarity
+## Current — candidate delivery security and notices
+
+- 2026-12-02: 合意済みの配布準備を[仕様13](../docs/specs/13-candidate-delivery-security.md)に沿って実装。Desktop・PCオフライン候補に限定してCSPを適用し、ソースマップを除外。既存CBORの公式no-eval入口と、旧UIのCSSOM／hiddenを使用し、保存形式・原本・復旧契約は保持した。
+- 実際の同梱モジュールから第三者通知を生成し、ホーム・ヘルプ・閲覧画面から読めるようにした。オフラインWorkerは別の依存集合として検査。私的iPhone候補は21ファイルを元ビルドとハッシュ照合し、通知以外の素材追加はない。通知の完全性・配布可否は下記の未確認事項を残す。
+- PC／タッチの本文・写真・保存・独立再開、動画・音声、GS／Proxy共有、旧ホーム、NativeのMesh＋GS表示を確認。意図した不正スクリプト・通信・style等の遮断と、通常経路のCSP動作を検証した。旧v1の編集タブはコード／単体確認で、ブラウザ通過と混同しない。
+- オフライン全9ケース通過（10.3分）。50万点SH4／Point／Mesh／写真、保存・ブラウザとサーバーの完全終了・再開、初回復元、更新・修復、二窓の下書き保持を確認。サブパスのホームから通知を完全オフラインで閲覧できる。抽出済みiPhone候補でもPC／タッチの通常操作・保存失敗と再試行など6ケース通過（2.0分）。ヘルプの通知リンクを両画面で実操作した。単独閲覧画面の通知リンクは共通ヘルパのコード確認。
+- 全体チェック初回は160ファイル・3,776件成功、ビルド構成テスト1件が旧プラグイン一覧で失敗（22.5分）。製品コードを変えず明示一覧を更新し、その3テストを再確認した。既存の想定失敗16・todo21は維持。型、通常／harness／validation／Desktop／offlineの各ビルド、offline・HEIC隔離も通過。確認済みの同一ソース全体を記録更新のためだけに再実行せず、CIで最終コミットの全体結果を確認する。
+- 既存の開発依存cross-spawn／terserの互換更新は別コミット。監査指摘6→4、Critical 1→0。残るModerateはWorkboxのビルド依存であり、PWAの無条件なダウングレードはしない。既存ZIP試験には実DEFLATEのサイズ偽装を2読取経路で拒否する回帰だけを追加した。
+- 独立レビューで旧UIのstyle属性と通知漏れを解消し、最終差分と証拠を確認。既存の未コミット変更・私的監査・原本は今回の公開差分から除外する。公開・私的配信・ライセンス採択は行わない。
+- 残件: 旧NativeのRGB点群はThree180のFloat32と186のnormalized Uint8の差を07j互換検査が拒否する。失敗を残し、比較を緩めたりGS試験の合格へ混ぜたりしない。SparkのRustライセンス表記とAutomerge公開WASMの依存通知には[上流資料の不足](../docs/specs/13-candidate-delivery-security.md#5-upstream-evidence-still-needed-before-distribution-approval)があり、配布の総合合格は保留。実機Safariと実ホストHTTPヘッダー適用も未確認。
+- 次: RGB点群の表現互換を整理し、Ki-84／50万点GSの同条件実測と待ち時間改善へ進む。軽微なReview通知リンクの並び順と負例試験の待機条件の整理は別残件とし、本単位を膨らませない。
+
+
+## Previous — mobile recording space and save-state clarity
 
 - 2026-12-02: 保存状況の表示判定をUI内の純粋関数へ集約し、出力履歴の表示用走査を1回へ整理した。保存・照合・復旧の順序は変更していない。現在の失敗、受信中断、新しい出力、古い出力の表示優先順位を揃えた。
 - スマホの保存案内を全文読める幅へ広げ、一覧・位置・前後移動を1列へ配置。ピンカラー・倍率は常時表示し、倍率の操作域は44px。320pxでの最初の記録は約464→452px、390pxの3D領域は約667pxを維持。PCの比較窓は保持。詳しい画像・限定条件は[デザインレビュー](../docs/ui-design-review.md)。

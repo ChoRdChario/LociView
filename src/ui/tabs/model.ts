@@ -131,7 +131,7 @@ export function mountModelTab(container: HTMLElement, ctx: AppContext, deps: Mod
     // ---- モデル差し替え ----
     const replaceInput = el('input', {
       'data-project-mutation': '',
-      type: 'file', accept: '.glb,.gltf,.obj,.stl,.ply', style: 'display:none',
+      type: 'file', accept: '.glb,.gltf,.obj,.stl,.ply', hidden: true,
     }) as HTMLInputElement;
     replaceInput.addEventListener('change', () => {
       const file = replaceInput.files?.[0];

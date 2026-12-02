@@ -13,6 +13,7 @@ if (!output.startsWith(root + sep) || basename(output) !== 'iphone-preview-dist'
 const hash = '[A-Za-z0-9_-]{8}';
 const roles = [
   { name: 'entry', pattern: /^index\.html$/, count: 1 },
+  { name: 'combined notices', pattern: /^third-party\/THIRD_PARTY_NOTICES\.txt$/, count: 1 },
   { name: 'app styles', pattern: new RegExp(`^assets/app-${hash}\\.css$`), count: 1 },
   { name: 'app modules', pattern: new RegExp(`^assets/app-${hash}\\.js$`), count: 2 },
   { name: 'automerge', pattern: new RegExp(`^assets/automerge-${hash}\\.wasm$`), count: 1 },

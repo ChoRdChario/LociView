@@ -1,3 +1,4 @@
+import { appendThirdPartyNotice } from '../ui/projectScene/thirdPartyNotice';
 import { createCaptionListControls } from '../ui/projectScene/captionListControls';
 import { captionColorKey, captionListPlanIsCurrent, planCaptionList, type CaptionListContext, type CaptionListPlan } from '../ui/projectScene/captionListState';
 import { createCaptionWindowControls } from '../ui/projectScene/captionWindowControls';
@@ -47,7 +48,8 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
   heading.tabIndex = -1;
   files.className = 'lv-review-files';
   files.append(fileToggle, actions);
-  files.hidden = !editCopy && !append && !openProject;
+  appendThirdPartyNotice(document, actions);
+  files.hidden = !editCopy && !append && !openProject && actions.childElementCount === 0;
   header.append(heading, readingBadge, files);
   function dismissFiles(event: Event): void {
     if (files.open && !files.contains(event.target as Node)) files.open = false;

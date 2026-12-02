@@ -3,9 +3,11 @@ import {
   Uint8ArrayReader,
   Uint8ArrayWriter,
   ZipReader,
+  ZipWriter,
 } from '@zip.js/zip.js';
 import {
   readZipEntries,
+  openVerifiedZipCatalog,
   sanitizeZipPath,
   ZipGuardError,
   type ZipEntryData,
@@ -35,6 +37,26 @@ const UNIX_ENTRY_TYPE_REGULAR = 0o100000;
 const UNIX_ENTRY_TYPE_DIRECTORY = 0o040000;
 const UNIX_ENTRY_TYPE_SYMLINK = 0o120000;
 const MSDOS_ARCHIVE_ATTRIBUTE = 0x20;
+
+it('rejects real DEFLATE output exceeding matching forged size headers', async () => {
+  const data = new Uint8Array(32 * 1024).fill(65);
+  const writer = new ZipWriter(new Uint8ArrayWriter(), { level: 6, dataDescriptor: false, useWebWorkers: false });
+  await writer.add('payload.bin', new Uint8ArrayReader(data));
+  const original = await writer.close();
+  const entries = await readZipEntries(original, GENEROUS_FIXTURE_LIMITS);
+  expect(entries[0]!.data).toEqual(data);
+  const forged = original.slice(), view = new DataView(forged.buffer);
+  expect(view.getUint16(8, true)).toBe(8); // Actual DEFLATE, not the stored adversarial helper.
+  const eocd = forged.length - 22, central = view.getUint32(eocd + 16, true);
+  expect(view.getUint32(central, true)).toBe(0x02014b50);
+  // Claim less than the first decoded chunk, so not even scan observations may escape.
+  view.setUint32(22, 1, true);
+  view.setUint32(central + 24, 1, true);
+  await expect(readZipEntries(forged, GENEROUS_FIXTURE_LIMITS)).rejects.toThrow();
+  let observed = false;
+  await expect(openVerifiedZipCatalog(new Blob([forged.slice().buffer]), { observe: () => { observed = true; } })).rejects.toThrow();
+  expect(observed).toBe(false);
+});
 
 function rawHostSystem(shape: RawZipEntryShape): number {
   return (shape.versionMadeBy >>> 8) & 0xff;

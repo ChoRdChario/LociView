@@ -1,3 +1,4 @@
+import { watchCandidatePolicy } from './candidatePolicy';
 import { desktopOrigin, desktopEntry } from './desktopEntry';
 import {test,expect} from '@playwright/test';
 import {triangleGlb} from './fixtures';
@@ -61,7 +62,9 @@ async function checkPinOptionsLayout(page: import('@playwright/test').Page) {
 for(const touch of [false,true])test(`Home sample follows normal inspection, saving and independent reopening (${touch?'touch':'PC'})`,async({browser},info)=>{
  const server=await ownedServer(process.env.LOCIVIEW_E2E_ARTIFACT??'offline-desktop-dist');
  const context=await browser.newContext({viewport:touch?{width:390,height:844}:{width:1280,height:720},hasTouch:touch,isMobile:touch,serviceWorkers:'block',acceptDownloads:true});
+ const policy = await watchCandidatePolicy(context);
  const recipient=await browser.newContext({viewport:touch?{width:390,height:844}:{width:1280,height:720},hasTouch:touch,isMobile:touch,serviceWorkers:'block'});
+ const recipientPolicy = await watchCandidatePolicy(recipient);
  const page=await context.newPage(),errors:string[]=[],remote:string[]=[];page.on('pageerror',e=>errors.push(e.message));
  for(const current of [context,recipient])await current.route('**/*',route=>{const url=new URL(route.request().url());if(url.origin===new URL(server.url).origin||['blob:','data:'].includes(url.protocol))return route.continue();remote.push(url.origin);return route.abort();});
  try{
@@ -74,6 +77,10 @@ for(const touch of [false,true])test(`Home sample follows normal inspection, sav
   const firstProject=await page.evaluate(()=>new URL(location.href).searchParams.get('run'));expect(firstProject).toBeTruthy();
   if(touch){const stage=page.getByRole('button',{name:'3D',exact:true});if(await stage.getAttribute('aria-pressed')!=='true')await stage.click();}
   const canvas=page.getByLabel('3Dモデルの表示',{exact:true});await expect(canvas).toHaveAttribute('aria-busy','false',{timeout:90000});
+  const help=page.locator('details[aria-label="ヘルプ"]');await help.locator(':scope > summary').click();
+  const noticePopup=page.waitForEvent('popup');await help.getByRole('link',{name:'第三者ソフトウェアの通知',exact:true}).click();
+  const noticePage=await noticePopup;await expect(noticePage.locator('body')).toContainText('Third-party software notices');await noticePage.close();
+  await help.locator(':scope > summary').click();
   await captureWorkspaceLayout(page,info,'sample-stage');
   await checkSaveStatusLayout(page);
   await revealCaptionList(page);const search=page.getByRole('searchbox',{name:'検索',exact:true});await search.fill('点検');
@@ -118,7 +125,7 @@ for(const touch of [false,true])test(`Home sample follows normal inspection, sav
   await revealCaptionList(restored);await restored.getByRole('searchbox',{name:'検索',exact:true}).fill(tagText);
   await expect(restored.locator('.lv-caption-select')).toHaveText(/パネルの傷/);
   await revealProjectSelection(page);await page.getByRole('button',{name:'プロジェクトを選ぶ',exact:true}).click();await sample.click();await expect(page.getByRole('button',{name:'閲覧する',exact:true})).toBeEnabled({timeout:90000});
-  expect(await page.evaluate(()=>new URL(location.href).searchParams.get('run'))).not.toBe(firstProject);expect(errors).toEqual([]);expect(remote).toEqual([]);
+  expect(await page.evaluate(()=>new URL(location.href).searchParams.get('run'))).not.toBe(firstProject);expect(errors).toEqual([]);expect(remote).toEqual([]);expect(policy).toEqual([]);expect(recipientPolicy).toEqual([]);
  }finally{await recipient.close();await context.close();await server.stop();}
 });
 for(const touch of [false,true])test(`Home sample survives OPFS writers that ignore subarray bounds (${touch?'touch':'PC'})`,async({browser})=>{
@@ -177,6 +184,7 @@ for(const touch of [false,true])test(`Home sample save failure shows only its re
  }finally{await context.close();await server.stop();}
 });
 test('PCトップから旧データの画面を経由しても新規作成はProjectSceneへ戻り、SWを登録しない',async({page,context},info)=>{
+ const policy = await watchCandidatePolicy(context);
  const remote:string[]=[];await context.route('**/*',route=>{const u=new URL(route.request().url());if(u.origin===desktopOrigin||['blob:','data:'].includes(u.protocol))return route.continue();remote.push(u.origin);return route.abort('blockedbyclient');});
  await context.addInitScript(()=>{(window as any).swAttempts=0;const original=ServiceWorkerContainer.prototype.register;ServiceWorkerContainer.prototype.register=function(...args:Parameters<typeof original>){(window as any).swAttempts++;return original.apply(this,args);};});
  await page.goto(desktopEntry);await expect(page.getByRole('heading',{name:'LociView',exact:true})).toBeVisible();await expect(page.locator('link[rel="manifest"]')).toHaveCount(0);
@@ -187,5 +195,5 @@ test('PCトップから旧データの画面を経由しても新規作成はPro
  await expect(page.getByRole('heading',{name:'プロジェクト名',exact:true})).toHaveText('PCの新しい作業',{timeout:90_000});
  await expect(page.locator('details.lv-project-files')).toHaveJSProperty('open',false);const canvas=page.getByLabel('3Dモデルの表示',{exact:true});expect((await canvas.boundingBox())!.y).toBeLessThan(page.viewportSize()!.height/2);await page.screenshot({path:info.outputPath('desktop-workspace.png'),fullPage:true});
  expect(await page.evaluate(()=>(window as any).swAttempts)).toBe(0);expect(remote).toEqual([]);
- await page.reload();await expect(page.getByRole('heading',{name:'プロジェクト名',exact:true})).toHaveText('PCの新しい作業',{timeout:90_000});expect(await page.evaluate(()=>(window as any).swAttempts)).toBe(0);
+ await page.reload();await expect(page.getByRole('heading',{name:'プロジェクト名',exact:true})).toHaveText('PCの新しい作業',{timeout:90_000});expect(await page.evaluate(()=>(window as any).swAttempts)).toBe(0);expect(policy).toEqual([]);
 });

@@ -31,6 +31,7 @@ import { contextHelp, mountContextHelp } from './contextHelp';
 import { editOnly, displayMode } from './modePresentation';
 import { createCameraGizmo } from './cameraGizmo';
 import { saveStatus } from './saveStatus';
+import { appendThirdPartyNotice } from './thirdPartyNotice';
 
 const id = (prefix: string) => `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`;
 const emptyMemory = (): SceneUiMemory => ({ selectedCaptionId: null, search: '', listScrollTop: 0, pinColors: null, ownerFilter: { kind: 'all' } });
@@ -71,6 +72,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   storageHelp.append(make('summary', 'このサイトの保存容量'),
     contextHelp(document, 'このサイト全体の推定値です。プロジェクト単独の容量や端末の空き容量を示すものではありません。保存できるかは実際の保存結果で確認してください。', [storageCheck]), storageCheck, storageStatus);
   help.append(storageHelp);
+  appendThirdPartyNotice(document, help);
   const operationFailureDetails = createFailureDetails(document); help.append(operationFailureDetails.root);
   async function queryStorage() {
     if (disposed || storageChecking) return;

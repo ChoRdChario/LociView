@@ -1,3 +1,4 @@
+import { appendThirdPartyNotice } from '../ui/projectScene/thirdPartyNotice';
 import { inspectZipContainerMetadata, isUnrecognizedZip } from '../assets/zipio';
 import type {DesktopOfflinePort} from '../platform/desktopOfflinePorts';
 import {createOfflineControls,createOfflineSettings} from '../ui/projectScene/offlineControls';
@@ -148,7 +149,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
   const list = document.createElement('section'), refresh = document.createElement('button'), back = document.createElement('button');
   refresh.type = back.type = 'button'; refresh.textContent = '一覧を更新'; back.textContent = '別のプロジェクトを開く';
   const listHeading = document.createElement('h2'); listHeading.textContent = 'このブラウザから再開'; list.setAttribute('aria-label', 'このブラウザから再開');
-  navigation.append(heading, help, pickedName, workspaceForm, form, listHeading, refresh, list,legacy); root.append(back, status, failureDetails.root, repairAdvice, repairDetails, cancelSelection, navigation, content);
+  navigation.append(heading, help, pickedName, workspaceForm, form, listHeading, refresh, list,legacy); appendThirdPartyNotice(document, navigation); root.append(back, status, failureDetails.root, repairAdvice, repairDetails, cancelSelection, navigation, content);
   function clearRepairPanel(): void {
     repairAdvice.hidden = repairDetails.hidden = true; repairDetails.open = false; repairDiagnostic.textContent = '';
     repairAdvice.textContent = '保存ファイルがある場合は、この作業を開いたことのない別のブラウザで再開を試せます。';

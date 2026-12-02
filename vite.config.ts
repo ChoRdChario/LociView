@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { desktopOfflineBuild } from './scripts/desktop-offline-build';
+import { candidateDelivery, candidateWorkerNotices } from './scripts/candidate-delivery';
 
 // PWA (docs/06 §5): アプリシェルを全precacheし、初回ロード後は完全オフラインで動作する。
 // プロジェクトデータはOPFSが担当するためSWのキャッシュ対象にしない（責務分離）。
@@ -25,11 +26,14 @@ export default defineConfig(({ mode }) => {
 
   return {
     base,
+    resolve: (isProjectSceneDesktop || isOffline) ? {
+      alias: [{ find: /^cbor-x$/, replacement: 'cbor-x/index-no-eval' }],
+    } : undefined,
     define: isOffline ? { __DESKTOP_OFFLINE_BUILD_ID__: JSON.stringify(offlineBuild) } : undefined,
     publicDir: isStaticScene ? false : undefined,
     build: {
       target: 'es2022',
-      sourcemap: true,
+      sourcemap: !(isProjectSceneDesktop || isOffline),
       outDir: isOffline ? 'offline-desktop-dist' : isProjectSceneDesktop ? 'desktop-dist' : isProjectSceneValidation ? 'validation-dist' : isSparkHarness ? 'dev-dist' : 'dist',
       // Keep the candidate GS bytes inspectable and independently cacheable.
       assetsInlineLimit: isSparkHarness || isStaticScene ? 0 : undefined,
@@ -74,10 +78,11 @@ export default defineConfig(({ mode }) => {
             .replace(/<body>[\s\S]*?<\/body>/, '<body><p role="status">ファイル検証画面を準備しています。</p><script type="module" src="/src/dev-entry.ts"></script></body>');
         },
       },
-    }, ...(isOffline ? [desktopOfflineBuild(path=>{offlineOutput=path;}), VitePWA({
+    }, ...((isProjectSceneDesktop || isOffline) ? [candidateDelivery(isOffline)] : []), ...(isOffline ? [desktopOfflineBuild(path=>{offlineOutput=path;}), VitePWA({
       strategies: 'injectManifest', srcDir: 'src/platform', filename: 'desktop-offline-sw.ts',
       registerType: 'prompt', injectRegister: null, scope: base,
       injectManifest: { globPatterns: ['**/*'], globIgnores: ['**/*.map'], maximumFileSizeToCacheInBytes: 8 * 1024 * 1024, rollupFormat: 'iife',
+        buildPlugins: { vite: [candidateWorkerNotices()] },
         manifestTransforms:[async entries=>({manifest:entries.map(entry=>({...entry,integrity:`sha384-${createHash('sha384').update(readFileSync(resolve(offlineOutput,entry.url))).digest('base64')}`})),warnings:[]})] },
       manifestFilename: 'desktop-offline.webmanifest',
       manifest: { id: base, name: 'LociView PC', short_name: 'LociView', lang: 'ja',

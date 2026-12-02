@@ -50,7 +50,6 @@ export function mountCaptionTab(container: HTMLElement, ctx: AppContext): () => 
       colorChips.append(
         el('button', {
           class: `lv-chip${pinColor === c ? ' on' : ''}`,
-          style: `background:${c}`,
           'aria-label': `ピン色 ${c}`,
           onclick: () => {
             pinColor = c;
@@ -64,7 +63,6 @@ export function mountCaptionTab(container: HTMLElement, ctx: AppContext): () => 
       filterChips.append(
         el('button', {
           class: `lv-chip${ctx.ui.colorFilter.has(c) ? ' on' : ''}`,
-          style: `background:${c}`,
           'aria-label': `フィルタ ${c}`,
           onclick: () => {
             if (ctx.ui.colorFilter.has(c)) ctx.ui.colorFilter.delete(c);
@@ -73,6 +71,8 @@ export function mountCaptionTab(container: HTMLElement, ctx: AppContext): () => 
           },
         }),
       );
+      (colorChips.lastElementChild as HTMLElement).style.backgroundColor = c;
+      (filterChips.lastElementChild as HTMLElement).style.backgroundColor = c;
     }
     filterStatus.textContent = ctx.ui.colorFilter.size > 0 ? `ON（${ctx.ui.colorFilter.size}色）` : 'OFF';
   }
@@ -85,6 +85,8 @@ export function mountCaptionTab(container: HTMLElement, ctx: AppContext): () => 
       return;
     }
     for (const c of captions) {
+      const dot = el('span', { class: 'lv-cap-dot' });
+      dot.style.backgroundColor = fStr(c, 'color', '#eab308');
       const row = el(
         'div',
         {
@@ -95,7 +97,7 @@ export function mountCaptionTab(container: HTMLElement, ctx: AppContext): () => 
             ctx.notify();
           },
         },
-        el('span', { class: 'lv-cap-dot', style: `background:${fStr(c, 'color', '#eab308')}` }),
+        dot,
         el('span', { class: 'lv-cap-title' }, fStr(c, 'title') !== '' ? fStr(c, 'title') : '(無題)'),
         fStrArr(c, 'attachments').length > 0 ? el('span', { class: 'lv-dim' }, `📷${fStrArr(c, 'attachments').length}`) : null,
       );
@@ -164,8 +166,8 @@ export function mountCaptionTab(container: HTMLElement, ctx: AppContext): () => 
       thumbs.append(el('div', { class: 'lv-thumb-wrap' }, img, del));
     });
 
-    const fileInput = el('input', { 'data-project-mutation': '', type: 'file', accept: 'image/*,video/*', multiple: true, style: 'display:none' }) as HTMLInputElement;
-    const cameraInput = el('input', { 'data-project-mutation': '', type: 'file', accept: 'image/*', capture: 'environment', style: 'display:none' }) as HTMLInputElement;
+    const fileInput = el('input', { 'data-project-mutation': '', type: 'file', accept: 'image/*,video/*', multiple: true, hidden: true }) as HTMLInputElement;
+    const cameraInput = el('input', { 'data-project-mutation': '', type: 'file', accept: 'image/*', capture: 'environment', hidden: true }) as HTMLInputElement;
     const attach = async (files: readonly File[]): Promise<void> => {
       if (files.length === 0) return;
       ctx.store.assertMutationAllowed();

@@ -6,3 +6,5 @@
 @import '../ui/projectScene/materialControls.css';
 @import '../ui/projectScene/projectWorkspace.css';
 @import './workspace.css';
+
+.lv-third-party-notice { display: inline-block; color: var(--lv-muted, #5d5b51); font-size: .8rem; padding: .65rem 0; text-underline-offset: .18em; }

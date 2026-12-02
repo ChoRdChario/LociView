@@ -103,7 +103,7 @@ export function mountHome(root: HTMLElement, deps: HomeDeps) {
   const fileInput = el('input', {
     type: 'file',
     // No accept filter: custom .lociview UTI may otherwise be hidden on iPhone.
-    style: 'display:none',
+    hidden: true,
   }) as HTMLInputElement;
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];

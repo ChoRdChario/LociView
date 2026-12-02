@@ -354,6 +354,7 @@ export const projectSceneApplicationImports:Readonly<Record<string,readonly stri
     "three"
   ],
   "src/projectScene/reviewWorkspace.ts": [
+    "../ui/projectScene/thirdPartyNotice",
     "../ui/projectScene/storageFeedback",
     "../domain/values",
     "../domain/portableMedia",
@@ -582,6 +583,7 @@ export const projectSceneApplicationImports:Readonly<Record<string,readonly stri
     "three/addons/loaders/GLTFLoader.js"
   ],
   "src/projectScene/validationWorkspace.ts": [
+    "../ui/projectScene/thirdPartyNotice",
     "../projectMetadata/format",
     "../projectPackage/reviewArchive",
     "../domain/values",

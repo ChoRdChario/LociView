@@ -31,6 +31,7 @@ The [scene-specific placement contract](specs/08e-scene-model-placement.md) defi
 | Storage, journal, Native package and migration boundaries | [specification 02](specs/02-storage-package-migration.md) |
 | Adoption, device/performance and release gates | [specification 03](specs/03-gates-and-delivery.md), [G0 coverage](g0/g0-coverage-map.md) |
 | Private iPhone Safari test delivery | [specification 12](specs/12-private-iphone-preview-delivery.md) |
+| Candidate CSP and third-party notices | [13](specs/13-candidate-delivery-security.md), bounded Desktop/offline/private-preview delivery; no deployment or license adoption |
 | Approved PC startup and offline preparation | [09](specs/09-desktop-offline-candidate-proposal.md), including PO-approved§9/§9.1: one PC app for connected/offline startup, initial app-only automatic preparation and safe update/repair/removal in Settings; §10 same-build/SRI boot-resource repair approved2026-11-06, bounded implementation/automated checks completed. Internal artifact/legacy boundaries and saved data retained. Evidence in todo; no origin migration, old-viewer offline or release credit |
 | LociMyu → Native conversion | [specification 04](specs/04-locimyu-conversion.md) |
 | Project/Scene team work and TEAM-FLOW-01 | [specification 05](specs/05-project-scene-team-workflow.md), especially §§7.5, 12.6, 13.2 |

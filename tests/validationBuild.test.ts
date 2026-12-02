@@ -23,6 +23,10 @@ describe('approved static validation build', () => {
     expect(validation.build?.assetsInlineLimit).toBe(0);
     expect(validation.publicDir).toBe(false);
     expect(validation.plugins).toEqual([expect.objectContaining({ name: 'lociview-static-validation-shell' })]);
+    for (const build of [ordinary, spark, validation]) {
+      expect(build.build?.sourcemap).toBe(true);
+      expect(build.resolve).toBeUndefined();
+    }
   });
 
   it('uses the same HTML with an honest startup state, no old controls or public favicon', async () => {
@@ -44,16 +48,25 @@ describe('approved static validation build', () => {
   it('keeps static Desktop free of PWA and isolates the explicitly approved offline artifact', () => {
     const desktop=resolve('project-scene-desktop'),offline=resolve('project-scene-offline');
     expect(desktop.build?.outDir).toBe('desktop-dist');expect(desktop.publicDir).toBe(false);
-    expect(desktop.plugins).toEqual([expect.objectContaining({name:'lociview-static-validation-shell'})]);
+    expect(desktop.plugins).toEqual([
+      expect.objectContaining({name:'lociview-static-validation-shell'}),
+      expect.objectContaining({name:'lociview-candidate-delivery'}),
+    ]);
     expect(offline.build?.outDir).toBe('offline-desktop-dist');expect(offline.publicDir).toBe(false);
     expect(offline.build?.rollupOptions?.input).toEqual({main:'index.html'});
     expect(offline.plugins).toEqual([
       expect.objectContaining({name:'lociview-static-validation-shell'}),
+      expect.objectContaining({name:'lociview-candidate-delivery'}),
       expect.objectContaining({name:'lociview-offline-owned-icons-and-closure'}),
       expect.objectContaining({name:'test-pwa',options:expect.objectContaining({strategies:'injectManifest',srcDir:'src/platform',filename:'desktop-offline-sw.ts',injectRegister:null,registerType:'prompt',manifestFilename:'desktop-offline.webmanifest',
-        injectManifest:expect.objectContaining({globPatterns:['**/*'],globIgnores:['**/*.map'],rollupFormat:'iife'})})}),
+        injectManifest:expect.objectContaining({globPatterns:['**/*'],globIgnores:['**/*.map'],rollupFormat:'iife',
+          buildPlugins:{vite:[expect.objectContaining({name:'lociview-worker-notice-check'})]}})})}),
     ]);
-    const pwa=(offline.plugins![2] as unknown as {options:{manifest:Record<string,unknown>}}).options;
+    for (const build of [desktop, offline]) {
+      expect(build.build?.sourcemap).toBe(false);
+      expect(build.resolve?.alias).toEqual([{find:/^cbor-x$/,replacement:'cbor-x/index-no-eval'}]);
+    }
+    const pwa=(offline.plugins![3] as unknown as {options:{manifest:Record<string,unknown>}}).options;
     expect(pwa.manifest).not.toHaveProperty('file_handlers');expect(pwa.manifest).not.toHaveProperty('share_target');
     expect(offline.define?.__DESKTOP_OFFLINE_BUILD_ID__).not.toEqual(resolve('project-scene-offline').define?.__DESKTOP_OFFLINE_BUILD_ID__);
   });

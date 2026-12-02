@@ -1,3 +1,4 @@
+import { watchCandidatePolicy } from './candidatePolicy';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -115,6 +116,7 @@ for (const touch of [false, true])
       const sharedTitle = touch && kind === 'GS' ? ('塗装の確認' + '対象の詳細を示す長い日本語の記録名'.repeat(32)).slice(0, 512) : '塗装の確認';
       const reviewSceneName = touch && kind === 'GS' ? ('監修用' + '外板と内部の記録を照合する長い日本語のシーン名'.repeat(16)).slice(0, 256) : '監修用';
       const sender = await browser.newContext(options), receiver = await browser.newContext(options);
+      const senderPolicy = await watchCandidatePolicy(sender), receiverPolicy = await watchCandidatePolicy(receiver);
       try {
         const page = await sender.newPage();
         await page.goto(baseURL!);
@@ -664,7 +666,7 @@ for (const touch of [false, true])
         throw error;
       } finally {
         await receiver.close();
-        await sender.close();
+        await sender.close(); expect(senderPolicy).toEqual([]); expect(receiverPolicy).toEqual([]);
       }
     });
   }

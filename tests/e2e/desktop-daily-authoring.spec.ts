@@ -1,3 +1,4 @@
+import { watchCandidatePolicy } from './candidatePolicy';
 import {test, createBrowserProfile} from '../helpers/browserProfile';
 import { desktopOrigin, desktopEntry } from './desktopEntry';
 import { ownedServer } from '../offline-e2e/server';
@@ -39,7 +40,7 @@ test('daily Scene and Caption organization, tags, alignment, settings and files 
   const origin = server ? new URL(server.url).origin : desktopOrigin, entry = server?.url ?? desktopEntry;
   const contexts = new Set<BrowserContext>(), errors: string[] = [], remote: string[] = [];
   const launch = async (ownedProfile=profile) => {
-    const context = await chromium.launchPersistentContext(ownedProfile, { channel: 'chromium', headless: true, viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block', acceptDownloads: true }); contexts.add(context);
+    const context = await chromium.launchPersistentContext(ownedProfile, { channel: 'chromium', headless: true, viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block', acceptDownloads: true }); contexts.add(context); await watchCandidatePolicy(context, errors);
     await context.addInitScript(()=>{const urls:string[]=[];(window as any).__releasedMediaUrls=urls;const revoke=URL.revokeObjectURL;URL.revokeObjectURL=function(url:string){urls.push(url);return revoke.call(URL,url);};});
     await context.route('**/*', route => { const u = new URL(route.request().url()); if (u.origin === origin || ['blob:', 'data:'].includes(u.protocol)) return route.continue(); remote.push(u.href); return route.abort('blockedbyclient'); });
     const page = context.pages()[0] ?? await context.newPage(); page.setDefaultTimeout(15_000); page.on('pageerror', e => errors.push(e.message)); page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
