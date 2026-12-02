@@ -3203,6 +3203,17 @@ its owned root has a pending restore, but ordinary writes are refused. Staging
 retains the owning-pending-job guard for both reads and writes. Neither fence
 grants the underlying logical Project lease.
 
+**Default write-fence implementation repair (2026-12-02):** When no optional
+`assertWritable` exists, execute the default read fence once at each existing
+before/after write-fence call site. Do not run the same check twice with no
+intervening writable assertion. This does not combine separate public operations
+or the two sides of a mutation, lazy stream pull or outer write lease. With an
+explicit `assertWritable`, retain selection → writability → selection; the
+combined selected-generation branch also remains unchanged. Verify FS and IDB
+before/after order, refusal during a write, lease/stream release and existing
+staging/recovery checks. Measure normal browser elapsed time separately from
+check counts; this repair does not authorize the proposed 06m receipt-wide scope.
+
 **Selected restore write fence refinement (2026-11-04):** For an existing
 non-original generation opened by `BackupRestoreJob.openSelected`, the two
 write conditions use one fresh complete root control audit at each existing

@@ -94,7 +94,8 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
   const check = () => checkState(assertSelected);
   const checkWrite = async () => {
     if (assertSelectedWritable) return checkState(assertSelectedWritable);
-    await check(); if (assertWritable) await assertWritable(); await check();
+    if (!assertWritable) return check();
+    await check(); await assertWritable(); await check();
   };
   const ownPath = (path: string, listing = false) => {
     const canonical = canonicalPath(path, listing);

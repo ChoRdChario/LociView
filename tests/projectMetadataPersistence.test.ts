@@ -648,6 +648,30 @@ describe('local generation capabilities (ports only, not backup restore/selectio
     }finally{spy.mockRestore();lease.release();await scope.dispose();}
   });
 
+  it.each(['fs', 'idb'] as const)('keeps one default audit on both sides of %s writes and refuses retirement', async kind => {
+    const f = local(), events: string[] = [], base = f.original.storage();
+    let allowed = true, retireDuringWrite = false;
+    const assertSelected = async () => { events.push('audit'); if (!allowed) throw Error('Retired'); };
+    const write = f.fs.writeText.bind(f.fs);
+    const fsWrite = vi.spyOn(f.fs, 'writeText').mockImplementation(async (path, text) => {
+      events.push('write'); await write(path, text); if (retireDuringWrite) allowed = false;
+    });
+    const scope = await openWorkspaceGeneration(f.fs, { generationId: nextId, allowCreate: true, assertSelected },
+      async () => ({ dispose: async () => {}, factory: () => ({ ...base, save: async (key, bytes) => {
+        events.push('write'); await base.save(key, bytes); if (retireDuringWrite) allowed = false;
+      } }) }));
+    const perform = () => kind === 'fs' ? scope.fs.writeText(`${scope.fs.projectRoot}/test`, 'saved') :
+      scope.factory().save(['test'], new Uint8Array([1]));
+    try {
+      events.length = 0; await perform(); expect(events).toEqual(['audit', 'write', 'audit']);
+      events.length = 0; await underWriteLease(scope.fs, perform);
+      expect(events).toEqual(['audit', 'audit', 'write', 'audit', 'audit']);
+      events.length = 0; retireDuringWrite = true;
+      await expect(perform()).rejects.toThrow('Retired'); expect(events).toEqual(['audit', 'write', 'audit']);
+      events.length = 0; await expect(perform()).rejects.toThrow('Retired'); expect(events).toEqual(['audit']);
+    } finally { fsWrite.mockRestore(); await scope.dispose(); }
+  });
+
   it('runs one fresh combined audit at each selected write fence and refuses stale success', async () => {
     const f = local(), entered = deferred(), release = deferred();
     const selected = setup(f.fs);

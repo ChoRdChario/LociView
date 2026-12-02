@@ -8,11 +8,19 @@ and [earlier working records](../docs/history/development-through-2026-10-28/tas
 retain qualifications and failures. Their Current/Next headings are not an active
 queue or renewed approval requirements.
 
-## Current — retained Native point colors and measured waits
+## Current — default staging write fences
+
+- 2026-12-02: 復元準備中の既定write-fenceで、処理を挟まず同じ確認を2回行っていた部分を整理。仕様06の既定read-fence契約に沿い、各FS/IDB操作・stream・leaseの前後を1回ずつ確認する。明示的writabilityの三段確認とcombined監査、保存後照合、中断復旧は維持。[仕様06](../docs/specs/06-project-package-wire.md)
+- 変更前の同じ2試験の失敗を保持し、FS/IDBの確認順序・途中失効と既存generation試験48件を通過。最終ソースで型・全体161ファイル3,796件成功（既存の想定失敗16・todo21、試験25分59.8秒）、通常/harness/validation/Desktop/offlineビルド、offline・HEIC隔離を通過。
+- 同一バックアップ・固定ビルド・専用ChromiumのPC／タッチ相当で、診断なし各3回の前後比較を実行。計12回の復元→本文編集→実ファイル保存→同じブラウザ保存領域のcold再開が成功。出力の43素材・原履歴・本文を照合。生成ファイルを別環境へ再復元した証拠とは区別する。
+- 時間の範囲が重なり、他アプリの負荷もあるため実時間の高速化は立証できない。機能の整合性と速度を分け、性能の退行なしとも断定しない。処理の重複整理としての限定修正であり、速度保証や高速化採用ゲートの合格ではない。
+- 次: 検査記録単位で監査を集約する評価を追加承認済み。原本・保存後照合・中断復旧を保持し、既契約修正後を比較元に評価する。実機Safari、上流依存の通知、実ホスト・配布の保留は継続。今回の変更による公開・私的配信は行わない。
+
+## Previous — retained Native point colors and measured waits
 
 - 2026-12-02: 検査済みの旧Native ASCII XYZ/RGB点群で、Three 186の色量子化により完全照合が失敗していた問題を修正。原RGBを公開APIで別属性として読み、丸め前のFloat32色へ戻して一時属性を除く。限定した入力指定も照合キーへ結び、既存の180/186の型・値・材質・path照合は維持した。一般PLY・Mesh・GSの解釈、保存形式、原本は変更しない。[仕様07j §7.2](../docs/specs/07j-three-186-compatibility-proposal.md)
 - 中間色を含む256段階の原値、原本不変、入力範囲外・属性改変の拒否、取消・失敗時の資源解放を検証。変更前の同じ試験の失敗を保持し、修正後の関連39件と型検査を通過。専用ChromiumのPC／タッチ相当で点群＋GS表示→本文編集→端末保存→再開の2ケースを通過。再開後は点群の実描画と本文を確認した。CSPは初回・再開の各documentで従来条件を維持する。
-- 読み取り専用の独立差分レビューと実際のNeonレビューに重大な残件なし。全体チェックは161ファイル・3,794件成功（既存の想定失敗16・todo21を維持、試験19分56秒）。型・通常／harness／validation／Desktop／offlineビルド、offline・HEIC隔離を通過。私的候補21ファイルは抽出確認のみで配信しない。結果と公開する差分を固定後、限定コミット・PushとCIを確認する。既存の未コミット変更・私的原本・監査資料は含めない。配布保留と実機Safari未確認は維持する。
+- 読み取り専用の独立差分レビューと実際のNeonレビューに重大な残件なし。全体チェックは161ファイル・3,794件成功（既存の想定失敗16・todo21を維持、試験19分56秒）。型・通常／harness／validation／Desktop／offlineビルド、offline・HEIC隔離を通過。私的候補21ファイルは抽出確認のみで配信しない。限定コミット98591cfをg0-baselineへPushし、[exact-commit CI](https://github.com/ChoRdChario/LociView/actions/runs/46870847165)を通過。配信はしていない。既存の未コミット変更・私的原本・監査資料は含めない。配布保留と実機Safari未確認は維持する。
 - 次の接続単位: Ki-84／50万点SH4を固定ビルド・同一入力・専用プロファイルでPC／タッチ各3回測る。先読本文、編集可能、実カメラ操作、本文自動保存、ファイル引渡し、ブラウザ終了後再開を区別し、待ち時間の大きい1〜2工程だけ改善する。保存・復旧の照合境界は変えず、契約変更が必要な部分だけ具体案へ分離する。公開・私的配信は更新しない。
 - 別残件: 限定PLYヘッダ補助の単独呼出し時にもmagic行を厳密化する案は、現行Native入口の先行検査で拒否されるため本単位を延長しない。配布前のSpark／Automerge通知の上流証拠不足、実機Safari・実ホストの確認は引き続き残る。
 
