@@ -31,7 +31,9 @@ import { contextHelp, mountContextHelp } from './contextHelp';
 import { editOnly, displayMode } from './modePresentation';
 import { createCameraGizmo } from './cameraGizmo';
 import { saveStatus } from './saveStatus';
-import { appendThirdPartyNotice } from './thirdPartyNotice';
+import { createProjectWorkspaceHelp } from './projectWorkspaceHelp';
+import { createWorkspaceSheetController } from './projectWorkspaceSheets';
+import { createWorkspaceMarkers } from './projectWorkspaceMarkers';
 
 const id = (prefix: string) => `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`;
 const emptyMemory = (): SceneUiMemory => ({ selectedCaptionId: null, search: '', listScrollTop: 0, pinColors: null, ownerFilter: { kind: 'all' } });
@@ -46,52 +48,28 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   const button = (text: string, action: (event: MouseEvent) => void) => { const b = make('button', text); b.type = 'button'; b.addEventListener('click', event => { if (!b.disabled && !disposed) action(event); }); return b; };
   const root = make('main'); root.className = 'lv-project-workspace';
   const stopHelp = mountContextHelp(document, root);
-  const header = make('header'), introduction = make('p', 'LociViewは3Dモデルと記録を編集できるアプリです。');
+  const header = make('header');
   const headerActions = make('div'); headerActions.className = 'lv-workspace-actions';
-  const projectTitle = make('h1'), resumeStatus = make('p'), fileStatus = make('p'), help = make('details');
+  const projectTitle = make('h1'), resumeStatus = make('p'), fileStatus = make('p');
   projectTitle.setAttribute('aria-label', 'プロジェクト名'); resumeStatus.setAttribute('aria-label', '再開データの状態');
   fileStatus.tabIndex = -1;
   const fileStateText = make('span'), fileNameText = make('span');
   fileNameText.className = 'lv-save-filename'; fileNameText.hidden = true; fileStatus.append(fileStateText, fileNameText);
-  help.setAttribute('aria-label', 'ヘルプ'); help.append(make('summary', 'ヘルプ'), introduction);
-  for (const [title, text] of [
-    ['はじめる', 'ピンや一覧の記録を選ぶと、本文と写真を読めます。'],
-    ['記録する', '「新規ピンを追加」で場所を選び、矢印で調整して「ここに記録を作る」で確定します。表面が見つからない場合はモデルの原点から調整できます。'],
-    ['保存と共有', 'ブラウザのデータを削除すると、再開データも失われます。「ファイルに保存」でバックアップを作れます。「共有」では全体か一部を選んで書き出せます。更新ファイルは同じプロジェクトへ取り込めます。保存先のファイルは、必要に応じてファイル欄から照合できます。'],
-    ['困ったとき', '更新に失敗したら入力を保持したまま「更新を再試行」を選択します。競合は「状態を確認」から残す内容を選択します。3D表示だけに問題がある場合は「3D表示を再試行」を選択してください。'],
-  ]) help.append(make('h3', title), make('p', text));
-  const storageHelp = make('details'), storageStatus = make('p'); let storageChecking = false, storageEpoch = 0;
   let storageFailure:{diagnostic:string|undefined;text:string;details?:string}|undefined;
   function failureMessage(state=ports.status()): string {
     if (storageFailure && storageFailure.diagnostic===state.error) return storageFailure.text;
     if (!state.error) return '';
     return failurePresentation(state.error,'変更を保存できません。入力を保持しています。再試行してください。').message;
   }
-  storageHelp.setAttribute('aria-label', 'このサイトの保存容量'); storageStatus.setAttribute('role', 'status');
-  const storageCheck = button('保存容量を確認', () => { void queryStorage(); });
-  storageHelp.append(make('summary', 'このサイトの保存容量'),
-    contextHelp(document, 'このサイト全体の推定値です。プロジェクト単独の容量や端末の空き容量を示すものではありません。保存できるかは実際の保存結果で確認してください。', [storageCheck]), storageCheck, storageStatus);
-  help.append(storageHelp);
-  appendThirdPartyNotice(document, help);
-  const operationFailureDetails = createFailureDetails(document); help.append(operationFailureDetails.root);
-  async function queryStorage() {
-    if (disposed || storageChecking) return;
-    const epoch = ++storageEpoch; storageChecking = true; storageCheck.disabled = true; storageStatus.textContent = '保存容量を確認しています。';
-    try {
-      const estimate = await ports.storageEstimate?.(); if (disposed || epoch !== storageEpoch) return;
-      const finite = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
-      const usage = finite(estimate?.usage), quota = finite(estimate?.quota);
-      const bytes = (n: number | null) => {
-        if (n === null) return '不明';
-        const units = ['B', 'KB', 'MB', 'GB', 'TB']; let unit = 0;
-        while (n >= 1000 && unit < units.length - 1) { n /= 1000; unit++; }
-        return `${n.toLocaleString('ja-JP', { maximumFractionDigits: 1 })} ${units[unit]}`;
-      };
-      storageStatus.textContent = usage === null && quota === null ? 'この環境では保存容量の目安を確認できません。' :
-        `使用量の目安：${bytes(usage)}。保存上限の目安：${bytes(quota)}。`;
-    } catch { if (!disposed && epoch === storageEpoch) storageStatus.textContent = '保存容量を確認できませんでした。もう一度確認できます。'; }
-    finally { if (!disposed && epoch === storageEpoch) { storageChecking = false; storageCheck.disabled = false; } }
-  }
+  const helpPanel = createProjectWorkspaceHelp(document, {
+    storageEstimate: ports.storageEstimate,
+    isDisposed: () => disposed,
+    onOpenProject: () => {
+      const open = () => { if (!disposed && !busy && !dirty() && !ports.otherPending() && !ports.projectNavigationBlocked?.()) ports.openProject?.(); };
+      if (needsCaptionFlush()) void afterCaptionFlush(open); else open();
+    },
+  });
+  const help = helpPanel.root, { resumeNotice, otherProject, operationFailureDetails } = helpPanel;
   const identity = make('div'); identity.className = 'lv-project-identity';
   const saveSummary = make('div'), browserState = make('div'), savedFileState = make('div');
   saveSummary.className = 'lv-save-summary'; saveSummary.setAttribute('role', 'group'); saveSummary.setAttribute('aria-label', '保存状況');
@@ -101,12 +79,6 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   browserState.append(browserLabel, resumeStatus); savedFileState.append(fileLabel, fileStatus);
   saveSummary.append(browserState, savedFileState); identity.append(projectTitle, saveSummary);
   const headerTools = make('div'); headerTools.className = 'lv-header-tools'; headerTools.append(headerActions, help); header.append(identity, headerTools);
-  const resumeNotice = make('p'); resumeNotice.setAttribute('role', 'status');
-  const otherProject = button('プロジェクトを選ぶ', () => {
-    const open = () => { if (!disposed && !busy && !dirty() && !ports.otherPending() && !ports.projectNavigationBlocked?.()) ports.openProject?.(); };
-    if (needsCaptionFlush()) void afterCaptionFlush(open); else open();
-  });
-  help.append(resumeNotice, otherProject);
   const status = make('p'); status.setAttribute('role', 'status'); status.className = 'lv-operation-status';
   const retry = button('更新を再試行', () => { void runRetry(); }); header.append(status, retry);
   const revise = button('入力を修正する', () => {
@@ -128,7 +100,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   const stageVisible = () => compactSurface === 'stage' || !compactLayout() || inlinePreview();
   const showStage = button('3D', () => { if(!viewBlocked()){cancelPinReturn(); compactSurface = 'stage'; render();} });
   compactNavigation.append(showStage);
-  const stage = make('section'), canvas = make('canvas'), markers = make('div');
+  const stage = make('section'), canvas = make('canvas');
   stage.className = 'lv-project-stage'; canvas.setAttribute('aria-label', '3Dモデルの表示'); canvas.tabIndex = 0;
   const viewportStatus = make('p'); viewportStatus.setAttribute('role', 'status'); viewportStatus.className = 'lv-project-viewport-status';
   const retryViewport = button('3D表示を再試行', () => viewAction(() => viewport.retry()));
@@ -141,13 +113,70 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     }
   });
   searchRecords.className = 'lv-stage-search';
-  markers.className = 'lv-project-markers';
+  const pressedPointers = new Set<number>();
+  let hoveredCaptionId: string | null = null;
+  let hoverSource: 'list' | 'marker' | 'window' | null = null;
+  let hoverSceneId = '';
+  const setLinkedHover = (captionId: string | null, source: 'list' | 'marker' | 'window') => {
+    if (disposed) return;
+    if (captionId === null) {
+      if (hoverSource !== source) return;
+      hoveredCaptionId = null;
+      hoverSource = null;
+    } else if (choosing || mobileLayout?.matches) {
+      return;
+    } else {
+      hoveredCaptionId = captionId;
+      hoverSource = source;
+    }
+    list.setLinkedHover(hoveredCaptionId);
+    markersLayer.setLinkedHover(hoveredCaptionId);
+    windows?.setLinkedHover(hoveredCaptionId);
+  };
+  const clearLinkedHover = () => {
+    if (hoveredCaptionId === null && hoverSource === null) return;
+    hoveredCaptionId = null;
+    hoverSource = null;
+    list.setLinkedHover(null);
+    markersLayer.setLinkedHover(null);
+    windows?.setLinkedHover(null);
+  };
+  const markersLayer = createWorkspaceMarkers(document, {
+    pressedPointers,
+    getToken: () => provider().token,
+    getInstalledToken: () => installedViewportInput?.token,
+    getSceneId: () => sceneId,
+    getViewportStatus: () => viewport.read(),
+    readPins: () => viewport.read().pins,
+    isDisposed: () => disposed,
+    isChoosing: () => choosing,
+    isMarkerActivateBlocked: () => disposed || windowMoving || ports.otherPending(),
+    isNavigationBlocked: () => cameraNavigationBlocked(),
+    isDragBlocked: () => disposed || (busy || !!pending) && !autosave?.saving || windowMoving || ports.otherPending() || composingInput(),
+    invalidateGesture: () => invalidateGesture(),
+    reservePointer: active => viewport.reservePointer(active),
+    canNavigateCamera: () => !!viewport.navigateCamera,
+    navigateCamera: event => viewport.navigateCamera?.(event) ?? false,
+    onHover: id => setLinkedHover(id, 'marker'),
+    onSelect(target) {
+      const select = () => {
+        if (disposed || dirty() || busy || ports.otherPending() ||
+          !projectCaptions(provider(), sceneId).some(caption => caption.id === target)) return;
+        selectCaption(target, { openWindow: !mobileLayout?.matches });
+        if (mobileLayout?.matches) { mobilePin = { sceneId, captionId: target }; task = 'captions'; compactSurface = 'stage'; }
+        render();
+        if (mobileLayout?.matches) mobilePinCallout.focus();
+        else list.revealSelected();
+      };
+      if (needsCaptionFlush()) void afterCaptionFlush(select); else select();
+    },
+  });
+  const markers = markersLayer.root;
   const cameraSurface = createPinCameraSurface(document, canvas, searchRecords, markers, stageDisplay, () => {
     invalidateGesture();
     return !disposed && (!(busy || pending) || !!autosave?.saving) && !windowMoving && !ports.otherPending() && !composingInput() && !choosing;
-  }, activateMarker);
+  }, (marker, event) => markersLayer.activateMarker(marker, event));
   stageDisplay.append(cameraSurface);
-  const markerById = new Map<string, HTMLButtonElement>(), markerNodes = new Set<HTMLButtonElement>();
   const viewportTools = make('section'); viewportTools.className = 'lv-project-viewport-tools'; viewportTools.setAttribute('aria-label', '3D表示の操作');
   const viewportFailureDetails = createFailureDetails(document);
   viewportTools.append(viewportStatus, retryViewport, viewportFailureDetails.root);
@@ -436,10 +465,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     attachmentId: string; eventId: string; orderKey: string; recordApplied: boolean };
   let selectedMedia: SelectedMedia | null = null;
   let gesture: { pointerId: number; action: PinAction | null; token: string; sceneId: string; receipt: string; x: number; y: number; left: number; top: number; width: number; height: number; generation: number; shifted: boolean; color: string } | null = null;
-  let gestureGeneration = 0, gestureContext = ''; const pressedPointers = new Set<number>();
-  let markerNavigation: { id: string; pointer: number; node: HTMLButtonElement; token: string; scene: string;
-    startX: number; startY: number; x: number; y: number; kind: 'orbit' | 'pan'; started: boolean } | null = null;
-  let markerNavigationSerial = 0, skipMarkerClick: HTMLButtonElement | null = null;
+  let gestureGeneration = 0, gestureContext = '';
   let rendering = false, renderAgain = false, windowMoving = false;
   let viewportFeedback = '';
   const memories = new Map<string, SceneUiMemory>();
@@ -536,7 +562,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   };
   const list = createCaptionListControls(document, handleListPlan, active => {
     composing = active; if (!active) autosave?.changed(); render();
-  }, {compact:true,recordActions:{
+  }, {compact:true,onHover: id => setLinkedHover(id, 'list'),recordActions:{
     selectsTarget: !!autosave, available:()=>!ports.readOnly&&ports.mode!=='view',
     invoke(action,captionId,token,ownerScene){
       if(disposed||sceneId!==ownerScene||provider().token!==token)return;
@@ -742,35 +768,12 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   captionToolbar.append(pinArea,list.root.children[0]!);list.root.insertBefore(captionToolbar,list.root.children[0]??null);
   list.tools.append(recordTools);addPin.className='lv-caption-add';editOnly(movePin,parent);
   captionPanel.className='lv-caption-task';
-  addSettings.addEventListener('toggle', positionRecordSheets);
-  addSettings.addEventListener('click', event => {
-    if ((event.target as Element)?.closest?.('summary') && composingInput()) event.preventDefault();
-  });
-  addSettings.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || event.isComposing || composingInput() || busy || pending || ports.otherPending()) return;
-    event.preventDefault(); addSettings.open = false; advancedSummary.focus?.({ preventScroll: true });
-  });
   const refreshPicker = () => {
     if (addSettings.open && inclusion.root.open && !disposed) inclusion.render(includeContext());
   };
   // Native disclosure events can coalesce. Always read the current open state.
   inclusion.root.addEventListener('toggle', refreshPicker);
   addSettings.addEventListener('toggle', refreshPicker);
-  function positionRecordSheets(){
-    const win=document.defaultView, sheet=advancedSheet; if(!win || !addSettings.open)return;
-    const rect=advancedSummary.getBoundingClientRect?.(); if(!rect)return;
-      const width=Math.min(380,Math.max(120,win.innerWidth-24)),above=win.innerHeight-rect.bottom<180&&rect.top>win.innerHeight/2;
-      const max=Math.max(100,Math.min(420,above?rect.top-20:win.innerHeight-rect.bottom-20));
-      sheet.style.width=`${width}px`;sheet.style.left=`${Math.max(12,Math.min(win.innerWidth-width-12,rect.right-width))}px`;sheet.style.maxHeight=`${max}px`;
-      sheet.style.top=above?'auto':`${rect.bottom+8}px`;sheet.style.bottom=above?`${win.innerHeight-rect.top+8}px`:'auto';
-  }
-  const closeRecordSheets=(event:Event)=>{
-    if(composingInput())return;
-    const target=event.target as Node|null;if(!target)return;
-    if(addSettings.open && !addSettings.contains(target))addSettings.open=false;
-  };
-  document.addEventListener?.('pointerdown',closeRecordSheets,true);
-  document.addEventListener?.('focusin',closeRecordSheets);
   const captionContent=make('div');captionContent.className='lv-caption-content';
   const captionSubject = make('div'); captionSubject.className = 'lv-caption-subject'; captionSubject.append(detailHeading, locatePin);
   const captionHeading=make('div');captionHeading.className='lv-caption-heading';captionHeading.append(captionSubject,captionNavigation);
@@ -847,18 +850,25 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   captionContent.insertBefore(organization.tagsRoot, detail.mediaSlot.nextSibling);
   captionContent.append(organization.captionRoot, deletionArea); beginDelete.hidden=true;
   help.append(organization.displayNameBadge); headerTools.append(organization.settingsRoot);
-  const wrapDisclosure=(disclosure:HTMLDetailsElement)=>{const panel=make('div');panel.className='lv-header-sheet';
-    for(const child of Array.from(disclosure.children).slice(1))panel.append(child);disclosure.append(panel);return panel;};
-  const helpSheet=wrapDisclosure(help),settingsSheet=wrapDisclosure(organization.settingsRoot);
-  function positionHeaderSheets(){
-    const win=document.defaultView;if(!win)return;
-    for(const [entry,panel] of [[help,helpSheet],[organization!.settingsRoot,settingsSheet]] as const){
-      if (!entry.open) continue;
-      const rect=entry.getBoundingClientRect?.();if(!rect)continue;
-      const top=Math.min(rect.bottom+8,Math.max(12,win.innerHeight-180));panel.style.top=`${top}px`;panel.style.maxHeight=`${Math.max(120,win.innerHeight-top-12)}px`;
-    }
-  }
-  document.defaultView?.addEventListener('resize',positionHeaderSheets);
+  const sheets = createWorkspaceSheetController(document, {
+    root,
+    help,
+    settingsRoot: organization.settingsRoot,
+    addSettings,
+    advancedSummary,
+    advancedSheet,
+    detailPane,
+    listRoot: list.root,
+    modelsRoot: () => panels.get('models')?.root,
+    materialsRoot: () => panels.get('materials')?.root,
+    mobileLayout,
+    isDisposed: () => disposed,
+    isComposingInput: composingInput,
+    isActionBlocked: () => busy || !!pending || ports.otherPending(),
+    isDisclosureBlocked: () => ports.otherPending() || ports.disclosureOpening?.() === false,
+    onBlockedDisclosureOpen: () => { feedback = 'ファイルの操作を完了してください。'; render(); },
+  });
+  const settingsSheet = sheets.settingsSheet;
   const renderResponsive = () => {
     if (!mobileLayout?.matches && mobilePin?.sceneId === sceneId) {
       if (memory().selectedCaptionId === mobilePin.captionId) openCaptionWindow(mobilePin.captionId);
@@ -869,44 +879,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   document.defaultView?.addEventListener('resize',renderResponsive);
   mobileLayout?.addEventListener?.('change',renderResponsive);
   document.addEventListener?.('visibilitychange', render);
-  const visualViewport = document.defaultView?.visualViewport;
-  function positionMobileEditor() {
-    const focused = document.activeElement;
-    const modelField = focused?.matches?.('input[type="number"]:not([readonly])') && panels.get('models')?.root.contains(focused) ? focused.closest('label') : null;
-    const editing = mobileLayout?.matches && focused && (
-      detailPane.contains(focused) && focused.matches('textarea:not([readonly]), input[type="text"]:not([readonly])') ||
-      list.root.contains(focused) && focused.matches('input[type="search"]') ||
-      panels.get('materials')?.root.contains(focused) && focused.matches('input[type="text"]:not([readonly])') ||
-      modelField);
-    const height = visualViewport?.height ?? 0;
-    const covered = (document.defaultView?.innerHeight ?? 0) - height;
-    if ((editing || root.dataset.keyboard) && visualViewport?.scale === 1 && height > 0 && covered > 80) {
-      root.style.setProperty('--lv-visible-bottom', `${Math.floor(height + visualViewport.offsetTop)}px`);
-      root.dataset.keyboard = 'true';
-    } else {
-      root.style.removeProperty('--lv-visible-bottom');
-      delete root.dataset.keyboard;
-    }
-    if (modelField) modelField.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-    else if (editing && (root.dataset.keyboard || (document.defaultView?.innerHeight ?? 0) <= 480))
-      focused.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }
-  function mobileFocusChanged() { queueMicrotask(() => { if (!disposed) positionMobileEditor(); }); }
-  document.defaultView?.addEventListener('resize', positionMobileEditor);
-  visualViewport?.addEventListener('resize', positionMobileEditor);
-  root.addEventListener('focusin', mobileFocusChanged);
-  root.addEventListener('focusout', mobileFocusChanged);
-  for(const disclosure of [help,organization.settingsRoot]){
-    disclosure.addEventListener('toggle',()=>{if(disclosure.open){for(const other of [help,organization!.settingsRoot])if(other!==disclosure)other.open=false;positionHeaderSheets();}});
-    disclosure.addEventListener('click',event=>{if((event.target as Element)?.closest?.('summary') && (ports.otherPending()||ports.disclosureOpening?.()===false)){event.preventDefault();feedback='ファイルの操作を完了してください。';render();}});
-    disclosure.addEventListener('keydown',event=>{if(event.key!=='Escape'||!disclosure.open||event.defaultPrevented||event.isComposing||composingInput())return;
-      event.preventDefault();event.stopPropagation();disclosure.open=false;(disclosure.children[0] as HTMLElement|undefined)?.focus?.({preventScroll:true});});
-  }
-  const dismissHeaderSheets=(event:Event)=>{const target=event.target as Node|null;if(disposed||!target||composingInput()||event.defaultPrevented||
-    (target as Element).closest?.('.lv-context-help-note'))return;
-    for(const disclosure of [help,organization!.settingsRoot])if(disclosure.open&&!disclosure.contains(target))disclosure.open=false;
-  };
-  document.addEventListener?.('pointerdown',dismissHeaderSheets,true);document.addEventListener?.('focusin',dismissHeaderSheets);
+  viewportFailureDetails.root.addEventListener('toggle', render);
   let locationCaptions: readonly CaptionListItem[] = [];
   let pinReturn: { token: string; sceneId: string; captionId: string; displayedPhoto: boolean; fit: boolean } | undefined;
   const cancelPinReturn = () => { pinReturn = undefined; };
@@ -968,11 +941,11 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   }
   const windows = createCaptionWindowControls(document, acceptWindow, active => {
     windowMoving = active; if (rendering) renderAgain = true; else render();
-  }, captionId => mediaManager!.gallery(captionId));
+  }, captionId => mediaManager!.gallery(captionId), { onHover: id => setLinkedHover(id, 'window') });
   stageDisplay.append(windows.root);
   const mobilePinCallout = createMobilePinCallout(document,
     () => { if (!mobilePin || !mobileLayout?.matches) return; task = 'captions'; captionSurface = 'detail'; compactSurface = 'panel'; render(); detailHeading.focus({ preventScroll: true }); },
-    () => { const id = mobilePin?.captionId; mobilePin = null; render(); const marker = id && markerById.get(`${sceneId}:${id}`); (marker && !marker.hidden ? marker : canvas).focus({ preventScroll: true }); },
+    () => { const id = mobilePin?.captionId; mobilePin = null; render(); if (!markersLayer.focusMarker(sceneId, id)) canvas.focus({ preventScroll: true }); },
     () => { if (mobilePin && canLocatePin(mobilePin.captionId)) showPinLocation(mobilePin.captionId, false, true); });
   stageDisplay.append(mobilePinCallout.root);
   models = createProjectModels(document, panelHost); panels.set('models', models);
@@ -1315,9 +1288,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   const invalidateGesture = () => { gesture = null; gestureGeneration++; };
   canvas.addEventListener('pointerdown', event => {
     if (disposed) return;
-    const hadMarkerNavigation = !!markerNavigation;
-    if (markerNavigation) skipMarkerClick = markerNavigation.node;
-    finishMarkerNavigation();
+    const hadMarkerNavigation = markersLayer.cancelNavigationForCanvas();
     pressedPointers.add(event.pointerId); invalidateGesture();
     try { canvas.setPointerCapture?.(event.pointerId); }
     catch { pressedPointers.delete(event.pointerId); if (!pressedPointers.size) viewport.reservePointer(false); return; }
@@ -1377,82 +1348,6 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   });
   cameraGizmo.root.append(views.cameraControls);stageDisplay.append(cameraGizmo.root);
   const cameraNavigationBlocked=()=>disposed||(busy||!!pending)&&!autosave?.saving||windowMoving||ports.otherPending()||composingInput()||pressedPointers.size>0;
-  function finishMarkerNavigation() {
-    const held = markerNavigation; if (!held) return; markerNavigation = null;
-    pressedPointers.delete(held.pointer);
-    if (held.started) { skipMarkerClick = held.node; viewport.navigateCamera?.({ phase: 'end', id: held.id }); }
-    if (held.node.hasPointerCapture?.(held.pointer)) held.node.releasePointerCapture?.(held.pointer);
-    if (!pressedPointers.size) viewport.reservePointer(false);
-  }
-  function activateMarker(marker: HTMLButtonElement, event: MouseEvent) {
-    if (skipMarkerClick === marker) { skipMarkerClick = null; return; }
-    if (disposed || windowMoving || ports.otherPending()) return;
-    let captionId = marker.dataset.captionId;
-    if (!captionId) return;
-    if ('pointerType' in event && event.pointerType === 'touch') {
-      let closest = Infinity;
-      for (const pin of viewport.read().pins) {
-        const candidate = markerById.get(`${sceneId}:${pin.id}`);
-        if (!pin.visible || !candidate || !candidate.isConnected) continue;
-        const rect = candidate.getBoundingClientRect();
-        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) continue;
-        const distance = Math.hypot(event.clientX - rect.left - rect.width / 2, event.clientY - rect.top - rect.height / 2);
-        if (distance < closest) { closest = distance; captionId = pin.id; }
-      }
-    }
-    const target = captionId;
-    const select = () => {
-      if (disposed || dirty() || busy || ports.otherPending() ||
-        !projectCaptions(provider(), sceneId).some(caption => caption.id === target)) return;
-      selectCaption(target, { openWindow: !mobileLayout?.matches });
-      if (mobileLayout?.matches) { mobilePin = { sceneId, captionId: target }; task = 'captions'; compactSurface = 'stage'; }
-      render();
-      if (mobileLayout?.matches) mobilePinCallout.focus();
-      else list.revealSelected();
-    };
-    if (needsCaptionFlush()) void afterCaptionFlush(select); else select();
-  }
-  function bindMarkerNavigation(node: HTMLButtonElement) {
-    node.addEventListener('contextmenu', event => event.preventDefault());
-    node.addEventListener('keydown', () => { skipMarkerClick = null; });
-    node.addEventListener('pointerdown', event => {
-      skipMarkerClick = null;
-      if (event.pointerType === 'touch') return;
-      const blocked = cameraNavigationBlocked(), wasHeld = !!markerNavigation;
-      if (wasHeld) { skipMarkerClick = markerNavigation!.node; finishMarkerNavigation(); return; }
-      if (blocked || !viewport.navigateCamera || !event.isPrimary ||
-        event.button !== 0 && event.button !== 2 || event.altKey || event.metaKey || event.ctrlKey ||
-        event.button === 0 && (choosing || event.shiftKey) || ![event.clientX,event.clientY].every(Number.isFinite)) return;
-      const current = viewport.read(); if (!(current.cameraReady ?? current.ready) || current.dragging) return;
-      pressedPointers.add(event.pointerId); invalidateGesture();
-      markerNavigation = { id: `marker-camera-${++markerNavigationSerial}`, pointer: event.pointerId, node,
-        token: provider().token, scene: sceneId, startX: event.clientX, startY: event.clientY,
-        x: event.clientX, y: event.clientY, kind: event.button === 2 ? 'pan' : 'orbit', started: false };
-      try { node.setPointerCapture?.(event.pointerId); } catch { finishMarkerNavigation(); return; }
-      if (event.button === 2) event.preventDefault();
-    });
-    node.addEventListener('pointermove', event => {
-      const held = markerNavigation; if (!held || event.pointerId !== held.pointer) return;
-      if (disposed || (busy || pending) && !autosave?.saving || windowMoving || ports.otherPending() || composingInput() ||
-        pressedPointers.size !== 1 || held.token !== installedViewportInput?.token || held.scene !== sceneId ||
-        ![event.clientX,event.clientY].every(Number.isFinite) || event.buttons === 0) { finishMarkerNavigation(); return; }
-      if (!held.started) {
-        if (Math.hypot(event.clientX-held.startX,event.clientY-held.startY) <= 4) return;
-        skipMarkerClick = node;
-        held.started = viewport.navigateCamera?.({ phase: 'begin', id: held.id, kind: held.kind }) === true;
-        if (!held.started) { finishMarkerNavigation(); return; }
-      }
-      const dx = event.clientX-held.x, dy = event.clientY-held.y; held.x = event.clientX; held.y = event.clientY;
-      event.preventDefault();
-      if (!viewport.navigateCamera?.({ phase: 'move', id: held.id, dx, dy })) finishMarkerNavigation();
-    });
-    const end = (event: PointerEvent) => {
-      pressedPointers.delete(event.pointerId); invalidateGesture();
-      if (markerNavigation?.pointer === event.pointerId) finishMarkerNavigation();
-      if (!pressedPointers.size) viewport.reservePointer(false);
-    };
-    node.addEventListener('pointerup', end); node.addEventListener('pointercancel', end); node.addEventListener('lostpointercapture', end);
-  }
   const viewBlocked = () => cameraNavigationBlocked() || viewport.read().dragging;
   function paintLocatePin(pin: WorkspaceViewportPresentation['pins'][number] | undefined, compactRecord: boolean) {
     const show = !!viewport.revealPin && (compactRecord || !!pin && (!pin.visible || windows.coversPin(pin)));
@@ -1477,21 +1372,9 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     if(!mounted||disposed||rendering||!baseline?.ready||!baseline.cameraReady||frame.input!==installedViewportInput||frame.input!==baseline.input||
       frame.input.token!==baseline.input.token||frame.input.sceneId!==sceneId||!frame.input.available||frame.input.visible===false||
       frame.generation<=lastPresentationGeneration||![frame.width,frame.height].every(n=>Number.isFinite(n)&&n>0))return false;
-    const moves:{node:HTMLButtonElement;x:number;y:number;visible:boolean}[]=[];
-    const ids=new Set<string>();
-    let selectedPin: WorkspaceViewportPresentation['pins'][number] | undefined;
-    for(const pin of frame.pins){
-      if(!Number.isFinite(pin.x)||!Number.isFinite(pin.y)||ids.has(pin.id))return false;ids.add(pin.id);
-      if (pin.id===baseline.selectedPinId) selectedPin=pin;
-      const node=markerById.get(`${sceneId}:${pin.id}`);
-      if(!node){if(pin.visible)return false;continue;}
-      moves.push({node,x:pin.x,y:pin.y,visible:pin.visible});
-    }
-    for(const key of markerById.keys())if(key.startsWith(sceneId+':')&&!ids.has(key.slice(sceneId.length+1)))return false;
-    for(const move of moves){
-      const retained=markerNavigation?.node===move.node||document.activeElement===move.node;
-      move.node.hidden=!move.visible&&!retained;move.node.style.left=`${move.x}px`;move.node.style.top=`${move.y}px`;move.node.style.opacity=move.visible?'':'0';
-    }
+    const projected = markersLayer.projectFrame(sceneId, baseline.selectedPinId, frame.pins);
+    if (!projected.ok) return false;
+    const selectedPin = projected.selectedPin;
     windows.project({ready:true,sourceToken:frame.input.token,sceneId:frame.input.sceneId,width:frame.width,height:frame.height,pins:frame.pins});
     mobilePinCallout.project({ready:true,sourceToken:frame.input.token,sceneId:frame.input.sceneId,width:frame.width,height:frame.height,pins:frame.pins});
     paintLocatePin(selectedPin, false);
@@ -1516,7 +1399,8 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         (compact ? compactNavigation : sidebarToolbar).append(taskTabs);
       }
       const p = provider(), blocked = mutationBlock(), selected = memory().selectedCaptionId;
-      if (markerNavigation && (markerNavigation.token !== p.token || markerNavigation.scene !== sceneId)) finishMarkerNavigation();
+      if (hoverSceneId !== sceneId || choosing || mobileLayout?.matches) { hoverSceneId = sceneId; clearLinkedHover(); }
+      if (markersLayer.navigatingMatches(p.token, sceneId)) markersLayer.finishNavigation();
       captionPanel.dataset.selected = String(!!selected);
       root.dataset.mobileLayout = String(!!mobileLayout?.matches);
       const mobileDetail = !!mobileLayout?.matches && !!selected && captionSurface === 'detail';
@@ -1532,7 +1416,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       captionPanel.dataset.editing = String(retainEditor || hasCaptionDraft(draft) || !!selectedMedia || !!draft?.composing || positionInput() ||
         !!deletion || !!pickerScope || !!mediaManager?.hasChanges());
       displayMode(root, readDuringOutput() ? 'view' : ports.mode ?? (ports.readOnly ? 'view' : 'edit'));
-      positionHeaderSheets();
+      sheets.positionHeaderSheets();
       const summary = ports.projectStatus();
       projectTitle.textContent = summary.title?.trim() || '名前を確認できないプロジェクト';
       projectTitle.title = projectTitle.textContent;
@@ -1625,6 +1509,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         warning: pinnedCaption.needsReview || pinnedCaption.pin === 'needsReview' ? '要確認：ピン位置を確認してください。' : undefined,
         pinIssue: mobilePinIssue(pinnedCaption.pin),
         filtered: pinFiltered, locateAvailable: !pinFiltered && canLocatePin(pinnedCaption.id),
+        mediaCount: pinnedCaption.mediaCount.kind === 'value' && pinnedCaption.mediaCount.value > 0 ? pinnedCaption.mediaCount.value : undefined,
         sceneId, sourceToken: p.token } : null,
       !!mobileLayout?.matches && compactSurface === 'stage' && document.hidden !== true && !mediaWork.active);
       addPin.disabled = (!!blocked || dirty()) && !canFlushCaption() || !sceneId;
@@ -1743,8 +1628,6 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       showStage.setAttribute('aria-pressed', String(compactSurface === 'stage'));
       const seen = viewport.read();
       const extent = canvas.getBoundingClientRect?.() ?? { width: 0, height: 0 };
-      windows.project({ ready: seen.ready, sourceToken: seen.token, sceneId: seen.sceneId, width: extent.width, height: extent.height, pins: seen.pins });
-      mobilePinCallout.project({ ready: seen.ready, sourceToken: seen.token, sceneId: seen.sceneId, width: extent.width, height: extent.height, pins: seen.pins });
       viewportStatus.dataset.busy = String(!!ports.presentation?.()?.busy || !!seen.loading);
       canvas.setAttribute('aria-busy', viewportStatus.dataset.busy);
       const viewportFailure = [viewportFeedback, seen.issue, ports.presentation?.()?.reason].filter(Boolean).map(error => failurePresentation(error, '3Dを表示できません。記録は保持しています。「3D表示を再試行」を選択してください。'));
@@ -1757,6 +1640,11 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       viewportStatus.hidden = !viewportMessage;
       if (drawingNotice.textContent !== (seen.drawingNotice ?? '')) drawingNotice.textContent = seen.drawingNotice ?? '';
       retryViewport.hidden = !seen.issue && !viewportFeedback&&!seen.retryAvailable; retryViewport.disabled = viewBlocked();
+      // Measure only after this semantic render has settled the stage controls.
+      // Camera-only presentation frames reuse the resulting obstacle geometry.
+      windows.invalidateObstacles(); mobilePinCallout.invalidateObstacles();
+      windows.project({ ready: seen.ready, sourceToken: seen.token, sceneId: seen.sceneId, width: extent.width, height: extent.height, pins: seen.pins });
+      mobilePinCallout.project({ ready: seen.ready, sourceToken: seen.token, sceneId: seen.sceneId, width: extent.width, height: extent.height, pins: seen.pins });
       let camera: unknown=seen.camera; try { camera ??= viewport.capture().camera; } catch { /* Preparation has no camera yet. */ }
       const selectedPin = seen.ready && seen.token === p.token && seen.sceneId === sceneId && viewportInput.available && viewportInput.visible !== false && selectedPinId ? seen.pins.find(pin => pin.id === selectedPinId) : undefined;
       const compactRecord = compactLayout() && compactSurface === 'panel' && !!selectedPinId && viewportInput.available;
@@ -1782,44 +1670,23 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       }
       const cameraState={ camera, axis: seen.view?.kind === 'ready' ? seen.view.axis : null, blocked: !(seen.cameraReady??seen.ready)||viewBlocked(),navigationBlocked:cameraNavigationBlocked()||!(seen.cameraReady??seen.ready),navigating:seen.navigating,navigationAvailable:!!viewport.navigateCamera,selectedPinOffscreen:selectedPin?.visible===false };
       cameraGizmo.render(cameraState);
-      const focusedMarker = markerNodes.has(document.activeElement as HTMLButtonElement) ? document.activeElement as HTMLButtonElement : null;
-      const activeMarkers = new Set<string>(), markerChildren: HTMLElement[] = [];
-      const previewPinScale = pinScale?.previewScale();
-      const previewAnchors = previewPinScale == null ? undefined : sceneMembers(p, sceneId).anchors;
-      for (const projected of seen.pins) if (seen.ready && seen.token === p.token && seen.sceneId === sceneId &&
-        (projected.visible || markerNavigation?.node === markerById.get(`${sceneId}:${projected.id}`)) && Number.isFinite(projected.x) && Number.isFinite(projected.y)) {
-        const caption = p.resources.captions[projected.id]; if (!caption) continue;
-        const key = `${sceneId}:${projected.id}`; activeMarkers.add(key);
-        let marker = markerById.get(key);
-        if (!marker) { marker = make('button'); marker.type = 'button'; marker.dataset.captionId = projected.id;
-          const node = marker;
-          node.addEventListener('click', event => { if (!node.disabled) activateMarker(node, event); });
-          bindMarkerNavigation(marker); markerById.set(key, marker); markerNodes.add(marker); }
-        const markerName = fieldValue(caption.title) || '無題';
-        marker.textContent = markerName; marker.setAttribute('aria-label', markerName);
-        marker.hidden=false;marker.className = 'lv-project-marker'; marker.style.left = `${projected.x}px`; marker.style.top = `${projected.y}px`;
-        marker.style.opacity = projected.visible ? '' : '0';
-        marker.style.transform = 'translate(-50%, -50%)';
-        const editingModelPin = fieldValue(previewAnchors?.get(projected.id))?.kind === 'asset';
-        marker.style.setProperty?.('--lv-pin-scale', String((editingModelPin ? previewPinScale : null) ?? projected.scale ?? 1));
-        marker.setAttribute('data-review', String(projected.status === 'needsReview'));
-        marker.style.setProperty?.('--lv-pin-color', projected.color ?? '#a08045');
-        if (projected.status === 'needsReview') {
-          marker.setAttribute('aria-description', projected.notice ?? '要確認'); marker.title = `${markerName}（${projected.notice ?? '要確認'}）`;
-        }
-        else { marker.removeAttribute('aria-description'); marker.title = ''; }
-        marker.setAttribute('aria-pressed', String(projected.id === selected)); marker.style.zIndex = projected.id === selected ? '2' : '1'; markerChildren.push(marker);
-      }
-      for (const [key, marker] of markerById) if (!activeMarkers.has(key)) {
-        if (markerNavigation?.node === marker) finishMarkerNavigation();
-        markerById.delete(key); markerNodes.delete(marker);
-      }
-      const wantedMarkerNodes = new Set(markerChildren);
-      for (const node of Array.from(markers.children)) if (!wantedMarkerNodes.has(node as HTMLButtonElement)) node.remove();
-      markerChildren.forEach((node,index) => { if (markers.children[index] !== node) markers.insertBefore(node,markers.children[index] ?? null); });
-      if (focusedMarker && markerNodes.has(focusedMarker) && document.activeElement !== focusedMarker) focusedMarker.focus({ preventScroll: true });
+      const previewPinScale = pinScale?.previewScale() ?? null;
+      const previewAnchors = previewPinScale === null ? undefined : sceneMembers(p, sceneId).anchors;
+      markersLayer.sync({
+        sceneId,
+        token: p.token,
+        ready: seen.ready && seen.token === p.token && seen.sceneId === sceneId,
+        selectedId: selected,
+        pins: seen.pins,
+        previewPinScale,
+        captionName: captionId => {
+          const caption = p.resources.captions[captionId];
+          return caption ? (fieldValue(caption.title) || '無題') : undefined;
+        },
+        isAssetPin: captionId => fieldValue(previewAnchors?.get(captionId))?.kind === 'asset',
+      });
       overlayBaseline={input:viewportInput,ready:seen.ready&&seen.token===p.token&&seen.sceneId===sceneId,cameraReady:seen.cameraReady??seen.ready,selectedPinId,gizmo:cameraState};
-      positionRecordSheets();ports.changed();
+      sheets.positionRecordSheets();ports.changed();
       // Restore after layout attributes and panel visibility match the new parent.
       if (!disposed && document.activeElement === document.body) movedTaskFocus?.focus({ preventScroll: true });
     } finally { rendering = false; if (renderAgain) { renderAgain = false; render(); } }
@@ -1848,13 +1715,14 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       const errors: unknown[] = [], attempt = <T>(action: () => T): T | undefined => { try { return action(); } catch (error) { errors.push(error); } };
       attempt(() => {
         reviewEntry.remove();
-        document.removeEventListener?.('visibilitychange',render);document.removeEventListener?.('pointerdown',closeRecordSheets,true);document.removeEventListener?.('focusin',closeRecordSheets);document.removeEventListener?.('pointerdown',dismissHeaderSheets,true);document.removeEventListener?.('focusin',dismissHeaderSheets);
+        document.removeEventListener?.('visibilitychange',render);
+        viewportFailureDetails.root.removeEventListener('toggle', render);
         cancelPinReturn(); locationCaptions = [];
         root.removeEventListener('pointerdown', cancelPinReturn, true); root.removeEventListener('keydown', cancelPinReturn, true); root.removeEventListener('wheel', cancelPinReturn, true);
-        otherProject.remove();document.defaultView?.clearTimeout(feedbackTimer);document.defaultView?.removeEventListener('resize',positionHeaderSheets);document.defaultView?.removeEventListener('resize',renderResponsive);mobileLayout?.removeEventListener?.('change',renderResponsive);document.defaultView?.removeEventListener('resize',positionMobileEditor);visualViewport?.removeEventListener('resize',positionMobileEditor);root.removeEventListener('focusin',mobileFocusChanged);root.removeEventListener('focusout',mobileFocusChanged);
+        sheets.dispose(); helpPanel.dispose();document.defaultView?.clearTimeout(feedbackTimer);document.defaultView?.removeEventListener('resize',renderResponsive);mobileLayout?.removeEventListener?.('change',renderResponsive);
       });
-      for (const stop of [finishMarkerNavigation, () => cameraGizmo.dispose(), stopHelp, () => stopPresentation?.(), cancelObservation]) attempt(stop);
-      overlayBaseline=undefined;selectedMedia=null;pickerScope=null;storageEpoch++;gesture=null;gestureGeneration++;pressedPointers.clear();attempt(() => viewport.reservePointer(false));
+      for (const stop of [clearLinkedHover, () => markersLayer.dispose(), () => cameraGizmo.dispose(), stopHelp, () => stopPresentation?.(), cancelObservation]) attempt(stop);
+      overlayBaseline=undefined;selectedMedia=null;pickerScope=null;gesture=null;gestureGeneration++;pressedPointers.clear();attempt(() => viewport.reservePointer(false));
       for (const stop of [() => recovery?.dispose(), () => organization?.dispose(), () => windows.dispose(), () => mobilePinCallout.dispose(), () => mediaManager?.dispose(), () => list.dispose(), () => inclusion.dispose(), () => detail.dispose()]) attempt(stop);
       for (const panel of panels.values()) attempt(() => panel.dispose());
       const media = attempt(() => mediaViewer.dispose()); attempt(() => viewport.dispose()); attempt(() => root.remove());

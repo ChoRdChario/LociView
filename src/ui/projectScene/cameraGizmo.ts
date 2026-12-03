@@ -44,6 +44,14 @@ export function createCameraGizmo(document: Document, onAxis: (axis: AxisAction)
   let navigationAvailable=!!navigate;
   let down: { id:number;x:number;y:number;lastX:number;lastY:number;kind:'orbit'|'pan';owner:string;started:boolean;capture:HTMLElement } | null = null, moved = false;
   let lastPointer: MouseEvent | undefined;
+  let lastNavAvailable: string | undefined, lastSuggested: string | undefined;
+  let lastFitDisabled: boolean | undefined, lastPanHidden: boolean | undefined, lastPanDisabled: boolean | undefined;
+  const lastHovered = Array<string>(axes.length).fill('');
+  const lastDisabled = Array<boolean | undefined>(axes.length).fill(undefined);
+  const lastPressed = Array<string>(axes.length).fill('');
+  const lastLeft = Array<string>(axes.length).fill(''), lastTop = Array<string>(axes.length).fill('');
+  const lastZIndex = Array<string>(axes.length).fill(''), lastDepth = Array<string>(axes.length).fill('');
+  const lastLineWidth = Array<string>(axes.length).fill(''), lastLineTransform = Array<string>(axes.length).fill('');
   const choose = (index: number, toggle: boolean) => {
     if (disposed || blocked) return;
     const target = toggle && selected === axes[index]![4] ? index ^ 1 : index;
@@ -116,7 +124,13 @@ export function createCameraGizmo(document: Document, onAxis: (axis: AxisAction)
   const hover = (event?: MouseEvent) => {
     lastPointer = event;
     const index = event && !blocked ? nearest(event) : undefined;
-    buttons.forEach((button, i) => { button.dataset.hovered = String(i === index); });
+    for (let i = 0; i < buttons.length; i++) {
+      const next = String(i === index);
+      if (lastHovered[i] !== next) {
+        lastHovered[i] = next;
+        buttons[i]!.dataset.hovered = next;
+      }
+    }
   };
   // Transparent 44px hit areas may overlap. Resolve by actual tip distance, then depth.
   compass.addEventListener('click', event => {
@@ -130,21 +144,38 @@ export function createCameraGizmo(document: Document, onAxis: (axis: AxisAction)
   compass.addEventListener('pointerleave', () => hover());
   return { root, render(state: { camera: unknown; axis: string | null; blocked: boolean;navigationBlocked?:boolean;navigating?:boolean;navigationAvailable?:boolean;selectedPinOffscreen?:boolean }) {
     if (disposed) return;
-    navigationAvailable=!!navigate&&state.navigationAvailable!==false;root.dataset.navigationAvailable=String(navigationAvailable);
+    navigationAvailable=!!navigate&&state.navigationAvailable!==false;
+    const nextNav = String(navigationAvailable);
+    if (lastNavAvailable !== nextNav) { lastNavAvailable = nextNav; root.dataset.navigationAvailable = nextNav; }
     if(!navigationAvailable&&down?.started||(state.navigationBlocked??state.blocked)||down?.started&&state.navigating===false)finish(true);
-    blocked = state.blocked; selected = state.axis; tips = projectCameraAxes(state.camera); hover(lastPointer);
+    blocked = state.blocked; selected = state.axis; tips = projectCameraAxes(state.camera);
+    if (lastPointer || lastHovered.some(value => value !== 'false')) hover(lastPointer);
     const offscreen = !!state.selectedPinOffscreen && !blocked;
-    fit.dataset.suggested = String(offscreen);
+    const nextSuggested = String(offscreen);
+    if (lastSuggested !== nextSuggested) { lastSuggested = nextSuggested; fit.dataset.suggested = nextSuggested; }
     const description = offscreen ? '全体表示：選んだピンは画面外にあります。モデル全体を表示して位置を探せます。' : '全体表示：表示中のモデル全体に視点を合わせます。';
     if (fitHelp.textContent !== description) fitHelp.textContent = description;
-    tips.forEach((tip, index) => {
-      const button = buttons[index]!, line = lines[index]!;
-      button.disabled = blocked; button.setAttribute('aria-pressed', String(selected === axes[index]![4]));
-      button.style.left = `${tip.x - 22}px`; button.style.top = `${tip.y - 22}px`;
-      button.style.zIndex = String(10 + Math.round((tip.depth + 1) * 10)); button.dataset.depth = tip.depth < 0 ? 'back' : 'front';
-      line.style.width = `${Math.hypot(tip.x - center, tip.y - center)}px`;
-      line.style.transform = `rotate(${Math.atan2(tip.y - center, tip.x - center)}rad)`;
-      line.dataset.depth = button.dataset.depth;
-    }); fit.disabled = blocked;pan.hidden=!navigationAvailable;pan.disabled=!navigationAvailable||blocked&&!down?.started;
+    for (let index = 0; index < tips.length; index++) {
+      const tip = tips[index]!, button = buttons[index]!, line = lines[index]!;
+      if (lastDisabled[index] !== blocked) { lastDisabled[index] = blocked; button.disabled = blocked; }
+      const nextPressed = String(selected === axes[index]![4]);
+      if (lastPressed[index] !== nextPressed) { lastPressed[index] = nextPressed; button.setAttribute('aria-pressed', nextPressed); }
+      const nextLeft = `${tip.x - 22}px`, nextTop = `${tip.y - 22}px`;
+      if (lastLeft[index] !== nextLeft) { lastLeft[index] = nextLeft; button.style.left = nextLeft; }
+      if (lastTop[index] !== nextTop) { lastTop[index] = nextTop; button.style.top = nextTop; }
+      const nextZIndex = String(10 + Math.round((tip.depth + 1) * 10));
+      if (lastZIndex[index] !== nextZIndex) { lastZIndex[index] = nextZIndex; button.style.zIndex = nextZIndex; }
+      const nextDepth = tip.depth < 0 ? 'back' : 'front';
+      if (lastDepth[index] !== nextDepth) { lastDepth[index] = nextDepth; button.dataset.depth = nextDepth; line.dataset.depth = nextDepth; }
+      const nextWidth = `${Math.hypot(tip.x - center, tip.y - center)}px`;
+      if (lastLineWidth[index] !== nextWidth) { lastLineWidth[index] = nextWidth; line.style.width = nextWidth; }
+      const nextTransform = `rotate(${Math.atan2(tip.y - center, tip.x - center)}rad)`;
+      if (lastLineTransform[index] !== nextTransform) { lastLineTransform[index] = nextTransform; line.style.transform = nextTransform; }
+    }
+    if (lastFitDisabled !== blocked) { lastFitDisabled = blocked; fit.disabled = blocked; }
+    const nextPanHidden = !navigationAvailable;
+    if (lastPanHidden !== nextPanHidden) { lastPanHidden = nextPanHidden; pan.hidden = nextPanHidden; }
+    const nextPanDisabled = !navigationAvailable || blocked && !down?.started;
+    if (lastPanDisabled !== nextPanDisabled) { lastPanDisabled = nextPanDisabled; pan.disabled = nextPanDisabled; }
   }, dispose() { disposed = true;finish(true);document.defaultView?.removeEventListener('blur',blur);document.removeEventListener?.('visibilitychange',visibility);stopPointerHelp(); } };
 }

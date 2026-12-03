@@ -94,4 +94,34 @@ describe('compact camera orientation', () => {
     f.buttons[0]!.fire('click'); f.root.children.find(n => n.className === 'lv-camera-fit')!.fire('click');
     expect(f.axis).not.toHaveBeenCalled(); expect(f.fit).not.toHaveBeenCalled();
   });
+
+  it('skips redundant DOM style and attribute writes during pure camera pan', () => {
+    const f = fixture();
+    f.controls.render({ camera: front, axis: '+z', blocked: false });
+    const xBtn = f.buttons[0]!;
+    const xLine = f.compass.children.find(n => n.tag === 'i')!;
+    let btnLeftWrites = 0, btnAttrWrites = 0, lineWidthWrites = 0;
+    let btnLeft = xBtn.style.left, lineWidth = xLine.style.width;
+    Object.defineProperty(xBtn.style, 'left', {
+      get: () => btnLeft,
+      set: (v: string) => { btnLeftWrites++; btnLeft = v; },
+    });
+    Object.defineProperty(xLine.style, 'width', {
+      get: () => lineWidth,
+      set: (v: string) => { lineWidthWrites++; lineWidth = v; },
+    });
+    const origSetAttr = xBtn.setAttribute.bind(xBtn);
+    xBtn.setAttribute = (k: string, v: string) => { btnAttrWrites++; origSetAttr(k, v); };
+
+    // Pan shifts both position and target equally -> orientation vector is identical.
+    f.controls.render({
+      camera: { position: [2, -1, 5], target: [2, -1, 0], up: [0, 1, 0] },
+      axis: '+z',
+      blocked: false,
+    });
+    expect(btnLeftWrites).toBe(0);
+    expect(btnAttrWrites).toBe(0);
+    expect(lineWidthWrites).toBe(0);
+    f.controls.dispose();
+  });
 });

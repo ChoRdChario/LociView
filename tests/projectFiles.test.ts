@@ -7782,7 +7782,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     expect(host.read().source!.token).toBe(token); expect(line.hidden).toBe(true); expect(all(windows)).toContain(card);
     h.holdFrame(false); expect(line.hidden).toBe(true); button('表示', editor).fire('click'); expect(line.hidden).toBe(false);
     h.pinPoint({ x: Number.NaN, y: 300 }); expect(line.hidden).toBe(true); h.pinPoint({ x: 500, y: 300 }); expect(line.hidden).toBe(false);
-    h.setIssue('描画の再開が必要です。'); h.refresh(); expect(line.hidden).toBe(true);
+    h.setIssue('THREE.WebGLRenderer: Error creating WebGL context.'); h.refresh(); expect(line.hidden).toBe(true);
     const retry = button('3D表示を再試行', editor), canvas = named('3Dモデルの表示', editor);
     const stage = all(editor).find(n => n.className === 'lv-project-stage')!;
     const overlay = all(stage).find(n => n.className === 'lv-stage-overlay')!;
@@ -7794,8 +7794,16 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     expect(windows.contains(retry)).toBe(false);
     expect(canvas.contains(retry)).toBe(false);
     expect(windows.parent).toBe(cameraSurface.parent);
+    const diagnostic = all(overlay).find(n => n.className === 'lv-failure-details')!;
+    expect(diagnostic.hidden).toBe(false);
+    for (const open of [true, false]) {
+      const reads = h.runtimeReads(); diagnostic.open = open; diagnostic.fire('toggle');
+      expect(h.runtimeReads()).toBeGreaterThan(reads); expect(diagnostic.open).toBe(open);
+    }
     button('3D表示を再試行', editor).fire('click'); expect(h.retryViewport).toHaveBeenCalledTimes(1); expect(all(windows)).toContain(card);
     await h.ui.dispose();
+    const reads = h.runtimeReads(); diagnostic.fire('toggle');
+    expect(diagnostic.listeners.get('toggle')?.size).toBe(0); expect(h.runtimeReads()).toBe(reads);
   });
   it('protects shared model placement and replacement in an older project, with local model addition available', async () => {
     const other = `scn_${newId()}`;
@@ -9331,6 +9339,13 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     const renderStatus=all(page).find(n=>n.className==='lv-review-render-status')!,diagnostic=renderStatus.children.find(n=>n.className==='lv-failure-details')!;
     expect(renderStatus.children[0]!.textContent).toBe('3Dを表示できません。「3D表示を再試行」を選択してください。記録と元ファイルは保持しています。');
     expect(diagnostic.open).toBe(false);expect(diagnostic.children.find(n=>n.tag==='pre')!.textContent).toBe('THREE.WebGLRenderer: Error creating WebGL context.');
+    const reviewStage = all(page).find(n => n.className === 'lv-development-viewport')!;
+    const measureStage = vi.fn(() => ({ width: 900, height: 600, left: 0, top: 0 }));
+    Object.assign(reviewStage, { getBoundingClientRect: measureStage, querySelectorAll: () => [] });
+    for (const open of [true, false]) {
+      const reads = measureStage.mock.calls.length; diagnostic.open = open; diagnostic.fire('toggle');
+      expect(measureStage.mock.calls.length).toBeGreaterThan(reads); expect(diagnostic.open).toBe(open);
+    }
     retry.fire('click'); expect(starts).toBe(2); expect(retry.hidden).toBe(true);expect(diagnostic.hidden).toBe(true);
     expect(all(page).filter(n => n.className === 'lv-caption-window')).toHaveLength(2);
     expect(all(page).some(n => n.tag === 'button' && n.textContent === '新規ピンを追加')).toBe(false);
@@ -9374,7 +9389,9 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     await copied!.authority.authorScene!(copied!.read().source!.token, { kind: 'renameScene', sceneId, name: '閲覧コピーでの作業' });
     const updated = copied!.read().source!.token;
     await copied!.workspaceFiles.retryReviewCopy(attempt.id); expect(copied!.read().source!.token).toBe(updated);
-    await u.dispose(); const cold = await openValidationHost(nextOptions);
+    await u.dispose(); expect(diagnostic.listeners.get('toggle')?.size).toBe(0);
+    const reads = measureStage.mock.calls.length; diagnostic.fire('toggle'); expect(measureStage.mock.calls.length).toBe(reads);
+    const cold = await openValidationHost(nextOptions);
     expect(cold.read().source!.token).toBe(updated); expect(cold.hasPending()).toBe(false);
     expect(cold.authority.read().modelVersions).toHaveLength(1); expect(cold.workspaceOutput.bases).toEqual([]);
     expect(host.read().source!.token).toBe(token); expect(await digest(new Uint8Array(await file.arrayBuffer()))).toBe(attempt.descriptor().original.sha256);

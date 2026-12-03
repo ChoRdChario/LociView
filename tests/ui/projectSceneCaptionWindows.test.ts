@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { value } from '../../src/scene/types';
 import type { CaptionListSource } from '../../src/ui/projectScene/captionListState';
 import { captionWindowPlanIsCurrent, captionWindowView, newCaptionWindowMemory, planCaptionWindow,
   type CaptionWindowIntent, type CaptionWindowMemory } from '../../src/ui/projectScene/captionWindowState';
-import { createCaptionWindowControls } from '../../src/ui/projectScene/captionWindowControls';
+import { avoidStageCameraOverlap, createCaptionWindowControls } from '../../src/ui/projectScene/captionWindowControls';
 import { RecordedDocument, record } from './domRecorder';
 
 const a = 'cap_' + '1'.repeat(32), b = 'cap_' + '2'.repeat(32), sceneA = 'scn_' + '1'.repeat(32), sceneB = 'scn_' + '2'.repeat(32);
@@ -170,5 +170,183 @@ describe('window DOM ownership, not rendered GPU acceptance', () => {
     controls.render({ source, memory, selectedId: b, moveBlock: null, visible: true });
     expect(record(controls.root).hidden).toBe(false); expect(activity.at(-1)).toBe(true); expect(disposed).toEqual([a]);
     controls.dispose(); expect(disposed).toEqual([a,b]);
+  });
+
+  it('skips redundant stationary card style writes when only pins move during camera orbit', () => {
+    const document = new RecordedDocument();
+    const controls = createCaptionWindowControls(document.asDocument(), () => true, () => {});
+    controls.project({ ready: true, width: 900, height: 600, sourceToken: source.token, sceneId: sceneA, pins: [{ id: a, x: 500, y: 200, visible: true }] });
+    const memory = run(newCaptionWindowMemory(sceneA), a, { kind: 'open', captionId: a });
+    controls.render({ source, memory, selectedId: a, moveBlock: null });
+
+    const rootNode = record(controls.root);
+    const card = rootNode.children.find(n => n.className === 'lv-caption-window')!;
+    const line = rootNode.children.find(n => n.className === 'lv-caption-window-line')!;
+    let cardLeftWrites = 0, cardWidthWrites = 0, lineWidthWrites = 0;
+    let cardLeft = card.style.left, cardWidth = card.style.width, lineWidth = line.style.width;
+    Object.defineProperty(card.style, 'left', {
+      get: () => cardLeft,
+      set: (v: string) => { cardLeftWrites++; cardLeft = v; },
+    });
+    Object.defineProperty(card.style, 'width', {
+      get: () => cardWidth,
+      set: (v: string) => { cardWidthWrites++; cardWidth = v; },
+    });
+    Object.defineProperty(line.style, 'width', {
+      get: () => lineWidth,
+      set: (v: string) => { lineWidthWrites++; lineWidth = v; },
+    });
+
+    controls.project({ ready: true, width: 900, height: 600, sourceToken: source.token, sceneId: sceneA, pins: [{ id: a, x: 560, y: 260, visible: true }] });
+    expect(cardLeftWrites).toBe(0);
+    expect(cardWidthWrites).toBe(0);
+    expect(lineWidthWrites).toBe(1);
+    controls.dispose();
+  });
+
+  it('tracks pointer/focus hover on windows, toggles card & line linked-hover, and clears hover on close', () => {
+    const onHover = vi.fn();
+    const document = new RecordedDocument();
+    const controls = createCaptionWindowControls(document.asDocument(), () => true, () => {}, undefined, { onHover });
+    controls.project({ ready: true, width: 900, height: 600, sourceToken: source.token, sceneId: sceneA, pins: [{ id: a, x: 500, y: 200, visible: true }] });
+    let memory = run(newCaptionWindowMemory(sceneA), a, { kind: 'open', captionId: a });
+    controls.render({ source, memory, selectedId: a, moveBlock: null });
+
+    const rootNode = record(controls.root);
+    const card = rootNode.children.find(n => n.className === 'lv-caption-window')!;
+    const line = rootNode.children.find(n => n.className === 'lv-caption-window-line')!;
+
+    card.fire('pointerenter', { pointerType: 'touch' });
+    expect(onHover).not.toHaveBeenCalled();
+
+    card.fire('pointerenter', { pointerType: 'mouse' });
+    expect(onHover).toHaveBeenLastCalledWith(a);
+    card.fire('pointerleave', { pointerType: 'mouse' });
+    expect(onHover).toHaveBeenLastCalledWith(null);
+
+    card.fire('focusin', {});
+    expect(onHover).toHaveBeenLastCalledWith(a);
+    card.fire('focusout', { relatedTarget: null });
+    expect(onHover).toHaveBeenLastCalledWith(null);
+
+    controls.setLinkedHover(a);
+    expect(card.dataset.linkedHover).toBe('true');
+    expect(line.dataset.linkedHover).toBe('true');
+    controls.setLinkedHover(null);
+    expect(card.dataset.linkedHover).toBeUndefined();
+    expect(line.dataset.linkedHover).toBeUndefined();
+
+    // Closing an actively hovered window clears hover notification cleanly.
+    card.fire('pointerenter', { pointerType: 'mouse' });
+    memory = run(memory, a, { kind: 'close', captionId: a });
+    controls.render({ source, memory, selectedId: a, moveBlock: null });
+    expect(onHover).toHaveBeenLastCalledWith(null);
+    controls.dispose();
+  });
+
+  it('avoidStageCameraOverlap keeps clamped windows off camera controls without invalidating narrow stages', () => {
+    const unchanged = { left: 16, top: 16, width: 280, height: 200 };
+    expect(avoidStageCameraOverlap(unchanged, 720, 335, null, [])).toBe(unchanged);
+    expect(avoidStageCameraOverlap(unchanged, 720, 335, { left: 600, top: 8, width: 112, height: 200 }, [])).toBe(unchanged);
+
+    // 720x335 short stage with bottom-right clamped window, viewportTools, and pinTask.
+    const cameraBox = { left: 600, top: 8, width: 112, height: 200 };
+    const viewportTools = { left: 332, top: 15, width: 240, height: 150 };
+    const pinTask = { left: 140, top: 180, width: 440, height: 145 };
+    const movedShort = avoidStageCameraOverlap({ left: 440, top: 135, width: 280, height: 200 }, 720, 335, cameraBox, [viewportTools, pinTask]);
+    expect(movedShort).toEqual({ left: 0, top: 0, width: 280, height: 200 });
+
+    // Even with only 83px below the camera, preserve readable body height by moving left.
+    const movedCompact = avoidStageCameraOverlap(
+      { left: 440, top: 95, width: 280, height: 200 },
+      720,
+      295,
+      cameraBox,
+      [{ left: 332, top: 12, width: 240, height: 188 }, { left: 140, top: 180, width: 440, height: 105 }],
+    );
+    expect(movedCompact).toEqual({ left: 0, top: 0, width: 280, height: 200 });
+
+    // Wide 960x500 stage without left obstacles avoids without shrinking height.
+    const movedWide = avoidStageCameraOverlap({ left: 664, top: 135, width: 280, height: 200 }, 960, 500, { left: 840, top: 8, width: 112, height: 200 }, []);
+    expect(movedWide.height).toBe(200);
+    expect(Math.max(0, Math.min(movedWide.left + movedWide.width, 840 + 112) - Math.max(movedWide.left, 840)) *
+      Math.max(0, Math.min(movedWide.top + movedWide.height, 8 + 200) - Math.max(movedWide.top, 8))).toBe(0);
+
+    // Tiny 150x120 stage falls back gracefully with valid positive bounds.
+    const tiny = avoidStageCameraOverlap({ left: 0, top: 0, width: 150, height: 120 }, 150, 120, { left: 38, top: 8, width: 112, height: 112 }, []);
+    expect(tiny.width).toBeGreaterThan(0);
+    expect(tiny.height).toBeGreaterThan(0);
+  });
+
+  it('avoids mounted stage camera gizmo on short resize without mutating saved placements or querying on every frame', () => {
+    const document = new RecordedDocument();
+    const stage = document.createElement('div');
+    const camera = document.createElement('div');
+    camera.className = 'lv-project-camera';
+    stage.append(camera);
+
+    let stageWidth = 1200, stageHeight = 700, noticeVisible = false;
+    const notice = document.createElement('div');
+    notice.className = 'lv-review-render-status';
+    Object.assign(notice, { getBoundingClientRect: () => noticeVisible
+      ? { left: 332, top: 12, width: 240, height: 188 }
+      : { left: 0, top: 0, width: 0, height: 0 } });
+    let measureCalls = 0, queryCalls = 0;
+    Object.assign(stage, {
+      getBoundingClientRect: () => {
+        measureCalls++;
+        return { left: 0, top: 0, width: stageWidth, height: stageHeight };
+      },
+      querySelectorAll: (selector: string) => {
+        queryCalls++;
+        return selector.includes('lv-project-camera') ? [camera] : selector.includes('lv-review-render-status') ? [notice] : [];
+      },
+    });
+    Object.assign(camera, {
+      getBoundingClientRect: () => ({ left: stageWidth - 120, top: 8, width: 112, height: 200 }),
+    });
+
+    const controls = createCaptionWindowControls(document.asDocument(), () => true, () => {});
+    stage.append(record(controls.root));
+    controls.project({ ready: true, width: 1200, height: 700, sourceToken: source.token, sceneId: sceneA, pins: [] });
+    let memory = run(newCaptionWindowMemory(sceneA), a, { kind: 'open', captionId: a });
+    const preferred = { left: 880, top: 450, width: 280, height: 200 };
+    memory = run(memory, a, { kind: 'place', captionId: a, rect: preferred });
+    controls.render({ source, memory, selectedId: a, moveBlock: null });
+
+    const card = record(controls.root).children.find(n => n.className === 'lv-caption-window')!;
+    expect([card.style.left, card.style.top, card.style.height]).toEqual(['880px', '450px', '200px']);
+
+    // Shrink to 720x335: with empty left stage, shifts left of top-right camera (x <= 592) preserving full 200px height while memory stays intact.
+    stageWidth = 720; stageHeight = 335;
+    controls.project({ ready: true, width: 720, height: 335, sourceToken: source.token, sceneId: sceneA, pins: [] });
+    expect([card.style.left, card.style.top, card.style.height]).toEqual(['312px', '135px', '200px']);
+    expect(controls.placement(a)).toEqual(preferred);
+    expect(memory.placements[0]?.rect).toEqual(preferred);
+
+    // Subsequent per-frame project() calls at the same 720x335 extent perform 0 extra stage measurements.
+    const baselineMeasure = measureCalls, baselineQuery = queryCalls;
+    controls.project({ ready: true, width: 720, height: 335, sourceToken: source.token, sceneId: sceneA, pins: [{ id: a, x: 100, y: 120, visible: true }] });
+    controls.project({ ready: true, width: 720, height: 335, sourceToken: source.token, sceneId: sceneA, pins: [{ id: a, x: 140, y: 150, visible: true }] });
+    expect(measureCalls).toBe(baselineMeasure);
+    expect(queryCalls).toBe(baselineQuery);
+
+    // A late error panel changes obstacles without another content render or resize.
+    noticeVisible = true;
+    controls.invalidateObstacles();
+    controls.project({ ready: false, width: 720, height: 335, sourceToken: source.token, sceneId: sceneA, pins: [] });
+    expect([card.style.left, card.style.top, card.style.height]).toEqual(['0px', '135px', '200px']);
+    expect(controls.placement(a)).toEqual(preferred);
+    const refreshedMeasure = measureCalls, refreshedQuery = queryCalls;
+    expect(refreshedMeasure).toBeGreaterThan(baselineMeasure);
+    controls.project({ ready: true, width: 720, height: 335, sourceToken: source.token, sceneId: sceneA, pins: [{ id: a, x: 110, y: 125, visible: true }] });
+    expect(measureCalls).toBe(refreshedMeasure);
+    expect(queryCalls).toBe(refreshedQuery);
+
+    // Restore 1200x700: card returns cleanly to its preferred placement.
+    stageWidth = 1200; stageHeight = 700;
+    controls.project({ ready: true, width: 1200, height: 700, sourceToken: source.token, sceneId: sceneA, pins: [] });
+    expect([card.style.left, card.style.top, card.style.height]).toEqual(['880px', '450px', '200px']);
+    controls.dispose();
   });
 });

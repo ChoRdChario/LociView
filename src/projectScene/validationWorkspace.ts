@@ -104,7 +104,8 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
   workspaceForm.className = 'lv-home-picker';
   workspaceLabel.hidden = true; workspaceLabel.textContent = 'ファイルを選択'; workspaceInput.type = 'file'; workspaceInput.multiple = true; workspaceInput.setAttribute('aria-label', 'ファイルを選択'); workspaceLabel.append(workspaceInput);
   const fileHelp = document.createElement('p'); fileHelp.textContent = '3Dデータから記録を始めるか、保存したファイルで続きを開けます。';
-  openFile.type = 'button'; openFile.textContent = 'ファイルを開く'; workspaceForm.append(openFile, workspaceLabel, fileHelp);
+  const dropHint = document.createElement('p'); dropHint.className = 'lv-home-drop-hint'; dropHint.textContent = 'ここにドロップでも開けます。';
+  openFile.type = 'button'; openFile.textContent = 'ファイルを開く'; workspaceForm.append(openFile, workspaceLabel, fileHelp, dropHint);
   const pickedName = document.createElement('p'); pickedName.className = 'lv-picked-name'; pickedName.hidden = true;
   const sample = document.createElement('button'); sample.type = 'button'; sample.className = 'lv-home-sample';
   const example = document.createElement('span'); example.className = 'lv-home-sample-preview'; example.setAttribute('aria-hidden', 'true');
@@ -240,6 +241,16 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     }
     return opened;
   };
+  let dragDepth = 0;
+  const clearDropActive = () => { dragDepth = 0; workspaceForm.dataset.dropActive = 'false'; };
+  const canAcceptDrop = () => !disposed && !openFile.disabled && !openFile.hidden && !workspaceForm.inert && !navigation.hidden && !busy && !retirementFailure && !composing && !nativeSelectionChecking;
+  const hasDraggedFiles = (event: DragEvent): boolean => {
+    const transfer = event.dataTransfer; if (!transfer) return false;
+    if (transfer.files && transfer.files.length > 0) return true;
+    const types = transfer.types; if (!types) return false;
+    for (let i = 0; i < types.length; i++) if (types[i] === 'Files') return true;
+    return false;
+  };
   const controls = () => {
     const inactive = busy || !!retirementFailure;
     status.dataset.busy = String(busy);
@@ -284,7 +295,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
       if (cancelSelection.parentElement !== workspaceForm) workspaceForm.insertBefore(cancelSelection, workspaceLabel);
     } else if (cancelSelection.parentElement !== root) root.insertBefore(cancelSelection, navigation);
     const deciding = !form.hidden || !conversionPanel.hidden || !!pendingImport;
-    help.hidden = fileHelp.hidden = listHeading.hidden = list.hidden = refresh.hidden = deciding;
+    help.hidden = fileHelp.hidden = dropHint.hidden = listHeading.hidden = list.hidden = refresh.hidden = deciding;
     legacy.hidden = deciding || !ports.openLegacy;
     openFile.hidden = deciding;
     sample.hidden = !ports.sampleFiles || openFile.hidden;
@@ -297,7 +308,8 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     legacy.disabled=fallback.disabled=inactive||composing;
     workbook.disabled = conversionTitle.disabled = relation.disabled = inactive;
     coldReport.disabled = inactive || composing || !!workspace?.hasChanges() || !!reviewWorkspace?.hasChanges() || !!receiveTools?.hasChanges(); back.disabled = inactive;
-    back.hidden = !host && !localRecovery || !!reviewWorkspace || !!workspace?.hasProjectHeader?.() || !!host?.hasPending() && !mayLeaveColdRecovery(); };
+    back.hidden = !host && !localRecovery || !!reviewWorkspace || !!workspace?.hasProjectHeader?.() || !!host?.hasPending() && !mayLeaveColdRecovery();
+    if (!canAcceptDrop()) clearDropActive(); };
   title.addEventListener('compositionstart', () => { composing = true; creationDraft++; controls(); });
   title.addEventListener('compositionend', () => { composing = false; creationDraft++; controls(); });
   title.addEventListener('input', () => { creationDraft++; });
@@ -1306,6 +1318,27 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     void execute(() => openSelection(files, inspection), inspection);
   }
   workspaceForm.addEventListener('submit', event => event.preventDefault());
+  workspaceForm.addEventListener('dragenter', event => {
+    if (!canAcceptDrop() || !hasDraggedFiles(event)) return;
+    event.preventDefault(); dragDepth++; workspaceForm.dataset.dropActive = 'true';
+  });
+  workspaceForm.addEventListener('dragover', event => {
+    if (!canAcceptDrop() || !hasDraggedFiles(event)) return;
+    event.preventDefault(); if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'; workspaceForm.dataset.dropActive = 'true';
+  });
+  workspaceForm.addEventListener('dragleave', () => { if (dragDepth > 0) dragDepth--; if (dragDepth === 0) clearDropActive(); });
+  workspaceForm.addEventListener('drop', event => {
+    const acceptable = canAcceptDrop();
+    const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
+    const fileDrag = files.length > 0 || hasDraggedFiles(event);
+    clearDropActive();
+    if (fileDrag) event.preventDefault();
+    if (!acceptable || files.length === 0) return;
+    inspectPickedFiles(files);
+  });
+  const dropView = document.defaultView;
+  dropView?.addEventListener?.('blur', clearDropActive);
+  dropView?.addEventListener?.('dragend', clearDropActive);
   openFile.addEventListener('click', () => {
     if (!disposed && !openFile.disabled && !workspaceForm.inert && !navigation.hidden) workspaceInput.click();
   });
@@ -1364,6 +1397,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
   });
   return { root,ready:ready??Promise.resolve(), hasChanges: () => busy || composing || changed() || !navigation.hidden && (selectionPending || !!rawSelection || !!creationAttempt || !form.hidden && title.value !== '新しいプロジェクト'),
     async dispose() { if (disposed) return; disposed = true; openingReading = undefined; closeImportReader?.(); clearResumeReading(); stopHelp();
+      dropView?.removeEventListener?.('blur', clearDropActive); dropView?.removeEventListener?.('dragend', clearDropActive); clearDropActive();
       homeSettings?.dispose();
       selectionAbort?.abort();
       stopPresentation();

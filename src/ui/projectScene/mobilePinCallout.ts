@@ -21,6 +21,8 @@ export interface MobilePinCalloutContent {
   readonly pinIssue?: string;
   readonly filtered?: boolean;
   readonly locateAvailable?: boolean;
+  /** Attached media count, shown as a quiet cue; media itself stays in the detail view. */
+  readonly mediaCount?: number;
 }
 
 /** A light, pin-linked reading surface. Media stays in the existing detail view. */
@@ -37,6 +39,9 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
   const header = document.createElement('header');
   const title = document.createElement('h3');
   title.tabIndex = -1;
+  const mediaBadge = document.createElement('span');
+  mediaBadge.className = 'lv-mobile-pin-media';
+  mediaBadge.hidden = true;
   const dismiss = document.createElement('button');
   dismiss.type = 'button';
   dismiss.textContent = '×';
@@ -67,7 +72,7 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
   arrow.textContent = '›';
   arrow.setAttribute('aria-hidden', 'true');
   detail.append(arrow);
-  header.append(title, dismiss);
+  header.append(title, mediaBadge, dismiss);
   actions.append(showPin, detail);
   card.append(header, status, reading, actions);
   root.append(line, card);
@@ -83,6 +88,10 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
   let focusPending = false;
   let placementKey = '', corner = -1;
   let readingKey = '', scrollLayoutKey = '';
+  let layoutRevision = 0, cachedOccupiedKey = '';
+  let cachedOccupied: { left: number; top: number; right: number; bottom: number }[] = [];
+  let cardLeft = '', cardTop = '', cardWidth = '', cardHeight = '';
+  let lineHidden: boolean | undefined, lineLeft = '', lineTop = '', lineWidth = '', lineTransform = '';
   let scrollFrame: number | undefined;
 
   function updateScrollCue() {
@@ -132,12 +141,22 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
       const y = Math.max(position.top, Math.min(pin.y, position.top + boxHeight));
       return Math.hypot(pin.x - x, pin.y - y);
     };
-    const parent = root.parentElement, stage = parent?.getBoundingClientRect();
-    const occupied = stage && parent ? [...parent.querySelectorAll('.lv-project-camera, .lv-stage-search, .lv-review-render-status, .lv-project-viewport-tools')]
-      .filter(node => node.getClientRects().length).map(node => {
-        const rect = node.getBoundingClientRect();
-        return { left: rect.left - stage.left, top: rect.top - stage.top, right: rect.right - stage.left, bottom: rect.bottom - stage.top };
-      }) : [];
+    const occupiedKey = `${width}:${height}:${layoutRevision}`;
+    if (occupiedKey !== cachedOccupiedKey) {
+      const parent = root.parentElement, stage = parent?.getBoundingClientRect();
+      if (stage && parent && stage.width > 0 && stage.height > 0) {
+        cachedOccupiedKey = occupiedKey;
+        cachedOccupied = [...parent.querySelectorAll('.lv-project-camera, .lv-stage-search, .lv-review-render-status, .lv-project-viewport-tools')]
+          .filter(node => node.getClientRects().length).map(node => {
+            const rect = node.getBoundingClientRect();
+            return { left: rect.left - stage.left, top: rect.top - stage.top, right: rect.right - stage.left, bottom: rect.bottom - stage.top };
+          });
+      } else {
+        cachedOccupiedKey = '';
+        cachedOccupied = [];
+      }
+    }
+    const occupied = cachedOccupied;
     const covered = (position: typeof candidates[number]) =>
       occupied.reduce((sum, rect) => sum + Math.max(0, Math.min(position.left + boxWidth, rect.right) - Math.max(position.left, rect.left)) *
         Math.max(0, Math.min(position.top + boxHeight, rect.bottom) - Math.max(position.top, rect.top)), 0);
@@ -152,26 +171,49 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
     const x = pin ? Math.max(position.left, Math.min(pin.x, position.left + boxWidth)) : 0;
     const y = pin ? Math.max(position.top, Math.min(pin.y, position.top + boxHeight)) : 0;
     const length = pin ? Math.hypot(pin.x - x, pin.y - y) : 0;
-    Object.assign(card.style, { left: `${position.left}px`, top: `${position.top}px`, width: `${boxWidth}px`, height: `${boxHeight}px` });
+    const nextCardLeft = `${position.left}px`, nextCardTop = `${position.top}px`;
+    const nextCardWidth = `${boxWidth}px`, nextCardHeight = `${boxHeight}px`;
+    if (cardLeft !== nextCardLeft) { cardLeft = nextCardLeft; card.style.left = nextCardLeft; }
+    if (cardTop !== nextCardTop) { cardTop = nextCardTop; card.style.top = nextCardTop; }
+    if (cardWidth !== nextCardWidth) { cardWidth = nextCardWidth; card.style.width = nextCardWidth; }
+    if (cardHeight !== nextCardHeight) { cardHeight = nextCardHeight; card.style.height = nextCardHeight; }
     const layoutKey = `${boxWidth}:${boxHeight}:${nextStatus}`;
     if (layoutKey !== scrollLayoutKey) { scrollLayoutKey = layoutKey; scheduleScrollCue(); }
-    line.hidden = length < 1;
-    if (pin && !line.hidden) Object.assign(line.style, { left: `${x}px`, top: `${y}px`, width: `${length}px`,
-      transform: `rotate(${Math.atan2(pin.y - y, pin.x - x)}rad)` });
+    const nextLineHidden = length < 1;
+    if (lineHidden !== nextLineHidden) { lineHidden = nextLineHidden; line.hidden = nextLineHidden; }
+    if (pin && !nextLineHidden) {
+      const nextLineLeft = `${x}px`, nextLineTop = `${y}px`, nextLineWidth = `${length}px`;
+      const nextLineTransform = `rotate(${Math.atan2(pin.y - y, pin.x - x)}rad)`;
+      if (lineLeft !== nextLineLeft) { lineLeft = nextLineLeft; line.style.left = nextLineLeft; }
+      if (lineTop !== nextLineTop) { lineTop = nextLineTop; line.style.top = nextLineTop; }
+      if (lineWidth !== nextLineWidth) { lineWidth = nextLineWidth; line.style.width = nextLineWidth; }
+      if (lineTransform !== nextLineTransform) { lineTransform = nextLineTransform; line.style.transform = nextLineTransform; }
+    }
     if (focusPending) { focusPending = false; title.focus({ preventScroll: true }); }
   }
 
   return { root,
     render(next: MobilePinCalloutContent | null, show: boolean) {
+      layoutRevision++;
       content = next;
       visible = show;
       if (!next) focusPending = false;
       const nextReadingKey = next ? `${next.sceneId}:${next.id}` : '';
       if (nextReadingKey !== readingKey) { readingKey = nextReadingKey; body.scrollTop = 0; }
       if (title.textContent !== next?.title) title.textContent = next?.title ?? '';
+      const count = typeof next?.mediaCount === 'number' && Number.isFinite(next.mediaCount) && next.mediaCount > 0 ? Math.floor(next.mediaCount) : 0;
+      mediaBadge.hidden = count === 0;
+      if (count > 0) {
+        mediaBadge.textContent = `添付 ${count}`;
+        mediaBadge.setAttribute('aria-label', `添付メディア ${count}件`);
+      } else {
+        mediaBadge.textContent = '';
+        mediaBadge.removeAttribute('aria-label');
+      }
       if (body.textContent !== next?.body) { body.textContent = next?.body ?? ''; scheduleScrollCue(); }
       paint();
     },
+    invalidateObstacles() { cachedOccupiedKey = ''; },
     project(next: WindowProjection) { projection = next; paint(); },
     focus() { if (!root.hidden) title.focus({ preventScroll: true }); else focusPending = true; },
     dispose() { if (scrollFrame !== undefined) document.defaultView?.cancelAnimationFrame(scrollFrame); root.remove(); },

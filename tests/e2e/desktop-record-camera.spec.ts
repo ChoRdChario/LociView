@@ -145,7 +145,15 @@ test('record list, pin actions and direct camera navigation remain coherent thro
     await expect(p.locator('.lv-project-viewport-status')).toContainText('3D表示を停止しました。');await expect(retry).toBeVisible();expect(await canvas.boundingBox()).toEqual(pinExtent);
     const hit=async(control:ReturnType<Page['locator']>)=>{await expect(control).toBeInViewport({ratio:1});expect(await control.evaluate(n=>{const r=n.getBoundingClientRect(),target=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return r.width>=44&&r.height>=44&&(target===n||n.contains(target));})).toBe(true);};
     await hit(retry);await hit(pin.getByRole('button',{name:'取り消す',exact:true}));await hit(gizmo.getByRole('button',{name:'全体表示',exact:true}));
-    await hit(windows.filter({hasText:'確認点B'}).getByRole('button',{name:'閉じる',exact:true}));await p.screenshot({path:info.outputPath('short-context-loss-pin.png')});
+    const shortWindow=windows.filter({hasText:'確認点B'});
+    await hit(shortWindow.getByRole('button',{name:'閉じる',exact:true}));
+    expect(await shortWindow.locator('.lv-caption-window-body').evaluate(n=>n.getBoundingClientRect().height)).toBeGreaterThanOrEqual(60);
+    expect(await shortWindow.locator('.lv-caption-window-body').evaluate(n=>{
+      const r=n.getBoundingClientRect();
+      return [r.x+16,r.right-16].every(x=>n.contains(document.elementFromPoint(x,r.y+24)));
+    })).toBe(true);
+    await expect(p.locator('.lv-project-marker-label')).toHaveCount(0);
+    await p.screenshot({path:info.outputPath('short-context-loss-pin.png')});
     await canvas.evaluate(c=>new Promise<void>(resolve=>{c.addEventListener('webglcontextrestored',()=>resolve(),{once:true});(c as any).__testContextLoss.restoreContext();}));await retry.click();await expect(retry).toBeHidden();await expect(canvas).toHaveAttribute('aria-busy','false');expect(await canvas.boundingBox()).toEqual(pinExtent);
     await hit(pin.getByRole('button',{name:'位置を確定',exact:true}));await hit(pin.getByRole('button',{name:'取り消す',exact:true}));await pin.getByRole('button',{name:'取り消す',exact:true}).click();
     await p.setViewportSize({width:1280,height:600});

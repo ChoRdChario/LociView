@@ -104,8 +104,9 @@
 .lv-pin-camera-surface { position: absolute; inset: 0; touch-action: none; }
 .lv-project-markers { position: absolute; inset: 0; pointer-events: none; }
 .lv-project-workspace .lv-project-marker { position: absolute; pointer-events: auto; touch-action: none; transform: translate(-50%, -50%); width: 44px; height: 44px; min-height: 44px; padding: 0; max-width: none; overflow: visible; border: 0; box-shadow: none; background: transparent !important; font-size: 0; }
-.lv-project-workspace .lv-project-marker::before { content: ""; position: absolute; width: 12px; height: 12px; top: 50%; left: 50%; box-sizing: border-box; border: 1px solid #252820; border-radius: 50%; background: var(--lv-pin-color,#a08045); transform: translate(-50%,-50%) scale(var(--lv-pin-scale,1)); box-shadow: 0 1px 4px #0005; }
+.lv-project-workspace .lv-project-marker::before { content: ""; position: absolute; width: 12px; height: 12px; top: 50%; left: 50%; box-sizing: border-box; border: 1px solid #252820; border-radius: 50%; background: var(--lv-pin-color,#a08045); transform: translate(-50%,-50%) scale(var(--lv-pin-scale,1)); box-shadow: 0 1px 4px #0005; transition: transform 120ms ease-out, box-shadow 120ms ease-out; }
 .lv-project-workspace .lv-project-marker:is([aria-pressed="true"],:focus-visible)::before { outline: 2px solid #fff; outline-offset: 1px; box-shadow: 0 0 0 4px #20251d; }
+.lv-project-workspace .lv-project-marker[data-linked-hover="true"]::before { transform: translate(-50%,-50%) scale(calc(var(--lv-pin-scale,1) * 1.25)); outline: 2px solid #fff; outline-offset: 2px; box-shadow: 0 0 0 5px #20251d, 0 2px 8px #0006; }
 .lv-project-workspace .lv-project-marker:focus-visible { outline: 0; }
 .lv-project-workspace .lv-project-marker[data-review="true"]::after { content: "!"; position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 16px; height: 16px; border: 1px solid var(--lv-action); border-radius: 50%; background: var(--lv-field); color: var(--lv-action); font-size: 12px; font-weight: 700; line-height: 16px; text-align: center; }
 .lv-project-camera { position: absolute; top: 8px; right: 8px; z-index: 3; display: grid; grid-template-columns: repeat(2, 1fr); grid-template-rows: 112px 44px; width: 112px; pointer-events: none; }
@@ -134,7 +135,13 @@
 .lv-camera-fit > span { display: inline-block; width: 16px; height: 16px; vertical-align: middle; background: linear-gradient(currentColor,currentColor) left top/6px 2px, linear-gradient(currentColor,currentColor) left top/2px 6px, linear-gradient(currentColor,currentColor) right top/6px 2px, linear-gradient(currentColor,currentColor) right top/2px 6px, linear-gradient(currentColor,currentColor) left bottom/6px 2px, linear-gradient(currentColor,currentColor) left bottom/2px 6px, linear-gradient(currentColor,currentColor) right bottom/6px 2px, linear-gradient(currentColor,currentColor) right bottom/2px 6px; background-repeat: no-repeat; }
 
 .lv-camera-fit > span, .lv-camera-pan > span { color: var(--lv-field); }
-.lv-project-camera .lv-camera-fit[data-suggested="true"] { box-shadow: inset 0 0 0 1px var(--lv-field); background: var(--lv-ink); }
+:is(.lv-project-workspace, .lv-review-workspace) .lv-project-camera .lv-camera-fit[data-suggested="true"]:not(:disabled),
+.lv-project-shell :is(.lv-project-workspace, .lv-review-workspace) .lv-project-camera .lv-camera-fit[data-suggested="true"]:not(:disabled),
+:is(.lv-project-workspace, .lv-review-workspace) .lv-project-camera .lv-camera-fit[data-suggested="true"]:not(:disabled):is(:hover,:active),
+.lv-project-shell :is(.lv-project-workspace, .lv-review-workspace) .lv-project-camera .lv-camera-fit[data-suggested="true"]:not(:disabled):is(:hover,:active) {
+  background: var(--lv-ink);
+  box-shadow: inset 0 0 0 1px var(--lv-field), 0 2px 8px #25282055;
+}
 .lv-failure-details { font-size: 12px; min-width: 0; }
 .lv-failure-details pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 10rem; overflow: auto; }
 .lv-model-task .lv-model-gizmo-modes button[aria-pressed="true"] { background: var(--lv-selected); border-color: var(--lv-action); box-shadow: inset 0 -2px var(--lv-action); }
@@ -204,6 +211,9 @@
 .lv-project-shell .lv-project-body [aria-label="シーン"] [aria-pressed="true"] { font-weight: 600; }
 .lv-project-shell .lv-project-body .lv-caption-select { border: 0; border-bottom: 1px solid var(--lv-rule); border-radius: 0; box-shadow: none; }
 .lv-project-shell .lv-project-body .lv-caption-select[aria-current="true"] { background: var(--lv-selected); }
+.lv-project-shell .lv-project-body .lv-caption-row[data-linked-hover="true"] > .lv-caption-select { background: var(--lv-hover); box-shadow: inset 3px 0 0 var(--lv-action); }
+.lv-project-shell .lv-project-body .lv-caption-row[data-linked-hover="true"] > .lv-caption-select[aria-current="true"] { background: var(--lv-selected); box-shadow: inset 3px 0 0 var(--lv-ink); }
+.lv-project-shell .lv-project-body .lv-caption-row[data-linked-hover="true"] .lv-caption-swatch { outline: 2px solid var(--lv-field); box-shadow: 0 0 0 3px var(--lv-ink); }
 .lv-caption-media-slot { margin-top: 16px; }
 .lv-caption-media-slot .lv-media-grid img { height: 160px; }
 .lv-caption-properties { border-top: 1px solid var(--lv-rule); padding-top: 4px; }
@@ -434,6 +444,9 @@
 .lv-camera-sheet-header { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--lv-rule); }
 
 .lv-caption-window[data-active="true"] { border-color: var(--lv-action); box-shadow: 0 2px 10px #263b3544; }
+.lv-caption-window[data-linked-hover="true"] { border-color: var(--lv-action); box-shadow: 0 0 0 2px var(--lv-field), 0 0 0 4px var(--lv-action), 0 6px 18px #20251d33; }
+.lv-caption-window-line { transition: box-shadow 120ms ease-out; }
+.lv-caption-window-line[data-linked-hover="true"] { height: 2px; background: var(--lv-field); box-shadow: 0 0 0 1px var(--lv-action), 0 1px 4px #20251d55; }
 
 .lv-camera-projection select { font-size: 12px; line-height: normal; }
 
@@ -575,6 +588,8 @@
 .lv-project-workspace > header > .lv-operation-status[data-passive="true"]:not(:empty) { animation: lv-record-reveal 140ms ease-out; }
 @keyframes lv-record-reveal { from { opacity: .72; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
+  .lv-project-workspace .lv-project-marker::before,
+  .lv-caption-window-line,
   .lv-caption-select, .lv-caption-window, .lv-record-media-draft:not([hidden]),
   .lv-project-workspace > header > .lv-operation-status[data-passive="true"]:not(:empty) { animation: none; transition: none; }
 }

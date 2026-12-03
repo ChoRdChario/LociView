@@ -360,3 +360,29 @@ it('row edit/delete use the accepted current selection and refuse blocked or una
  edit.fire('click');expect(h.context.memory.selectedCaptionId).toBe(b);expect(invoke).toHaveBeenLastCalledWith('edit',b,'snapshot-1',scene);invoke.mockClear();h.render({...h.context,pending:'text'});edit.fire('click');expect(invoke).not.toHaveBeenCalled();
  h.render({...h.context,pending:null,source:{kind:'unavailable',token:'snapshot-2',sceneId:scene,reason:'検査中'}});edit.fire('click');expect(invoke).not.toHaveBeenCalled();h.controls.dispose();
 });
+
+it('tracks row pointer/focus hover without touching coarse touches and persists linked hover across render', () => {
+  const onHover = vi.fn();
+  const h = host(fixture(), new RecordedDocument(), { onHover });
+  const listNode = record(h.controls.list);
+  const rows = () => listNode.children.filter(n => n.className === 'lv-caption-row');
+  rows()[0]!.fire('pointerenter', { pointerType: 'touch' });
+  expect(onHover).not.toHaveBeenCalled();
+  rows()[1]!.fire('pointerenter', { pointerType: 'mouse' });
+  expect(onHover).toHaveBeenLastCalledWith(b);
+  rows()[1]!.fire('pointerleave', { pointerType: 'mouse' });
+  expect(onHover).toHaveBeenLastCalledWith(null);
+  rows()[0]!.fire('focusin', {});
+  expect(onHover).toHaveBeenLastCalledWith(a);
+  rows()[0]!.fire('focusout', { relatedTarget: null });
+  expect(onHover).toHaveBeenLastCalledWith(null);
+
+  h.controls.setLinkedHover(b);
+  expect(rows()[0]!.dataset.linkedHover).toBeUndefined();
+  expect(rows()[1]!.dataset.linkedHover).toBe('true');
+  h.render({ ...h.context });
+  expect(rows()[1]!.dataset.linkedHover).toBe('true');
+  h.controls.setLinkedHover(null);
+  expect(rows()[1]!.dataset.linkedHover).toBeUndefined();
+  h.controls.dispose();
+});

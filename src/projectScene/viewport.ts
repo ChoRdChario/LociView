@@ -78,14 +78,20 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   let entryPending = false, notice: string | null = null;
   let pose = defaultPose(), display: RenderDisplay | null = null, modelKey = '', modelStructureKey = '', active = false, disposed = false, applying = false;
   let released = false;
-  let issue: string | null = null, contextLost = false, dragging = false, axis: ViewportObservation['axis'] = null, serial = 0, raf = 0, lastObservation = '';
+  let issue: string | null = null, contextLost = false, dragging = false, axis: ViewportObservation['axis'] = null, serial = 0, raf = 0;
+  let lastObsSerial = -1, lastObsWidth = -1, lastObsHeight = -1, lastObsPose: CameraPose | null = null, lastObsBackground: SolidBackground | null = null;
   let displayObservation = '', lastDisplayObservation = '';
   let lastDrawSerial = -1, visualDirty = true;
   let semanticRevision = 0, observedSemanticRevision = -1, frameGeneration = 0;
   const presentationListeners = new Set<(frame: ViewportPresentationFrame) => boolean>();
+  const projectedScratch = new THREE.Vector3();
+  const drawingSizeScratch = new THREE.Vector2();
+  const clipMinScratch = new THREE.Vector3(), clipMaxScratch = new THREE.Vector3();
+  const clipExtMinScratch = new THREE.Vector3(), clipExtMaxScratch = new THREE.Vector3();
+  const clipDeltaScratch = new THREE.Vector3(), clipCenterScratch = new THREE.Vector3();
   function notify() { semanticRevision++; changed(); }
   function projectPosition(position: readonly [number, number, number]) {
-    const p = new THREE.Vector3(...position); if (camera) p.project(camera);
+    const p = projectedScratch.set(position[0], position[1], position[2]); if (camera) p.project(camera);
     const depthVisible = Boolean(camera && p.z >= -1 && p.z <= 1);
     return { x: (p.x + 1) * width / 2, y: (1 - p.y) * height / 2, depthVisible,
       visible: depthVisible && Math.abs(p.x) <= 1 && Math.abs(p.y) <= 1 };
@@ -107,7 +113,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     if (!renderer) return;
     // Reassigning even identical canvas dimensions clears and reallocates the drawing buffer.
     if (canvas.width === w && canvas.height === h && renderer.getPixelRatio() === 1) {
-      const size = renderer.getSize(new THREE.Vector2());
+      const size = renderer.getSize(drawingSizeScratch);
       if (size.x === w && size.y === h) { renderer.setViewport(0, 0, w, h); return; }
     }
     renderer.setDrawingBufferSize(w, h, 1);
@@ -136,11 +142,11 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   };
   canvas.addEventListener('pointerdown', mouseNavigation, true);
   const errorText = (e: unknown) => e instanceof Error ? e.message : '3D表示を開始できません。';
+  const poseTuple = (v: THREE.Vector3): [number, number, number] => [v.x || 0, v.y || 0, v.z || 0];
   function observePose() {
     if (!camera || !controls) return;
-    const tuple = (v: THREE.Vector3) => v.toArray().map(n => n || 0) as [number, number, number];
-    pose = { position: tuple(camera.position), target: tuple(controls.target),
-      up: tuple(camera.up), projection: camera instanceof THREE.PerspectiveCamera
+    pose = { position: poseTuple(camera.position), target: poseTuple(controls.target),
+      up: poseTuple(camera.up), projection: camera instanceof THREE.PerspectiveCamera
         ? { kind: 'perspective', verticalFov: THREE.MathUtils.degToRad(camera.fov) }
         : { kind: 'orthographic', verticalSpan: (camera.top - camera.bottom) / camera.zoom } };
     if (display) { poses.set(display.sceneId, pose); backgrounds.set(display.sceneId, background); }
@@ -337,13 +343,16 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   }
   function updateClipping() {
     if (!camera || !display?.bounds) return;
-    const min = new THREE.Vector3(...display.bounds.min), max = new THREE.Vector3(...display.bounds.max);
+    const min = clipMinScratch.set(display.bounds.min[0], display.bounds.min[1], display.bounds.min[2]);
+    const max = clipMaxScratch.set(display.bounds.max[0], display.bounds.max[1], display.bounds.max[2]);
     const edit = display.modelEdit, model = edit && display.models.find(m => renderOwner(m) === edit.target.assetId);
     if (edit && model) {
       const bounds = projectBounds(model.representation.logicalBoundsAsset, proposedPlacement(renderPlacement(model), edit));
-      min.min(new THREE.Vector3(...bounds.min)); max.max(new THREE.Vector3(...bounds.max));
+      min.min(clipExtMinScratch.set(bounds.min[0], bounds.min[1], bounds.min[2]));
+      max.max(clipExtMaxScratch.set(bounds.max[0], bounds.max[1], bounds.max[2]));
     }
-    const radius = max.clone().sub(min).length() / 2, distance = camera.position.distanceTo(min.add(max).multiplyScalar(0.5));
+    const radius = clipDeltaScratch.copy(max).sub(min).length() / 2;
+    const distance = camera.position.distanceTo(clipCenterScratch.copy(min).add(max).multiplyScalar(0.5));
     const far = Math.max(10, distance + radius * 4);
     if (!Number.isFinite(far)) throw new Error('表示範囲を確認してください。');
     camera.near = camera instanceof THREE.PerspectiveCamera ? Math.max(1e-6, (distance - radius) / 1000) : -far;
@@ -391,7 +400,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   function renderFrame() {
     if (!renderer || !camera) return;
     const smooth=presentation?smoothMeshes():[];syncSmoothLayout(smooth);
-    const sources=[...resident.values()].filter(s=>s.gs&&s.asset.visible).map(s=>s.gs!);
+    const sources: NonNullable<ResidentSurface['gs']>[] = [];
+    for (const s of resident.values()) if (s.gs && s.asset.visible) sources.push(s.gs);
     if((import.meta.env.DEV||import.meta.env.MODE==='project-scene-validation'||import.meta.env.MODE==='project-scene-desktop'||import.meta.env.MODE==='project-scene-offline')&&sources.length&&!gsRender&&!gsPreparing&&!gsIssue){gsPreparing=true;const generation=gsGeneration,currentRenderer=renderer,intent=gsIntent,abort=new AbortController();gsPreparationAbort=abort;
       trackRetirement(import('../viewer/gsRender').then(m=>{abort.signal.throwIfAborted();if(generation!==gsGeneration||renderer!==currentRenderer)throw new DOMException('表示準備を取り消しました。','AbortError');
         const invalidate=(visualOnly=false)=>{if(abort.signal.aborted||generation!==gsGeneration)return;pickEpoch++;serial++;
@@ -422,9 +432,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         visualDirty = false; lastDrawSerial = serial;
         renderFrame(); drew = true;
       }
-      const fingerprint = JSON.stringify([serial, width, height, pose, background]);
-      if (fingerprint !== lastObservation || displayObservation !== lastDisplayObservation) {
-        lastObservation = fingerprint; lastDisplayObservation = displayObservation;
+      if (serial !== lastObsSerial || width !== lastObsWidth || height !== lastObsHeight || pose !== lastObsPose || background !== lastObsBackground || displayObservation !== lastDisplayObservation) {
+        lastObsSerial = serial; lastObsWidth = width; lastObsHeight = height; lastObsPose = pose; lastObsBackground = background; lastDisplayObservation = displayObservation;
         const semanticChange = observedSemanticRevision !== semanticRevision;
         observedSemanticRevision = semanticRevision;
         const current = active && !disposed && !issue && !contextLost && display === owner.display && frameGeneration === owner.generation &&

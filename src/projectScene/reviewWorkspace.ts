@@ -490,6 +490,9 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
   }
   function paint() {
     if (disposed) return; const observation = runtime?.read(), ready = !!observation?.ready && observation.display === display;
+    const previousSearchHidden = searchRecords.hidden, previousStatus = status.textContent,
+      previousRetryHidden = retry.hidden, previousRetryLabel = retry.textContent, previousStatusHidden = renderStatus.hidden,
+      previousDetailsHidden = failureDetails.root.hidden;
     searchRecords.hidden = !view.source.captions.length; searchRecords.disabled = searchBlocked();
     returnTo3D.disabled = searchBlocked();
     if (sceneSelect) sceneSelect.disabled = handoffBusy || composing || moving || content.inert;
@@ -532,6 +535,11 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     if (retry.textContent !== retryLabel) retry.textContent = retryLabel;
     retry.hidden = !mediaWork.parked && !!runtime && !observation?.issue&&!observation?.retryAvailable;
     renderStatus.hidden = !status.textContent && retry.hidden;
+    if (previousSearchHidden !== searchRecords.hidden || previousStatus !== status.textContent ||
+        previousRetryHidden !== retry.hidden || previousRetryLabel !== retry.textContent || previousStatusHidden !== renderStatus.hidden ||
+        previousDetailsHidden !== failureDetails.root.hidden) {
+      windows.invalidateObstacles(); mobilePinCallout.invalidateObstacles();
+    }
     const wanted = new Set(display.pins.map(p => p.id));
     for (const [id, pin] of pins) if (!wanted.has(id)) { if (gesture?.node === pin) endPinGesture(); pin.remove(); pins.delete(id); }
     for (const pin of display.pins) {
@@ -609,6 +617,7 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
           body: selectedCaption.body.kind === 'value' ? selectedCaption.body.value : '本文の更新候補を確認してください。',
           warning: selectedCaption.needsReview || selectedCaption.pin === 'needsReview' ? '要確認：ピン位置を確認してください。' : undefined,
           pinIssue: pinIssue || undefined, filtered: pinFiltered, locateAvailable: !pinFiltered && !pinIssue,
+          mediaCount: selectedCaption.mediaCount.kind === 'value' && selectedCaption.mediaCount.value > 0 ? selectedCaption.mediaCount.value : undefined,
           sceneId: view.source.sceneId, sourceToken: display.token } : null,
       !!phone?.matches && !readingDetail && document.hidden !== true && !mediaWork.active);
       const empty=view.source.captions.length===0;emptyCaptions.hidden=!empty;list.root.hidden=windows.tools.hidden=empty;
@@ -628,6 +637,11 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     catch (error) { failure = (error as Error).message; } paint();
   });
   document.addEventListener?.('visibilitychange',render);
+  const failureDetailsToggled = () => {
+    if (disposed) return;
+    windows.invalidateObstacles(); mobilePinCallout.invalidateObstacles(); paint();
+  };
+  failureDetails.root.addEventListener('toggle', failureDetailsToggled);
   const layoutChanged = () => {
     if (!phone?.matches) {
       requestStage();
@@ -660,6 +674,7 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     attempt(() => document.removeEventListener?.('pointerdown', dismissFiles));
     attempt(() => document.removeEventListener?.('focusin', dismissFiles));
     attempt(() => document.removeEventListener?.('visibilitychange',render));
+    attempt(() => failureDetails.root.removeEventListener('toggle', failureDetailsToggled));
     attempt(() => phone?.removeEventListener?.('change',layoutChanged));
     for (const stop of [() => cameraGizmo.dispose(), stopHelp, () => list.dispose(), () => panelGallery?.dispose(), () => windows.dispose(), () => mobilePinCallout.dispose()]) attempt(stop);
     const media = attempt(() => mediaViewer.dispose()); attempt(() => runtime?.dispose()); pins.clear(); attempt(() => root.remove());

@@ -5,7 +5,7 @@ import { CaptionRowLayout } from './captionRowLayout';
 
 /** Synthetic-port UI only. Host owns metadata, editor drafts and renderer effects. */
 export function createCaptionListControls(document: Document, onPlan: (plan: CaptionListPlan) => void,
-  onComposition: (active: boolean) => void, presentation?: { compact?:boolean;recordActions?:{selectsTarget?:boolean;available():boolean;invoke(action:'edit'|'delete',captionId:string,token:string,sceneId:string):void} }) {
+  onComposition: (active: boolean) => void, presentation?: { compact?:boolean;onHover?:(captionId:string|null)=>void;recordActions?:{selectsTarget?:boolean;available():boolean;invoke(action:'edit'|'delete',captionId:string,token:string,sceneId:string):void} }) {
   const make = <K extends keyof HTMLElementTagNameMap>(tag: K, text = '') => {
     const node = document.createElement(tag); node.textContent = text; return node;
   };
@@ -35,6 +35,7 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
   let context: CaptionListContext | undefined, composing = false, disposed = false, rendering = false;
   let observedScrollTop = 0;
   let emptyMessage: string | undefined;
+  let linkedHoverId: string | null = null, rowHoverId: string | null = null, rowFocusId: string | null = null;
   let currentView: ReturnType<typeof captionListView> | undefined, virtual = false, measuredWidth = 0;
   const layout = new CaptionRowLayout(), spacers: HTMLLIElement[] = [];
   const scenePositions = new Map<string, { top: number; anchor: ReturnType<CaptionRowLayout['anchor']> }>();
@@ -109,13 +110,33 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
         if(presentation.recordActions.selectsTarget){presentation.recordActions.invoke(kind,item.id,token,sceneId);return;}
         const selected=request({kind:'select',captionId:item.id});if(!selected||selected.kind==='blocked')return;if(context.source.token===token&&context.source.sceneId===sceneId&&context.memory.selectedCaptionId===item.id)presentation.recordActions.invoke(kind,item.id,token,sceneId);};
       const editClick=()=>invoke('edit'),deleteClick=()=>invoke('delete');
+      const pointerEnter = (event: Event) => {
+        if ((event as PointerEvent).pointerType === 'touch') return;
+        rowHoverId = item.id; presentation?.onHover?.(item.id);
+      };
+      const pointerLeave = (event: Event) => {
+        if ((event as PointerEvent).pointerType === 'touch') return;
+        if (rowHoverId === item.id) { rowHoverId = null; presentation?.onHover?.(rowFocusId); }
+      };
+      const focusIn = () => { rowFocusId = item.id; presentation?.onHover?.(item.id); };
+      const focusOut = (event: Event) => {
+        if (rowFocusId === item.id && !node.contains(((event as FocusEvent).relatedTarget as Node | null) ?? null)) {
+          rowFocusId = null; presentation?.onHover?.(rowHoverId);
+        }
+      };
       select.addEventListener('click', selectClick); action.addEventListener('click', actionClick);edit.addEventListener('click',editClick);remove.addEventListener('click',deleteClick);
+      node.addEventListener('pointerenter', pointerEnter); node.addEventListener('pointerleave', pointerLeave);
+      node.addEventListener('focusin', focusIn); node.addEventListener('focusout', focusOut);
       entry = { node, select, title, owner: ownerText, note, excerpt, swatch, action, edit, remove, effect: 'review', cleanup: () => {
         select.removeEventListener('click', selectClick); action.removeEventListener('click', actionClick);edit.removeEventListener('click',editClick);remove.removeEventListener('click',deleteClick);
+        node.removeEventListener('pointerenter', pointerEnter); node.removeEventListener('pointerleave', pointerLeave);
+        node.removeEventListener('focusin', focusIn); node.removeEventListener('focusout', focusOut);
       } };
       rows.set(item.id, entry);
       observer?.observe(node);
     }
+    if (item.id === linkedHoverId) entry.node.dataset.linkedHover = 'true';
+    else delete entry.node.dataset.linkedHover;
     const actionsHidden = !presentation?.recordActions?.available(), disabled = !!context!.pending || !!context!.mutationBlock;
     for (const button of [entry.edit, entry.remove]) {
       if (button.hidden !== actionsHidden) button.hidden = actionsHidden;
@@ -172,9 +193,13 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
     for (let pass = 0; pass < (virtual ? 2 : 1); pass++) {
       const indices = virtual ? layout.window(top, list.clientHeight, focusedRow()) : view.rows.map((_, i) => i);
       const mounted = new Set(indices.map(i => view.rows[i]!.item.id));
+      let hoverCleared = false;
       for (const [id, entry] of rows) if (!mounted.has(id)) {
+        if (rowHoverId === id) { rowHoverId = null; hoverCleared = true; }
+        if (rowFocusId === id) { rowFocusId = null; hoverCleared = true; }
         observer?.unobserve(entry.node); entry.cleanup(); entry.node.remove(); rows.delete(id);
       }
+      if (hoverCleared && !disposed) presentation?.onHover?.(rowHoverId ?? rowFocusId);
       const nodes: HTMLElement[] = [], updateSpaces: (() => void)[] = []; let end = 0, gap = 0;
       const space = (from: number, to: number) => {
         const height = layout.top(to) - layout.top(from);
@@ -308,7 +333,16 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
   function dispose(): void {
     disposed = true; observer?.disconnect(); for (const cleanup of cleanups) cleanup();
     for (const entry of colors.values()) entry.cleanup(); for (const entry of rows.values()) entry.cleanup();
-    colors.clear(); rows.clear(); root.remove(); if (composing) onComposition(false); composing = false;
+    colors.clear(); rows.clear(); linkedHoverId = null; rowHoverId = null; rowFocusId = null;
+    root.remove(); if (composing) onComposition(false); composing = false;
+  }
+  function setLinkedHover(captionId: string | null): void {
+    if (disposed || captionId === linkedHoverId) return;
+    const prev = linkedHoverId !== null ? rows.get(linkedHoverId) : undefined;
+    if (prev) delete prev.node.dataset.linkedHover;
+    linkedHoverId = captionId;
+    const next = captionId !== null ? rows.get(captionId) : undefined;
+    if (next) next.node.dataset.linkedHover = 'true';
   }
   function focusSelection(selected = context?.memory.selectedCaptionId) {
     const index = selected ? layout.index(selected) : undefined;
@@ -336,5 +370,5 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
     const index = captionId === null ? undefined : layout.index(captionId);
     return { previous: index !== undefined && index > 0, next: index !== undefined && index + 1 < (currentView?.rows.length ?? 0) };
   }
-  return { root, list, tools, colorBar, searchId: search.id, render, acceptScroll, neighbors, revealSelected, restoreFirstRow, focusSelection, focusSearch: () => search.focus?.({ preventScroll: true }), dispose, isComposing: () => composing };
+  return { root, list, tools, colorBar, searchId: search.id, render, acceptScroll, neighbors, revealSelected, restoreFirstRow, focusSelection, focusSearch: () => search.focus?.({ preventScroll: true }), setLinkedHover, dispose, isComposing: () => composing };
 }

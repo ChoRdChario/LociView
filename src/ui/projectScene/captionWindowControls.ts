@@ -1,4 +1,4 @@
-import { captionTitle, type CaptionListSource } from './captionListState';
+import { captionTitle, type CaptionListItem, type CaptionListSource } from './captionListState';
 import type { CaptionTextPreview } from './captionDetailState';
 import { captionWindowView, planCaptionWindow, type CaptionWindowIntent, type CaptionWindowMemory,
   type CaptionWindowPlan, type WindowRect } from './captionWindowState';
@@ -26,6 +26,74 @@ function overlap(a: WindowRect, b: WindowRect): number {
   const height = Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top);
   return Math.max(0, width) * Math.max(0, height);
 }
+/** Display-only avoidance keeping clamped windows off the stage camera controls. */
+export function avoidStageCameraOverlap(
+  rect: WindowRect,
+  width: number,
+  height: number,
+  cameraBox: WindowRect | null,
+  otherObstacles: readonly WindowRect[],
+): WindowRect {
+  if (!cameraBox) return rect;
+  const baseCamOverlap = overlap(rect, cameraBox);
+  if (baseCamOverlap === 0) return rect;
+
+  // Move before shrinking: a short stage must still leave readable body space.
+  const candidates: WindowRect[] = [
+    displayedWindowRect({ ...rect, left: cameraBox.left - rect.width - 8 }, width, height),
+    displayedWindowRect({ ...rect, left: 0 }, width, height),
+    displayedWindowRect({ ...rect, left: 0, top: 0 }, width, height),
+  ];
+  const belowTop = Math.ceil(cameraBox.top + cameraBox.height + 4);
+  if (height - belowTop >= Math.min(sizes[0]!.height, height)) {
+    candidates.push(displayedWindowRect(
+      { left: rect.left, top: belowTop, width: rect.width, height: Math.min(rect.height, height - belowTop) },
+      width,
+      height,
+    ));
+  }
+  const leftAvail = Math.floor(cameraBox.left - 8);
+  if (leftAvail >= Math.min(sizes[0]!.width, width)) {
+    const leftWidth = Math.min(rect.width, leftAvail);
+    candidates.push(displayedWindowRect(
+      { left: Math.max(0, Math.floor(cameraBox.left - leftWidth - 8)), top: rect.top, width: leftWidth, height: rect.height },
+      width,
+      height,
+    ));
+  }
+
+  let best = rect;
+  let bestScore: readonly [number, number, number, number, number] | null = null;
+  const origArea = rect.width * rect.height;
+  for (const candidate of candidates) {
+    const camOv = overlap(candidate, cameraBox);
+    if (camOv >= baseCamOverlap) continue;
+    const closeRect: WindowRect = {
+      left: Math.max(candidate.left, candidate.left + candidate.width - 44),
+      top: candidate.top,
+      width: Math.min(44, candidate.width),
+      height: Math.min(44, candidate.height),
+    };
+    let closeOv = 0, otherOv = 0;
+    for (const obs of otherObstacles) {
+      closeOv += overlap(closeRect, obs);
+      otherOv += overlap(candidate, obs);
+    }
+    const areaLoss = origArea - (candidate.width * candidate.height);
+    const disp = Math.abs(candidate.left - rect.left) + Math.abs(candidate.top - rect.top);
+    const score: readonly [number, number, number, number, number] = [camOv, closeOv, areaLoss, otherOv, disp];
+    if (!bestScore ||
+      score[0] < bestScore[0] ||
+      score[0] === bestScore[0] && (score[1] < bestScore[1] ||
+        score[1] === bestScore[1] && (score[2] < bestScore[2] ||
+          score[2] === bestScore[2] && (score[3] < bestScore[3] ||
+            score[3] === bestScore[3] && score[4] < bestScore[4])))) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  return best;
+}
 function resizedWindowRect(base: WindowRect, dx: number, dy: number, width: number, height: number): WindowRect {
   const availableWidth = Math.max(1, width - base.left), availableHeight = Math.max(1, height - base.top);
   return { ...base, width: Math.min(availableWidth, Math.max(sizes[0]!.width, base.width + dx)),
@@ -35,7 +103,8 @@ function resizedWindowRect(base: WindowRect, dx: number, dy: number, width: numb
 /** Read-only comparison layer. Selection/drafts/history remain owned by the host. */
 export function createCaptionWindowControls(document: Document, onPlan: (plan: CaptionWindowPlan) => boolean,
   onMoving: (active: boolean) => void,
-  content?: (captionId: string) => { root: HTMLElement; render(active?: boolean): void; dispose(): void }) {
+  content?: (captionId: string) => { root: HTMLElement; render(active?: boolean): void; dispose(): void },
+  options?: { readonly onHover?: (captionId: string | null) => void }) {
   const make = <K extends keyof HTMLElementTagNameMap>(tag: K, text = '') => { const n = document.createElement(tag); n.textContent = text; return n; };
   const button = (text: string) => { const n = make('button', text); n.type = 'button'; return n; };
   const root = make('div'); root.className = 'lv-caption-windows'; root.setAttribute('aria-label', '記録のウィンドウ');
@@ -43,13 +112,22 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
   const label = make('label', 'ウィンドウ '), front = make('select'); front.setAttribute('aria-label', '前面にするウィンドウ');
   label.append(front); const arrange = button('ウィンドウを並べる'), status = make('p'); status.setAttribute('role', 'status');
   tools.append(label, arrange, status);
-  type Card = { root: HTMLElement; title: HTMLButtonElement; body: HTMLElement; note: HTMLElement;
+  type Card = { readonly id: string; root: HTMLElement; title: HTMLButtonElement; body: HTMLElement; note: HTMLElement;
     content?: ReturnType<NonNullable<typeof content>>;
     close: HTMLButtonElement; resize: HTMLButtonElement; skipResizeClick: boolean;
-    line: HTMLElement; rect: WindowRect; initial: WindowRect; cleanups: (() => void)[] };
+    line: HTMLElement; rect: WindowRect; initial: WindowRect; cleanups: (() => void)[];
+    active: string; selected: string; left: string; top: string; width: string; height: string; zIndex: string;
+    lineHidden: boolean | undefined; lineLeft: string; lineTop: string; lineWidth: string; lineTransform: string };
   const cards = new Map<string, Card>();
   const initialPositions = new Map<string, Map<string, WindowRect>>();
   let context: WindowContext | null = null, projection: WindowProjection = { ready: false, sourceToken: '', sceneId: '', width: 0, height: 0, pins: [] };
+  let cachedView: ReturnType<typeof captionWindowView> | null = null;
+  let cachedSource: CaptionListSource | null = null;
+  const captionById = new Map<string, CaptionListItem>();
+  let linkedHoverId: string | null = null, cardHoverId: string | null = null, cardFocusId: string | null = null;
+  let layoutRevision = 0, cachedObstacleKey = '';
+  let cachedCameraBox: WindowRect | null = null;
+  let cachedOtherControls: WindowRect[] = [];
   let disposed = false, scope = '', optionKey = '', extentVersion = 0;
   let drag: { id: string; kind: 'move' | 'resize'; target: HTMLButtonElement; pointer: number;
     startX: number; startY: number; base: WindowRect; rect: WindowRect; context: WindowContext; extent: number } | null = null;
@@ -72,7 +150,22 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
     }
     paint();
   }
-  function removeCard(card: Card) { for (const cleanup of card.cleanups) cleanup(); card.content?.dispose(); card.root.remove(); card.line.remove(); }
+  function applyCardHover(card: Card, linked: boolean) {
+    if (linked) {
+      card.root.dataset.linkedHover = 'true';
+      card.line.dataset.linkedHover = 'true';
+    } else {
+      delete card.root.dataset.linkedHover;
+      delete card.line.dataset.linkedHover;
+    }
+  }
+  function removeCard(card: Card) {
+    let hoverCleared = false;
+    if (cardHoverId === card.id) { cardHoverId = null; hoverCleared = true; }
+    if (cardFocusId === card.id) { cardFocusId = null; hoverCleared = true; }
+    for (const cleanup of card.cleanups) cleanup(); card.content?.dispose(); card.root.remove(); card.line.remove();
+    if (hoverCleared && !disposed) options?.onHover?.(cardHoverId ?? cardFocusId);
+  }
   function controlsOnStage(): WindowRect[] {
     const stage = root.parentElement;
     if (!stage?.getBoundingClientRect || !stage.querySelectorAll) return [];
@@ -143,13 +236,30 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
     scroll.append(body); if (extension) scroll.append(extension.root);
     line.className = 'lv-caption-window-line'; line.setAttribute('aria-hidden', 'true');
     header.append(title, close); footer.append(note, resize); node.append(header, scroll, footer); root.append(line, node);
-    const card: Card = { root: node, title, body, note, close, resize, skipResizeClick: false, line,
-      rect: initial, initial, cleanups: [], content: extension };
+    const card: Card = { id, root: node, title, body, note, close, resize, skipResizeClick: false, line,
+      rect: initial, initial, cleanups: [], content: extension,
+      active: '', selected: '', left: '', top: '', width: '', height: '', zIndex: '',
+      lineHidden: undefined, lineLeft: '', lineTop: '', lineWidth: '', lineTransform: '' };
+    if (id === linkedHoverId) applyCardHover(card, true);
     const listen = (element: HTMLElement, type: string, fn: (event: Event) => void) => {
       element.addEventListener(type, fn); card.cleanups.push(() => element.removeEventListener(type, fn));
     };
     const activate=()=>{if(context&&captionWindowView(context.source,context.memory,context.selectedId).visibleIds.at(-1)!==id)apply({kind:'front',captionId:id});};
-    listen(node,'pointerdown',activate);listen(node,'focusin',activate);
+    listen(node, 'pointerenter', event => {
+      if ((event as PointerEvent).pointerType === 'touch') return;
+      cardHoverId = id; options?.onHover?.(id);
+    });
+    listen(node, 'pointerleave', event => {
+      if ((event as PointerEvent).pointerType === 'touch') return;
+      if (cardHoverId === id) { cardHoverId = null; options?.onHover?.(cardFocusId); }
+    });
+    listen(node, 'focusin', event => { activate(); cardFocusId = id; options?.onHover?.(id); });
+    listen(node, 'focusout', event => {
+      if (cardFocusId === id && !node.contains(((event as FocusEvent).relatedTarget as Node | null) ?? null)) {
+        cardFocusId = null; options?.onHover?.(cardHoverId);
+      }
+    });
+    listen(node,'pointerdown',activate);
     listen(close, 'click', () => apply({ kind: 'close', captionId: id }));
     listen(title, 'click', () => apply({ kind: 'front', captionId: id }));
     listen(resize, 'click', event => {
@@ -197,41 +307,118 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
     }
     return card;
   }
+  function stageObstacles(): { cameraBox: WindowRect | null; otherControls: readonly WindowRect[] } {
+    const key = `${projection.width}:${projection.height}:${layoutRevision}`;
+    if (key === cachedObstacleKey && cachedObstacleKey !== '') {
+      return { cameraBox: cachedCameraBox, otherControls: cachedOtherControls };
+    }
+    const stage = root.parentElement;
+    if (!stage?.getBoundingClientRect || !stage.querySelectorAll) {
+      cachedObstacleKey = '';
+      cachedCameraBox = null;
+      cachedOtherControls = [];
+      return { cameraBox: null, otherControls: [] };
+    }
+    const origin = stage.getBoundingClientRect();
+    if (!(origin.width > 0 && origin.height > 0)) {
+      cachedObstacleKey = '';
+      cachedCameraBox = null;
+      cachedOtherControls = [];
+      return { cameraBox: null, otherControls: [] };
+    }
+    const boxOf = (node: Element): WindowRect | null => {
+      const box = node.getBoundingClientRect();
+      return box.width > 0 && box.height > 0
+        ? { left: box.left - origin.left, top: box.top - origin.top, width: box.width, height: box.height }
+        : null;
+    };
+    const cameraNode = stage.querySelectorAll('.lv-project-camera')[0];
+    const cameraBox = cameraNode ? boxOf(cameraNode) : null;
+    const otherControls: WindowRect[] = [];
+    for (const node of stage.querySelectorAll('.lv-camera-positions, .lv-stage-search, .lv-project-viewport-tools, .lv-pin-task, .lv-review-render-status')) {
+      const box = boxOf(node);
+      if (box) otherControls.push(box);
+    }
+    cachedObstacleKey = key;
+    cachedCameraBox = cameraBox;
+    cachedOtherControls = otherControls;
+    return { cameraBox, otherControls };
+  }
   function paint() {
     if (disposed || !context) return;
-    const view = captionWindowView(context.source, context.memory, context.selectedId);
-    root.hidden = context.visible === false || projection.width <= 0 || projection.height <= 0;
+    const view = cachedView ?? captionWindowView(context.source, context.memory, context.selectedId);
+    const nextRootHidden = context.visible === false || projection.width <= 0 || projection.height <= 0;
+    if (root.hidden !== nextRootHidden) root.hidden = nextRootHidden;
+    let pinById: Map<string, WindowProjection['pins'][number]> | null = null;
+    if (projection.ready && projection.sourceToken === context.source.token && projection.sceneId === context.source.sceneId) {
+      for (const p of projection.pins) {
+        if (p.visible && cards.has(p.id) && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          (pinById ??= new Map()).set(p.id, p);
+        }
+      }
+    }
+    const { cameraBox, otherControls } = cards.size > 0 && !nextRootHidden
+      ? stageObstacles()
+      : { cameraBox: null, otherControls: [] as readonly WindowRect[] };
+    const placedRects: WindowRect[] = [];
     for (const [id, card] of cards) {
       const index = view.visibleIds.indexOf(id);
-      card.root.dataset.active = String(index === view.visibleIds.length - 1);
-      card.root.dataset.selected = String(id === context.selectedId);
-      card.line.dataset.selected = card.root.dataset.selected;
+      const nextActive = String(index === view.visibleIds.length - 1);
+      if (card.active !== nextActive) { card.active = nextActive; card.root.dataset.active = nextActive; }
+      const nextSelected = String(id === context.selectedId);
+      if (card.selected !== nextSelected) {
+        card.selected = nextSelected;
+        card.root.dataset.selected = nextSelected;
+        card.line.dataset.selected = nextSelected;
+      }
       const preferred = context.memory.placements.find(p => p.captionId === id)?.rect ?? card.initial;
-      card.rect = displayedWindowRect(drag?.id === id ? drag.rect : preferred, projection.width, projection.height);
-      Object.assign(card.root.style, { left: `${card.rect.left}px`, top: `${card.rect.top}px`,
-        width: `${card.rect.width}px`, height: `${card.rect.height}px`, zIndex: String(index + 2) });
-      const item = context.source.kind === 'ready' ? context.source.captions.find(c => c.id === id) : null;
-      const pin = projection.ready && projection.sourceToken === context.source.token && projection.sceneId === context.source.sceneId &&
-        (item?.pin === 'visible' || item?.pin === 'needsReview')
-        ? projection.pins.find(p => p.id === id && p.visible && Number.isFinite(p.x) && Number.isFinite(p.y)) : undefined;
+      const clamped = displayedWindowRect(drag?.id === id ? drag.rect : preferred, projection.width, projection.height);
+      card.rect = drag?.id !== id && cameraBox
+        ? avoidStageCameraOverlap(clamped, projection.width, projection.height, cameraBox, otherControls.concat(placedRects))
+        : clamped;
+      placedRects.push(card.rect);
+      const nextLeft = `${card.rect.left}px`, nextTop = `${card.rect.top}px`;
+      const nextWidth = `${card.rect.width}px`, nextHeight = `${card.rect.height}px`, nextZIndex = String(index + 2);
+      if (card.left !== nextLeft) { card.left = nextLeft; card.root.style.left = nextLeft; }
+      if (card.top !== nextTop) { card.top = nextTop; card.root.style.top = nextTop; }
+      if (card.width !== nextWidth) { card.width = nextWidth; card.root.style.width = nextWidth; }
+      if (card.height !== nextHeight) { card.height = nextHeight; card.root.style.height = nextHeight; }
+      if (card.zIndex !== nextZIndex) { card.zIndex = nextZIndex; card.root.style.zIndex = nextZIndex; }
+      const item = captionById.get(id) ?? null;
+      const pin = item?.pin === 'visible' || item?.pin === 'needsReview' ? pinById?.get(id) : undefined;
       const r = card.rect, x = pin ? Math.max(r.left, Math.min(pin.x, r.left + r.width)) : 0,
         y = pin ? Math.max(r.top, Math.min(pin.y, r.top + r.height)) : 0;
       const distance = pin ? Math.hypot(pin.x - x, pin.y - y) : 0;
-      card.line.hidden = !pin || distance === 0;
-      if (pin) Object.assign(card.line.style, { left: `${x}px`, top: `${y}px`, width: `${distance}px`,
-        transform: `rotate(${Math.atan2(pin.y - y, pin.x - x)}rad)` });
+      const nextLineHidden = !pin || distance === 0;
+      if (card.lineHidden !== nextLineHidden) { card.lineHidden = nextLineHidden; card.line.hidden = nextLineHidden; }
+      if (pin) {
+        const nextLineLeft = `${x}px`, nextLineTop = `${y}px`, nextLineWidth = `${distance}px`;
+        const nextLineTransform = `rotate(${Math.atan2(pin.y - y, pin.x - x)}rad)`;
+        if (card.lineLeft !== nextLineLeft) { card.lineLeft = nextLineLeft; card.line.style.left = nextLineLeft; }
+        if (card.lineTop !== nextLineTop) { card.lineTop = nextLineTop; card.line.style.top = nextLineTop; }
+        if (card.lineWidth !== nextLineWidth) { card.lineWidth = nextLineWidth; card.line.style.width = nextLineWidth; }
+        if (card.lineTransform !== nextLineTransform) { card.lineTransform = nextLineTransform; card.line.style.transform = nextLineTransform; }
+      }
     }
   }
   function render(next: WindowContext) {
     if (disposed) return;
+    layoutRevision++;
+    if (next.source !== cachedSource) {
+      cachedSource = next.source;
+      captionById.clear();
+      if (next.source.kind === 'ready') for (const c of next.source.captions) captionById.set(c.id, c);
+    }
+    const view = captionWindowView(next.source, next.memory, next.selectedId);
+    cachedView = view;
     if (drag && (next.visible === false || drag.context.source.token !== next.source.token || drag.context.memory !== next.memory || drag.context.selectedId !== next.selectedId ||
-      !captionWindowView(next.source, next.memory, next.selectedId).visibleIds.includes(drag.id)))
+      !view.visibleIds.includes(drag.id)))
       endDrag(false);
     if (scope !== next.source.sceneId) { for (const card of cards.values()) removeCard(card); cards.clear(); scope = next.source.sceneId; }
-    context = next; const view = captionWindowView(next.source, next.memory, next.selectedId);
+    context = next;
     for (const [id, card] of cards) if (!view.visibleIds.includes(id)) { removeCard(card); cards.delete(id); }
     for (const id of view.visibleIds) {
-      const item = next.source.kind === 'ready' ? next.source.captions.find(c => c.id === id)! : null; if (!item) continue;
+      const item = captionById.get(id) ?? null; if (!item) continue;
       let card = cards.get(id); if (!card) { card = createCard(id, item.mediaCount.kind === 'value' && item.mediaCount.value > 0 ? 300 : 200); cards.set(id, card); }
       if (item.mediaCount.kind === 'value' && item.mediaCount.value > 0 && card.initial.height === 200 && !next.memory.placements.some(p => p.captionId === id)) {
         card.initial = { ...card.initial, width: 280, height: 300 }; initialPositions.get(scope)!.set(id, card.initial);
@@ -297,11 +484,19 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
       if (disposed || !context || !captionWindowView(context.source, context.memory, context.selectedId).visibleIds.includes(captionId)) return;
       const rect = context.memory.placements.find(p => p.captionId === captionId)?.rect ?? cards.get(captionId)?.initial;
       return rect && Object.freeze({ ...rect });
-    }, project(next: WindowProjection) {
+    }, invalidateObstacles() { cachedObstacleKey = ''; }, project(next: WindowProjection) {
       const extentChanged = projection.width !== next.width || projection.height !== next.height;
       projection = [next.width, next.height].every(n => Number.isFinite(n) && n >= 0) ? next : { ...next, ready: false, width: 0, height: 0 };
       if (extentChanged) extentVersion++;
       if (drag && extentChanged) endDrag(false); paint(); },
-    dispose() { if (disposed) return; endDrag(false); disposed = true; for (const card of cards.values()) removeCard(card);
+    setLinkedHover(captionId: string | null) {
+      if (disposed || captionId === linkedHoverId) return;
+      const prev = linkedHoverId !== null ? cards.get(linkedHoverId) : undefined;
+      if (prev) applyCardHover(prev, false);
+      linkedHoverId = captionId;
+      const next = captionId !== null ? cards.get(captionId) : undefined;
+      if (next) applyCardHover(next, true);
+    },
+    dispose() { if (disposed) return; endDrag(false); disposed = true; linkedHoverId = null; cardHoverId = null; cardFocusId = null; for (const card of cards.values()) removeCard(card);
       cards.clear(); front.removeEventListener('change', changeFront); arrange.removeEventListener('click', arrangeAll); root.remove(); tools.remove(); } };
 }

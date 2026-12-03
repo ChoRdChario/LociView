@@ -1,6 +1,6 @@
 # LociView active work
 
-Updated 2026-12-02. This is the single current plan and check record.
+Updated 2026-12-04. This is the single current plan and check record.
 [Inventory](implementation-inventory.md) owns route-specific coverage;
 [map](../PROJECT_MAP.md) and [document index](../docs/README.md) route contracts/code.
 Git owns checkpoint identity. [Retained checkpoint evidence](../docs/history/development-through-2026-10-29/tasks/todo-before-daily-authoring.md)
@@ -8,7 +8,19 @@ and [earlier working records](../docs/history/development-through-2026-10-28/tas
 retain qualifications and failures. Their Current/Next headings are not an active
 queue or renewed approval requirements.
 
-## Current — receipt-write evaluation completed without adoption
+## Current — reviewed record controls and bounded calculation cleanup
+
+- 2026-12-04: PC／タッチの「開く→記録・写真→編集→保存→再開」を対象に、レビュー済みの画面改善と純JavaScriptの計算整理を段階統合。ホームのファイルドロップは既存の内容検査へ接続し、選択ボタンも維持した。
+- 短い表示領域で記録窓が小さくなりすぎる問題を修正。後から現れるエラーや「詳細」の開閉後にも窓を配置し直す。複数窓、保存済み配置、ピンとの結線、選択対象は保持する。ピン根元にはタイトルを表示せず、一覧と窓の強調を連動させた。
+- ヘルプ・開閉パネル・ピン表示の責務を分離し、カメラ更新だけのフレームでは画面寸法の再計測を繰り返さない。スマホのピン窓に添付の有無を示し、動きを減らす設定に配慮した表示切替を加えた。
+- 計算整理は既存JavaScriptのSHA-256、GLB／GS検査、旧描画との照合に限定。出力値、異常入力の拒否、読み取りバッファの所有を維持する。WASM置換、独自ZIP writer、モデル本体の長期保持、復元検査の共有範囲拡張は採用していない。保存形式・原本・画質・照合／復旧契約は変更しない。
+- 最終確認: 固定したソース／テストで `check:checkpoint` 成功（165ファイル、3,821件成功・既定の想定失敗16・todo21、型検査、通常／harness／validation／Desktop／offlineビルドとoffline隔離）。全体テスト25分30秒、checkpoint全体27分19秒。HEIC隔離も成功。PC／タッチの接続操作16件は6分36秒、offline全9件は19分56秒で成功した。これらは試験群の所要時間で、単一操作の待ち時間ではない。
+- 実画面の補足確認: ホームへファイルをドロップ→内容確認→明示的な変換、ピン・一覧・窓・結線の連動強調と解除、保存ファイルを独立したタッチ環境で復元→添付表示→窓を閉じて開き直す→写真を表示→同じピンへ戻る、を通過。既存専用Chromiumを使用し、実デコードと画面、実ファイル取得を確認した。独立した最終差分レビューの阻害指摘は解消済み。
+- 残件／次候補: 実機iPhone Safariのメモリ・IME・Files保存は未確認。大容量データの待ち時間は本単位の画面／計算試験から短縮を断定せず、同一入力・履歴・負荷で工程別に比較する。上流依存の通知と配布条件、一般公開の判断は別に残る。今回のPushは既存g0-baselineの検証済み変更だけとし、main・Pages・私的配信は更新しない。
+- 小改善候補として、ピン調整中の「座標で微調整」の開閉と窓配置の関係を記録した。コード上の追加確認候補であり、通常操作の不具合として実画面で再現したものではない。今回の完了条件へ追加しない。
+
+
+## Previous — receipt-write evaluation completed without adoption
 
 - 2026-12-02: 承認済み[仕様06m](../docs/specs/06m-content-receipt-write-operation-proposal.md)を実装・評価し、採用条件に届かないため撤回。検査記録1件の管理監査は8回から2回へまとめられたが、PCの実時間短縮を試行ばらつきと区別できなかった。検証済みの既定write-fence二重確認削除だけを保持し、保存・復旧の契約は従来どおり。
 - 評価実装は独立レビューに重大な指摘なし。型検査、persistence／OPFS／境界の263件、初回・置換復元と検査記録の書込み前後の中断復旧6件を通過。原本・履歴・残存した検査記録を保持し、書込み後の独立読戻し、権限喪失・破損・再入・終了検査拒否を確認。撤回後は専用コードと専用試験を残していない。
