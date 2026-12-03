@@ -69,7 +69,7 @@ export function storedBlobStream(input: ReadableStream<Uint8Array>, limits: Blob
           const r = await reader.read(); if (r.done) { c.close(); release(); return; }
           if (!(r.value instanceof Uint8Array)) throw new BlobStoreError('invalid'); pending = r.value; at = 0;
         }
-        const end = Math.min(at + limits.maxChunkBytes, pending.length); c.enqueue(pending.slice(at, end)); at = end;
+        const end = Math.min(at + limits.maxChunkBytes, pending.length); c.enqueue(Uint8Array.prototype.slice.call(pending, at, end)); at = end;
         if (at === pending.length) pending = null;
       } catch (error) { try { await reader.cancel(error); } catch { /* Preserve failure. */ } release(); c.error(error); }
     },

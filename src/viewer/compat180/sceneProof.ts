@@ -75,6 +75,7 @@ function plain(v: unknown, seen = new Set<object>()): unknown {
     return Object.keys(f).sort().filter(k => typeof f[k] !== 'function').map(k => [k, plain(f[k], seen)]);
   } finally { seen.delete(v); }
 }
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const textHash = (v: unknown): string => digestNativeBytes(new TextEncoder().encode(JSON.stringify(v))).sha256;
 
 function attribute(v: unknown): unknown {
@@ -83,22 +84,41 @@ function attribute(v: unknown): unknown {
   const data = a.isInterleavedBufferAttribute ? object(a.data) : a;
   const values = data.array as ArrayLike<number>;
   if (!values || !ArrayBuffer.isView(values)) throw Error('モデルの属性本体を確認できません。');
-  const hash = new NativeSha256(), chunk = new Uint8Array(64 * 1024), view = new DataView(chunk.buffer); let used = 0;
-  const add = (n: number) => {
-    if (!Number.isFinite(n)) throw Error('モデルの属性が有限ではありません。');
-    view.setFloat64(used, n || 0, true); used += 8;
-    if (used === chunk.length) { hash.update(chunk); used = 0; }
-  };
-  const components = [a.getX, a.getY, a.getZ, a.getW], general = a.getComponent;
-  for (let i = 0; i < count; i++) for (let c = 0; c < size; c++) {
-    const get = components[c] ?? general;
-    if (typeof get === 'function') add(Number(get.call(v, i, c)));
-    else {
-      if (a.normalized) throw Error('正規化属性の対応を確認できません。');
-      add(Number(values[i * Number(data.stride ?? size) + Number(a.offset ?? 0) + c]));
+  const hash = new NativeSha256(), chunk = new Uint8Array(64 * 1024);
+  const plainBufferAttribute = LITTLE_ENDIAN && a.isBufferAttribute === true && !a.isInterleavedBufferAttribute && !a.normalized &&
+    Object.getPrototypeOf(v)?.constructor?.name === 'BufferAttribute' &&
+    !Object.prototype.hasOwnProperty.call(a, 'getX') && !Object.prototype.hasOwnProperty.call(a, 'getY') &&
+    !Object.prototype.hasOwnProperty.call(a, 'getZ') && !Object.prototype.hasOwnProperty.call(a, 'getW') &&
+    !Object.prototype.hasOwnProperty.call(a, 'getComponent') &&
+    !a.offset && !data.stride && values.length >= count * size;
+  if (plainBufferAttribute) {
+    const f64 = new Float64Array(chunk.buffer), capacity = f64.length, total = count * size;
+    let used = 0;
+    for (let idx = 0; idx < total; idx++) {
+      const n = Number(values[idx]);
+      if (!Number.isFinite(n)) throw Error('モデルの属性が有限ではありません。');
+      f64[used++] = n || 0;
+      if (used === capacity) { hash.update(chunk); used = 0; }
     }
+    if (used) hash.update(chunk.subarray(0, used * 8));
+  } else {
+    const view = new DataView(chunk.buffer); let used = 0;
+    const add = (n: number) => {
+      if (!Number.isFinite(n)) throw Error('モデルの属性が有限ではありません。');
+      view.setFloat64(used, n || 0, true); used += 8;
+      if (used === chunk.length) { hash.update(chunk); used = 0; }
+    };
+    const components = [a.getX, a.getY, a.getZ, a.getW], general = a.getComponent;
+    for (let i = 0; i < count; i++) for (let c = 0; c < size; c++) {
+      const get = components[c] ?? general;
+      if (typeof get === 'function') add(Number(get.call(v, i, c)));
+      else {
+        if (a.normalized) throw Error('正規化属性の対応を確認できません。');
+        add(Number(values[i * Number(data.stride ?? size) + Number(a.offset ?? 0) + c]));
+      }
+    }
+    if (used) hash.update(chunk.subarray(0, used));
   }
-  if (used) hash.update(chunk.subarray(0, used));
   return [values.constructor.name, a.normalized === true, size, count, hash.digestHex()];
 }
 function geometry(v: unknown, readAttribute: (value: unknown) => unknown): string {

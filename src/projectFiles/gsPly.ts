@@ -1,7 +1,7 @@
 import { NativeSha256 } from '../nativeGs/sha256';
 import sourceText from '../../docs/specs/profiles/gs-ply-f32le-sh0-4-1.profile.json?raw';
 import goldenText from '../../docs/specs/profiles/gs-ply-f32le-sh0-4-1.goldens.json?raw';
-import { gsSourceDeclaration, gsActivatedGeometry, gsTransformGeometry, gsRotation, gsOpacity, gsLinear } from '../domain/gsSource';
+import { gsSourceDeclaration, gsRotation, gsOpacity, gsLinear } from '../domain/gsSource';
 import { ProjectRecordFields } from '../domain/projectRecordFields';
 import { cloneCanonicalValue, type JsonObject } from '../domain/values';
 import { checkFileLimits, fileError, type FileValidationLimits } from './validation';
@@ -47,6 +47,8 @@ export function adjacentGsBound(value: number, up: boolean): number {
   const n = d.getFloat64(0,false); return Number.isFinite(n) ? n === 0 ? 0 : n : fail();
 }
 const GS_CHUNK_BYTES = 65536;
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const zero = (n: number) => n === 0 ? 0 : n;
 const ownContext = (context?: GsContext) => context &&
   cloneCanonicalValue(context,{maxNodes:256,maxDepth:16,maxStringScalars:1000}) as unknown as GsContext;
 
@@ -120,7 +122,7 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
   if(!Number.isSafeInteger(byteLength)||byteLength<=0||byteLength>limits.maxFileBytes)return fileError('GSがこの検証の上限を超えています。');
   context=ownContext(context);signal?.throwIfAborted();
   const reader=input.stream().getReader(),hash=new NativeSha256();
-  let pending=new Uint8Array(0),pendingView=new DataView(pending.buffer),at=0,observed=0,reads=0;
+  let pending=new Uint8Array(0),pendingView=new DataView(pending.buffer),pendingF32:Float32Array|null=null,at=0,observed=0,reads=0;
   const abort=()=>signal?.throwIfAborted();
   const onAbort=()=>{void reader.cancel(signal?.reason).catch(()=>{});};
   signal?.addEventListener('abort',onAbort,{once:true});
@@ -130,7 +132,9 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
       if(++reads>byteLength+1)return fail(); // Includes empty chunks and final EOF.
       if(next.done){if(observed!==byteLength)return fail();return false;}
       if(!(next.value instanceof Uint8Array)||next.value.length>GS_CHUNK_BYTES||next.value.length>byteLength-observed)return fail();
-      pending=next.value.slice();pendingView=new DataView(pending.buffer,pending.byteOffset,pending.byteLength);at=0;observed+=pending.length;hash.update(pending);
+      pending=next.value.slice();pendingView=new DataView(pending.buffer,pending.byteOffset,pending.byteLength);
+      pendingF32=LITTLE_ENDIAN&&(pending.byteOffset&3)===0?new Float32Array(pending.buffer,pending.byteOffset,pending.byteLength>>>2):null;
+      at=0;observed+=pending.length;hash.update(pending);
     }
     return true;
   };
@@ -148,6 +152,7 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
     }
     const {offset,degree,count,stride,properties}=parseGsHeader(header.subarray(0,length),byteLength,limits);
     const record=new Uint8Array(stride),recordView=new DataView(record.buffer);
+    const recordF32=LITTLE_ENDIAN?new Float32Array(record.buffer):null;
     const readRecord=async(target:Uint8Array)=>{
       let copied=0;
       while(copied<target.length){
@@ -160,32 +165,82 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
   const fields=new ProjectRecordFields(); fields.transform(transform,[],true); if(fields.unknown) return fail();
   const q=transform.rotationXYZW as number[], rotation=gsRotation([q[3]!,q[0]!,q[1]!,q[2]!]), scale=transform.uniformScale as number;
   const linear=rotation.map(r=>r.map((v,k)=>(scale*v)*(transform.reflection==='x' && k===0?-1:1)));
-  const min=[Infinity,Infinity,Infinity], max=[-Infinity,-Infinity,-Infinity], sizes=[1,1,1];
-  const bands=(degree+1)**2,weights=Array.from({length:bands},(_,k)=>Math.sqrt((2*Math.floor(Math.sqrt(k))+1)/(4*Math.PI)));
-  const v=new Array<number>(properties.length);
+  const l00=linear[0]![0]!,l01=linear[0]![1]!,l02=linear[0]![2]!;
+  const l10=linear[1]![0]!,l11=linear[1]![1]!,l12=linear[1]![2]!;
+  const l20=linear[2]![0]!,l21=linear[2]![1]!,l22=linear[2]![2]!;
+  const translation=transform.translation as number[], tx=translation[0]!, ty=translation[1]!, tz=translation[2]!;
+  let min0=Infinity,min1=Infinity,min2=Infinity,max0=-Infinity,max1=-Infinity,max2=-Infinity,size0=1,size1=1,size2=1;
+  const bands=(degree+1)**2,weights=Float64Array.from({length:bands},(_,k)=>Math.sqrt((2*Math.floor(Math.sqrt(k))+1)/(4*Math.PI)));
+  const propCount=properties.length, v=new Float64Array(propCount);
   let nonempty=false,displayIssue:string|null=null; const rest=3*(bands-1), end=9+rest;
   for(let row=0;row<count;row++) {
-    abort();let view:DataView,base:number;
-    if(pending.length-at>=stride){view=pendingView;base=at;at+=stride;}
-    else{await readRecord(record);abort();view=recordView;base=0;}
-    try {
-      for(let k=0;k<properties.length;k++){const value=view.getFloat32(base+k*4,true);if(!Number.isFinite(value))return fail();v[k]=value;}
-      for(let channel=0;channel<3;channel++){
-        let bound=.5;
-        for(let k=0;k<bands;k++){const coefficient=v[k===0?6+channel:9+channel*(bands-1)+k-1]!;
-          bound+=Math.abs(coefficient)*weights[k]!;if(k>0&&Math.abs(coefficient)>65536)displayIssue='このGSの係数は表示できる範囲を超えています。原本は保持しています。';}
-        const linearBound=gsLinear(bound);
-        if(!Number.isFinite(linearBound)||linearBound>65504)displayIssue='このGSの色は表示できる範囲を超えています。原本は保持しています。';
-      }
-      const geometry=gsActivatedGeometry(v.slice(end+1,end+4),v.slice(end+4,end+8));
-      const transformed=gsTransformGeometry(v.slice(0,3),geometry.covariance,linear,transform.translation as number[]);
-      if(gsOpacity(v[end]!)<.5/255) continue; nonempty=true;
-      for(let k=0;k<3;k++) {
-        const radius=4*Math.sqrt(transformed.covariance[k]![k]!), mean=transformed.mean[k]!;
-        min[k]=Math.min(min[k]!,mean-radius); max[k]=Math.max(max[k]!,mean+radius); sizes[k]=Math.max(sizes[k]!,Math.abs(mean),radius);
-      }
-    } catch { return fail(); }
+    abort();let view:DataView,f32:Float32Array|null,base:number;
+    if(pending.length-at>=stride){view=pendingView;f32=pendingF32;base=at;at+=stride;}
+    else{await readRecord(record);abort();view=recordView;f32=recordF32;base=0;}
+    if(f32&&(base&3)===0){
+      const fBase=base>>>2;
+      for(let k=0;k<propCount;k++){const value=f32[fBase+k]!;if(!Number.isFinite(value))return fail();v[k]=value;}
+    }else{
+      for(let k=0;k<propCount;k++){const value=view.getFloat32(base+k*4,true);if(!Number.isFinite(value))return fail();v[k]=value;}
+    }
+    for(let channel=0;channel<3;channel++){
+      let bound=.5;
+      const coeffBase=9+channel*(bands-1);
+      for(let k=0;k<bands;k++){const coefficient=v[k===0?6+channel:coeffBase+k-1]!;
+        bound+=Math.abs(coefficient)*weights[k]!;if(k>0&&Math.abs(coefficient)>65536)displayIssue='このGSの係数は表示できる範囲を超えています。原本は保持しています。';}
+      const linearBound=gsLinear(bound);
+      if(!Number.isFinite(linearBound)||linearBound>65504)displayIssue='このGSの色は表示できる範囲を超えています。原本は保持しています。';
+    }
+    const ls0=v[end+1]!,ls1=v[end+2]!,ls2=v[end+3]!;
+    const qw=v[end+4]!,qx=v[end+5]!,qy=v[end+6]!,qz=v[end+7]!;
+    const qNorm=Math.sqrt(((qw*qw+qx*qx)+qy*qy)+qz*qz);
+    if(!(qNorm>0)||!Number.isFinite(qNorm))return fail();
+    let nw=qw/qNorm,nx=qx/qNorm,ny=qy/qNorm,nz=qz/qNorm;
+    const firstNonZero=nw!==0?nw:nx!==0?nx:ny!==0?ny:nz;
+    if(firstNonZero<0){nw=-nw;nx=-nx;ny=-ny;nz=-nz;}
+    nw=zero(nw);nx=zero(nx);ny=zero(ny);nz=zero(nz);
+    const s0=Math.exp(ls0),s1=Math.exp(ls1),s2=Math.exp(ls2);
+    const var0=Math.exp(2*ls0),var1=Math.exp(2*ls1),var2=Math.exp(2*ls2);
+    if(!Number.isFinite(s0)||s0<=0||!Number.isFinite(s1)||s1<=0||!Number.isFinite(s2)||s2<=0||
+      !Number.isFinite(var0)||var0<=0||!Number.isFinite(var1)||var1<=0||!Number.isFinite(var2)||var2<=0)return fail();
+    const r00=1-2*(ny*ny+nz*nz),r01=2*(nx*ny-nz*nw),r02=2*(nx*nz+ny*nw);
+    const r10=2*(nx*ny+nz*nw),r11=1-2*(nx*nx+nz*nz),r12=2*(ny*nz-nx*nw);
+    const r20=2*(nx*nz-ny*nw),r21=2*(ny*nz+nx*nw),r22=1-2*(nx*nx+ny*ny);
+    const c00=zero(((r00*var0)*r00+(r01*var1)*r01)+(r02*var2)*r02);
+    if(!Number.isFinite(c00)||c00<=0)return fail();
+    const c01=zero(((r00*var0)*r10+(r01*var1)*r11)+(r02*var2)*r12);
+    if(!Number.isFinite(c01))return fail();
+    const c02=zero(((r00*var0)*r20+(r01*var1)*r21)+(r02*var2)*r22);
+    if(!Number.isFinite(c02))return fail();
+    const c11=zero(((r10*var0)*r10+(r11*var1)*r11)+(r12*var2)*r12);
+    if(!Number.isFinite(c11)||c11<=0)return fail();
+    const c12=zero(((r10*var0)*r20+(r11*var1)*r21)+(r12*var2)*r22);
+    if(!Number.isFinite(c12))return fail();
+    const c22=zero(((r20*var0)*r20+(r21*var1)*r21)+(r22*var2)*r22);
+    if(!Number.isFinite(c22)||c22<=0)return fail();
+    const px=v[0]!,py=v[1]!,pz=v[2]!;
+    const m0=zero(((l00*px+l01*py)+l02*pz)+tx);
+    const m1=zero(((l10*px+l11*py)+l12*pz)+ty);
+    const m2=zero(((l20*px+l21*py)+l22*pz)+tz);
+    const t00=(l00*c00+l01*c01)+l02*c02,t01=(l00*c01+l01*c11)+l02*c12,t02=(l00*c02+l01*c12)+l02*c22;
+    const t10=(l10*c00+l11*c01)+l12*c02,t11=(l10*c01+l11*c11)+l12*c12,t12=(l10*c02+l11*c12)+l12*c22;
+    const t20=(l20*c00+l21*c01)+l22*c02,t21=(l20*c01+l21*c11)+l22*c12,t22=(l20*c02+l21*c12)+l22*c22;
+    const a00=zero((t00*l00+t01*l01)+t02*l02);
+    const a01=zero((t00*l10+t01*l11)+t02*l12);
+    const a02=zero((t00*l20+t01*l21)+t02*l22);
+    const a11=zero((t10*l10+t11*l11)+t12*l12);
+    const a12=zero((t10*l20+t11*l21)+t12*l22);
+    const a22=zero((t20*l20+t21*l21)+t22*l22);
+    if(!Number.isFinite(m0)||!Number.isFinite(m1)||!Number.isFinite(m2)||
+      !Number.isFinite(a00)||a00<=0||!Number.isFinite(a01)||!Number.isFinite(a02)||
+      !Number.isFinite(a11)||a11<=0||!Number.isFinite(a12)||!Number.isFinite(a22)||a22<=0)return fail();
+    if(gsOpacity(v[end]!)<.5/255) continue; nonempty=true;
+    const rad0=4*Math.sqrt(a00),rad1=4*Math.sqrt(a11),rad2=4*Math.sqrt(a22);
+    min0=Math.min(min0,m0-rad0);max0=Math.max(max0,m0+rad0);size0=Math.max(size0,Math.abs(m0),rad0);
+    min1=Math.min(min1,m1-rad1);max1=Math.max(max1,m1+rad1);size1=Math.max(size1,Math.abs(m1),rad1);
+    min2=Math.min(min2,m2-rad2);max2=Math.max(max2,m2+rad2);size2=Math.max(size2,Math.abs(m2),rad2);
   }
+  const min=[min0,min1,min2],max=[max0,max1,max2],sizes=[size0,size1,size2];
   if(!nonempty) return fail();
   let bounds={ min:min.map((n,k)=>adjacentGsBound(n-64*Number.EPSILON*sizes[k]!,false)),
     max:max.map((n,k)=>adjacentGsBound(n+64*Number.EPSILON*sizes[k]!,true)) };

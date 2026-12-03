@@ -4,7 +4,9 @@ import { inspectValidationPng, pngStructure, type PngDecoder } from './png';
 import { inspectValidationJpeg, jpegStructure, type JpegDecoder } from './jpeg';
 import { rasterBytes, type ModelRasterFacts } from '../viewer/rasterResources';
 import { inspectGlbMaterials } from './glbMaterials';
-import { checkFileLimits, fileError, fileLimitError, fileFields, fileInteger, fileList, fileNumber, fileObject, fileVector, limitedJson, type FileValidationLimits } from './validation';
+import { checkFileLimits, fileError, fileLimitError, fileFields, fileInteger, fileList, fileObject, fileVector, limitedJson, type FileValidationLimits } from './validation';
+
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 export interface ValidatedGlb {
   readonly kind?: 'glb';
@@ -90,16 +92,53 @@ export async function inspectStaticMeshDocument(j:Record<string,unknown>,bin:Uin
     if (!count || offset % c.bytes || (view.offset + offset) % c.bytes || stride < width || offset + (count - 1) * stride + width > view.length)
       return fileError('頂点データの範囲が不正です。');
     charge(count * dimension);
+    const byteBase = view.offset + offset;
     const min = Array(dimension).fill(Infinity) as number[], maxValues = Array(dimension).fill(-Infinity) as number[];
-    const read = (index: number, axis: number) => c.read(data, view.offset + offset + index * stride + axis * c.bytes);
-    for (let i = 0; i < count; i++) for (let axis = 0; axis < dimension; axis++) {
-      const n = fileNumber(read(i, axis)); min[axis] = Math.min(min[axis]!, n); maxValues[axis] = Math.max(maxValues[axis]!, n);
+    const total = count * dimension, bufOffset = bin.byteOffset + byteBase;
+    const aligned = LITTLE_ENDIAN && stride === width && bufOffset % c.bytes === 0;
+    let f32: Float32Array | null = null;
+    if (aligned && componentType === 5126) {
+      f32 = new Float32Array(bin.buffer, bufOffset, total);
+      for (let i = 0; i < total; ) for (let axis = 0; axis < dimension; axis++, i++) {
+        const rawVal = f32[i]!; if (!Number.isFinite(rawVal)) fileError('ファイル内の数値が不正です。');
+        const n = rawVal || 0; if (n < min[axis]!) min[axis] = n; if (n > maxValues[axis]!) maxValues[axis] = n;
+      }
+    } else if (aligned && componentType === 5123) {
+      const arr = new Uint16Array(bin.buffer, bufOffset, total);
+      for (let i = 0; i < total; ) for (let axis = 0; axis < dimension; axis++, i++) {
+        const n = arr[i]!; if (n < min[axis]!) min[axis] = n; if (n > maxValues[axis]!) maxValues[axis] = n;
+      }
+    } else if (aligned && componentType === 5125) {
+      const arr = new Uint32Array(bin.buffer, bufOffset, total);
+      for (let i = 0; i < total; ) for (let axis = 0; axis < dimension; axis++, i++) {
+        const n = arr[i]!; if (n < min[axis]!) min[axis] = n; if (n > maxValues[axis]!) maxValues[axis] = n;
+      }
+    } else if (aligned && componentType === 5121) {
+      const arr = new Uint8Array(bin.buffer, bufOffset, total);
+      for (let i = 0; i < total; ) for (let axis = 0; axis < dimension; axis++, i++) {
+        const n = arr[i]!; if (n < min[axis]!) min[axis] = n; if (n > maxValues[axis]!) maxValues[axis] = n;
+      }
+    } else if (aligned && (componentType === 5120 || componentType === 5122)) {
+      const arr = componentType === 5120 ? new Int8Array(bin.buffer, bufOffset, total) : new Int16Array(bin.buffer, bufOffset, total);
+      for (let i = 0; i < total; ) for (let axis = 0; axis < dimension; axis++, i++) {
+        const n = arr[i]!; if (n < min[axis]!) min[axis] = n; if (n > maxValues[axis]!) maxValues[axis] = n;
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const rowBase = byteBase + i * stride;
+        for (let axis = 0; axis < dimension; axis++) {
+          const rawVal = c.read(data, rowBase + axis * c.bytes);
+          if (!Number.isFinite(rawVal)) fileError('ファイル内の数値が不正です。');
+          const n = rawVal || 0; if (n < min[axis]!) min[axis] = n; if (n > maxValues[axis]!) maxValues[axis] = n;
+        }
+      }
     }
+    const read = (index: number, axis: number) => c.read(data, byteBase + index * stride + axis * c.bytes);
     for (const [key, actual] of [['min', min], ['max', maxValues]] as const) if (a[key] !== undefined) {
       const declared = fileVector(a[key], dimension);
       if (declared.some((n, i) => Math.abs(n - actual[i]!) > 1e-6 * Math.max(1, Math.abs(n), Math.abs(actual[i]!)))) fileError('頂点データと宣言された範囲が一致しません。');
     }
-    return { count, dimension, componentType, normalized: a.normalized === true, read };
+    return { count, dimension, componentType, normalized: a.normalized === true, maxValues, f32: componentType === 5126 && dimension === 3 ? f32 : null, read };
   });
   const { materials, usedUVs } = inspectGlbMaterials(j, max);
   const images = fileList(j.images ?? [], max);
@@ -156,7 +195,7 @@ export async function inspectStaticMeshDocument(j:Record<string,unknown>,bin:Uin
         const a = accessors[fileInteger(p.indices)];
         if (!a || a.dimension !== 1 || ![5121, 5123, 5125].includes(a.componentType) || a.normalized) return fileError('面の参照が不正です。');
         charge(a.count);
-        for (let i = 0; i < a.count; i++) if (a.read(i, 0) >= positions.count) return fileError('面が存在しない頂点を参照しています。');
+        if (a.maxValues[0]! >= positions.count) return fileError('面が存在しない頂点を参照しています。');
         count = a.count;
       }
       if (!count || count % 3) return fileError('三角形の頂点数が不正です。');
@@ -201,13 +240,36 @@ export async function inspectStaticMeshDocument(j:Record<string,unknown>,bin:Uin
     if (depth > 256 || seen.has(id) || !nodes[id]) return fileError('ノードが循環しているか、参照が不正です。');
     seen.add(id); const n = nodes[id]!, world = parentMatrix.clone().multiply(n.matrix);
     if (world.elements.some(v => !Number.isFinite(v))) return fileError('モデルの座標が大きすぎます。');
+    const e = world.elements;
+    const e0 = e[0]!, e1 = e[1]!, e2 = e[2]!, e3 = e[3]!, e4 = e[4]!, e5 = e[5]!, e6 = e[6]!, e7 = e[7]!,
+      e8 = e[8]!, e9 = e[9]!, e10 = e[10]!, e11 = e[11]!, e12 = e[12]!, e13 = e[13]!, e14 = e[14]!, e15 = e[15]!;
     for (const [primitiveIndex, p] of (n.mesh === undefined ? [] : meshes[n.mesh]!).entries()) {
-      charge(p.positions.count * 3);
-      for (let i = 0; i < p.positions.count; i++) {
-        point.set(p.positions.read(i, 0), p.positions.read(i, 1), p.positions.read(i, 2)).applyMatrix4(world);
-        if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return fileError('モデルの座標が大きすぎます。');
-        box.expandByPoint(point);
+      const pos = p.positions, posCount = pos.count, f32 = pos.f32;
+      charge(posCount * 3);
+      let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      if (f32) {
+        for (let i = 0, j = 0; i < posCount; i++, j += 3) {
+          const x = f32[j]!, y = f32[j + 1]!, z = f32[j + 2]!;
+          const w = 1 / (e3 * x + e7 * y + e11 * z + e15);
+          const tx = (e0 * x + e4 * y + e8 * z + e12) * w, ty = (e1 * x + e5 * y + e9 * z + e13) * w, tz = (e2 * x + e6 * y + e10 * z + e14) * w;
+          if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz)) return fileError('モデルの座標が大きすぎます。');
+          if (tx < minX) minX = tx; if (tx > maxX) maxX = tx;
+          if (ty < minY) minY = ty; if (ty > maxY) maxY = ty;
+          if (tz < minZ) minZ = tz; if (tz > maxZ) maxZ = tz;
+        }
+      } else {
+        for (let i = 0; i < posCount; i++) {
+          const x = pos.read(i, 0), y = pos.read(i, 1), z = pos.read(i, 2);
+          const w = 1 / (e3 * x + e7 * y + e11 * z + e15);
+          const tx = (e0 * x + e4 * y + e8 * z + e12) * w, ty = (e1 * x + e5 * y + e9 * z + e13) * w, tz = (e2 * x + e6 * y + e10 * z + e14) * w;
+          if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz)) return fileError('モデルの座標が大きすぎます。');
+          if (tx < minX) minX = tx; if (tx > maxX) maxX = tx;
+          if (ty < minY) minY = ty; if (ty > maxY) maxY = ty;
+          if (tz < minZ) minZ = tz; if (tz > maxZ) maxZ = tz;
+        }
       }
+      box.expandByPoint(point.set(minX, minY, minZ));
+      box.expandByPoint(point.set(maxX, maxY, maxZ));
       surfaceRanges.push({ kind: 'meshTriangle', nodeIndex: id, primitiveIndex, count: p.triangleCount });
     }
     n.children.forEach(child => visit(child, world, depth + 1));
