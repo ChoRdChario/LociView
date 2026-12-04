@@ -48,13 +48,15 @@ export interface ValidationResidentCache extends SavedModelResidentPort { prepar
 export interface DecodedValidationModel { readonly raster?: ModelRasterFacts; point?: ValidatedPoint; gs?: ValidatedGs; proxy?:DecodedValidationModel; proxyIssue?:string; root: THREE.Object3D; materialLocators: ReadonlyMap<THREE.Material, JsonObject>; occurrenceSlots?: readonly DecodedOccurrenceSlot[]; dispose(): void }
 
 /** No arbitrary URL/path input. The caller supplies already inspected, owned GLB bytes. */
-export async function decodeValidationModel(source: ValidatedGlb, signal?: AbortSignal, resources?: RasterResources, reviewTextureFrames = false): Promise<DecodedValidationModel> {
+export async function decodeValidationModel(source: ValidatedGlb, signal?: AbortSignal, resources?: RasterResources, reviewTextureFrames = false, proofOnly = false): Promise<DecodedValidationModel> {
   signal?.throwIfAborted();
+  if (reviewTextureFrames && proofOnly) throw Error('テクスチャの検証方針が一致しません。');
   if (source.occurrences) return decodeOccurrenceGlb(source, signal, resources);
+  const proofImages = proofOnly && resources && source.raster?.images.length ? source.raster.images : undefined;
   const { bytes, ...metadata } = source;
   const ownedBytes = bytes.slice();
   source = { ...structuredClone(metadata), bytes: ownedBytes };
-  const legacy = await readOwnedGlbProof(ownedBytes, { signal, rasterResources: resources }, reviewTextureFrames);
+  const legacy = await readOwnedGlbProof(ownedBytes, { signal, rasterResources: resources }, reviewTextureFrames, proofImages);
   signal?.throwIfAborted();
   const manager = new THREE.LoadingManager(), owned = new Set<ImageBitmap>();
   const native = createRasterLoadScope(resources, signal);
@@ -79,10 +81,46 @@ export async function decodeValidationModel(source: ValidatedGlb, signal?: Abort
       }, e => { failed = true; error?.(e); });
     }
   }
+  class ProofImages extends THREE.Loader<ImageBitmap> {
+    readonly isImageBitmapLoader = true as const;
+    constructor(private readonly shape: { readonly width: number; readonly height: number }) { super(manager); }
+    override load(requestedUrl: string, done?: (bitmap: ImageBitmap) => void, _progress?: (event: ProgressEvent) => void, error?: (e: unknown) => void) {
+      const withPath = this.path === undefined ? requestedUrl : `${this.path}${requestedUrl}`;
+      const url = this.manager.resolveURL(withPath);
+      this.manager.itemStart(url);
+      queueMicrotask(() => {
+        if (signal?.aborted) { this.manager.itemError(url); error?.(new DOMException('Operation aborted', 'AbortError')); this.manager.itemEnd(url); return; }
+        if (closed || resources?.snapshot().closed) { failed = true; this.manager.itemError(url); error?.(Error('表示を取り消しました。')); this.manager.itemEnd(url); return; }
+        if (!url.startsWith('blob:')) { failed = true; this.manager.itemError(url); error?.(Error('外部参照のあるモデルは表示できません。')); this.manager.itemEnd(url); return; }
+        done?.({ width: this.shape.width, height: this.shape.height } as ImageBitmap);
+        this.manager.itemEnd(url);
+      });
+    }
+  }
   try {
     const loader = new GLTFLoader(manager);
     loader.register(parser => { trackGltfImages(parser); return { name: 'LOCIVIEW_validation_saved_png', beforeRoot: async () => {
       parser.textureLoader = new TrackedImages(manager).setOptions({ premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+      if (proofImages) {
+        if (resources?.snapshot().closed) throw Error('表示の準備を終了しました。');
+        const imageDefs = Array.isArray(parser.json.images) ? parser.json.images : [];
+        if (imageDefs.length !== proofImages.length) throw Error('保存した画像数が一致しません。');
+        const loadSource = parser.loadImageSource.bind(parser);
+        parser.loadImageSource = (index, imageLoader) => {
+          const image = imageDefs[index] as { uri?: unknown; bufferView?: unknown } | undefined;
+          const shape = proofImages[index];
+          if (!image || image.uri !== undefined || !Number.isSafeInteger(image.bufferView) || !shape ||
+            !Number.isSafeInteger(shape.width) || !Number.isSafeInteger(shape.height) || shape.width <= 0 || shape.height <= 0) {
+            failed = true;
+            return Promise.reject(Error('保存した画像参照の整合性を確認できません。'));
+          }
+          if (imageLoader !== parser.textureLoader) {
+            failed = true;
+            return Promise.reject(Error('保存したテクスチャローダ形式が未対応です。'));
+          }
+          return loadSource(index, new ProofImages(shape) as unknown as THREE.ImageBitmapLoader);
+        };
+      }
     }, loadMesh: async index => {
       const mesh = await parser.loadMesh(index);
       if (closed) { disposeModelResources(mesh); throw Error('モデルの表示を取り消しました。'); }
@@ -159,7 +197,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
   const keyFor=(c:ValidationModelClosure|ReadonlyRenderModel)=>`${c.representation.id}/${c.proxy?.id??''}`;
   const dispose = () => { if (closed) return; closed = true; lifetime.abort(); for (const release of [...live]) release();
     for (const item of templates.values()) retire(item.model); templates.clear();checked.clear();demanded.clear();listeners.clear(); };
-  const loadSingle = (record: JsonObject, proxy = false, photo?: AbortSignal) => {
+  const loadSingle = (record: JsonObject, proxy = false, photo?: AbortSignal, canDeferBitmaps = false, markDeferred?: () => void) => {
     const blob = record.blob as JsonObject | undefined, count = blob?.byteLength;
     if (resources && (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0)) throw Error('保存したモデルの容量を確認してください。');
     return measureResident(timing, 'render.model.load', () => retainRasterModelReadStage<ValidatedModel, DecodedValidationModel>(typeof count === 'number' ? count : 0, record.contentKind === 'gaussianSplat' ? undefined : resources,
@@ -174,14 +212,17 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
         if (isPointModel(source)) return { point: source, root: new THREE.Group(), materialLocators: new Map(), dispose() {} } as DecodedValidationModel;
         const photoSignal = photo && typeof AbortSignal.any === 'function' && !isMeshSourceModel(source) && source.jpeg && !source.occurrences &&
           decode === decodeValidationModel ? AbortSignal.any([lifetime.signal, photo]) : undefined;
+        const proofOnly = !proxy && !photoSignal && canDeferBitmaps && !isMeshSourceModel(source) && !source.occurrences &&
+          Boolean(resources && source.raster?.images.length) && decode === decodeValidationModel;
+        if (proofOnly) markDeferred?.();
         const model = await measureResident<DecodedValidationModel>(timing, 'render.model.decode', () => isMeshSourceModel(source) ? decodeMeshSource(source, lifetime.signal, resources) :
           photoSignal ? measureResident(timing, 'render.model.photo-return', () => decodeValidationModel(source, photoSignal, resources, true)) :
-          decode === decodeValidationModel ? decodeValidationModel(source, lifetime.signal, resources) : decode(source, lifetime.signal));
+          decode === decodeValidationModel ? decodeValidationModel(source, lifetime.signal, resources, false, proofOnly) : decode(source, lifetime.signal));
         return source.raster ? { ...model, raster: source.raster } : model;
       }));
   };
-  const load = async (c: ReadonlyRenderModel, photo?: AbortSignal): Promise<DecodedValidationModel> => {
-    const model = await loadSingle(c.representation, false, photo);
+  const load = async (c: ReadonlyRenderModel, photo?: AbortSignal, canDeferBitmaps = false, markDeferred?: () => void): Promise<DecodedValidationModel> => {
+    const model = await loadSingle(c.representation, false, photo, canDeferBitmaps, markDeferred);
     if (model.gs && c.proxy) try {
       model.proxy = await loadSingle(c.proxy, true);
       const original = model.dispose; model.dispose = () => { try { model.proxy?.dispose(); } finally { original(); } };
@@ -215,14 +256,20 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
     if (closed || preparing) throw Error('モデルの表示準備を完了してください。');
     preparing = true; const staged = new Map<string, { record: string; model: DecodedValidationModel }>(),errors:unknown[]=[];
     if(publish && !resources)wanted=new Set(next.map(keyFor));
+    const hasUncheckedPeer = (selfKey: string) => next.some(other => {
+      const k = keyFor(other);
+      return k !== selfKey && !checked.has(k) && !templates.has(k) && !staged.has(k);
+    });
     try { for (const c of next) {
       try {
       const key = keyFor(c), record = canonical(c.representation);
       const previous = templates.get(key) ?? staged.get(key) ?? (resources ? checked.get(key) : undefined);
       if (previous) { if (previous.record !== record) throw Error('モデルの本体が一致しません。'); continue; }
-      const decoded = await load(c); remember(c, decoded);
+      let usedProofOnly = false;
+      const canDeferBitmaps = Boolean(resources && (!wanted.has(key) || hasUncheckedPeer(key)));
+      const decoded = await load(c, undefined, canDeferBitmaps, () => { usedProofOnly = true; }); remember(c, decoded);
       const laterCanonical = resources && (decoded.raster?.cpuBytes || decoded.proxy?.raster?.cpuBytes) && next.some(other => !checked.has(keyFor(other)));
-      if (resources && (!wanted.has(key) || laterCanonical)) { retire(decoded); failures.delete(key); continue; }
+      if (resources && (usedProofOnly || !wanted.has(key) || laterCanonical)) { retire(decoded); failures.delete(key); continue; }
       staged.set(key, { record, model:decoded });
       if (closed) throw Error('画面を閉じました。');
       if(publish){templates.set(key,staged.get(key)!);staged.delete(key);failures.delete(key);notify();}

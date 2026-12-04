@@ -118,6 +118,14 @@ occurrence形式、保存・復旧、通常の旧ビューアへはこの表示�
 編集画面で同じ写真から同じピンへ戻る場合に限り、[仕様01i §4.4](01i-high-resolution-pc-workflow-proposal.md)の条件で同じ原寸フレームを評価できる。比較対象は180の表示照合だけとする。実操作の短縮と同節の確認条件が揃った場合に接続する。
 同じ復帰要求のうち、180との照合前に保存済みモデルの画像内容を検査する工程は、[仕様01i §4.5](01i-high-resolution-pc-workflow-proposal.md)の条件で別途評価する。
 
+なお、[仕様01i §6（Proposal 3-A）](01i-high-resolution-pc-workflow-proposal.md)の Pass 1 非表示・即時退避経路
+（`proofOnly`、non-occurrence GLB、`modelContent` が既に全内蔵画像を実デコード・寸法取得済み）においては、
+表示用 template として保持されない Pass 1 検査に限り、`ImageDecoder` / `createImageBitmap` による
+使い捨て展開の代わりに `modelContent` で検証済みの正確な `[width, height]` を 0.180 / 0.186 の
+`loadImageSource` に束縛し、external URI / `bufferView` / `blob:` URL 検証と `trackGltfImages` /
+`assertTargetTables` の同一性を維持したまま表示展開のみ Pass 2 へ繰り延べできる（`reviewTextureFrames` や
+Pass 2 表示展開とは混在させない）。
+
 これは一回のchecked準備のprivateな結果であり、新しい保存schemaではない。
 opaque owner／世代に結び付け、任意JSONを渡して0.180の実行を省略できるportにしない。
 

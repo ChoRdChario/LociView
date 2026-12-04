@@ -46,11 +46,17 @@ export type GltfTexturePolicy =
   | { readonly kind: 'skip' }
   | { readonly kind: 'max-edge'; readonly maxEdge: number };
 
+export interface ProofImageShape {
+  readonly width: number;
+  readonly height: number;
+}
+
 export async function loadProofRoot(
   format: ModelFormat,
   bytes: Uint8Array,
   deps: LoadDeps = {},
   reviewTextureFrames = false,
+  proofImages?: readonly ProofImageShape[],
 ): Promise<THREE.Object3D> {
   if (THREE.REVISION !== '180' || !THREE.ColorManagement.enabled || THREE.ColorManagement.workingColorSpace !== THREE.LinearSRGBColorSpace) throw Error('旧モデルの検証環境を確認できません。');
   const warnings: string[] = [];
@@ -59,7 +65,7 @@ export async function loadProofRoot(
   switch (format) {
     case 'glb':
     case 'gltf': {
-      root = await loadGltf(bytes, warnings, deps.gltfTextures, deps.rasterResources, deps.signal, reviewTextureFrames);
+      root = await loadGltf(bytes, warnings, deps.gltfTextures, deps.rasterResources, deps.signal, reviewTextureFrames, proofImages);
       break;
     }
     case 'obj': {
@@ -244,19 +250,45 @@ class BoundedImageBitmapLoader extends THREE.ImageBitmapLoader {
 class MetadataOnlyImageBitmapLoader extends THREE.Loader<ImageBitmap> {
   readonly isImageBitmapLoader = true as const;
 
+  constructor(
+    manager: THREE.LoadingManager,
+    private readonly shape: ProofImageShape = { width: 1, height: 1 },
+    private readonly policy?: { readonly requireBlobUrl?: boolean; readonly signal?: AbortSignal; readonly isClosed?: () => boolean; readonly onFailure?: (err: Error) => void },
+  ) {
+    super(manager);
+  }
+
   override load(
     requestedUrl: string,
     onLoad?: (data: ImageBitmap) => void,
     _onProgress?: (event: ProgressEvent) => void,
-    _onError?: (err: unknown) => void,
+    onError?: (err: unknown) => void,
   ): void {
     const withPath = this.path === undefined ? requestedUrl : `${this.path}${requestedUrl}`;
     const url = this.manager.resolveURL(withPath);
     this.manager.itemStart(url);
+    const fail = (err: Error) => {
+      this.policy?.onFailure?.(err);
+      this.manager.itemError(url);
+      onError?.(err);
+      this.manager.itemEnd(url);
+    };
     queueMicrotask(() => {
-      // Material inspection needs slot identity/name only. A non-rendered shape
-      // placeholder lets GLTFLoader finish without fetching or decoding pixels.
-      onLoad?.({ width: 1, height: 1 } as ImageBitmap);
+      if (this.policy?.signal?.aborted) {
+        fail(new DOMException('Operation aborted', 'AbortError') as unknown as Error);
+        return;
+      }
+      if (this.policy?.isClosed?.()) {
+        fail(Error('表示の準備を終了しました。'));
+        return;
+      }
+      if (this.policy?.requireBlobUrl && !url.startsWith('blob:')) {
+        fail(Error('外部参照のあるモデルは表示できません。'));
+        return;
+      }
+      // Material/canonical inspection needs verified shape metadata only. A non-rendered
+      // placeholder lets GLTFLoader bind texture/source/sampler tables without decoding pixels.
+      onLoad?.({ width: this.shape.width, height: this.shape.height } as ImageBitmap);
       this.manager.itemEnd(url);
     });
   }
@@ -269,7 +301,11 @@ function loadGltf(
   resources?: RasterResources,
   signal?: AbortSignal,
   reviewTextureFrames = false,
+  proofImages?: readonly ProofImageShape[],
 ): Promise<THREE.Object3D> {
+  if (proofImages !== undefined && (reviewTextureFrames || texturePolicy)) {
+    return Promise.reject(Error('テクスチャの検証方針が一致しません。'));
+  }
   const native = createRasterLoadScope(resources, signal);
   // 外部URI参照はオフライン原則により拒否する（docs/03 §5）。
   // data:/blob: 以外の参照は空データに差し替え、警告として報告する。
@@ -290,7 +326,38 @@ function loadGltf(
     decodedBitmaps.clear();
   };
   loader.register(parser => ({ name:'LOCIVIEW_full_image_ownership', beforeRoot: async () => {
-    if (texturePolicy || !(parser.textureLoader instanceof THREE.ImageBitmapLoader)) return;
+    if (texturePolicy) return;
+    if (proofImages !== undefined) {
+      if (resources?.snapshot().closed) throw Error('表示の準備を終了しました。');
+      signal?.throwIfAborted();
+      const imageDefs = Array.isArray(parser.json.images) ? parser.json.images : [];
+      if (imageDefs.length !== proofImages.length) throw Error('保存した画像数が一致しません。');
+      const loadSource = parser.loadImageSource.bind(parser);
+      parser.loadImageSource = (index, imageLoader) => {
+        const image = imageDefs[index];
+        const shape = proofImages[index];
+        if (!image || image.uri !== undefined || !Number.isSafeInteger(image.bufferView) || !shape ||
+          !Number.isSafeInteger(shape.width) || !Number.isSafeInteger(shape.height) || shape.width <= 0 || shape.height <= 0) {
+          const failure = Error('保存した画像参照の整合性を確認できません。');
+          textureFailures.push(failure);
+          return Promise.reject(failure);
+        }
+        if (imageLoader !== parser.textureLoader) {
+          const failure = Error('保存したテクスチャローダ形式が未対応です。');
+          textureFailures.push(failure);
+          return Promise.reject(failure);
+        }
+        const proofLoader = new MetadataOnlyImageBitmapLoader(manager, shape, {
+          requireBlobUrl: true,
+          signal,
+          isClosed: () => modelClosed || Boolean(resources?.snapshot().closed),
+          onFailure: err => textureFailures.push(err),
+        }) as unknown as THREE.ImageBitmapLoader;
+        return loadSource(index, proofLoader);
+      };
+      return;
+    }
+    if (!(parser.textureLoader instanceof THREE.ImageBitmapLoader)) return;
     class OwnedImages extends THREE.ImageBitmapLoader {
       constructor(private readonly jpegBuffer?: () => Promise<ArrayBuffer>) { super(manager); }
       override load(url:string, done?:(bitmap:ImageBitmap)=>void, progress?:(event:ProgressEvent)=>void, error?:(e:unknown)=>void) {

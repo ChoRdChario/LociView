@@ -13497,4 +13497,222 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       }
     }
   });
+  describe('Proposal 3-A Pass 1 proofOnly bitmap deferral', () => {
+    const rasterBudget: FileValidationLimits = { ...budget, ...desktopStaticRasterLimits };
+    const placement = { translation: [0, 0, 0], rotationXYZW: [0, 0, 0, 1], uniformScale: 1 };
+    const stubBitmaps = (width: number, height: number) => {
+      const bitmaps: { width: number; height: number; close: ReturnType<typeof vi.fn> }[] = [];
+      const bitmap = vi.fn(async () => {
+        const entry = { width, height, close: vi.fn() };
+        bitmaps.push(entry);
+        return entry;
+      });
+      vi.stubGlobal('self', globalThis);
+      vi.stubGlobal('createImageBitmap', bitmap);
+      return { bitmap, bitmaps };
+    };
+    const renderModelFor = (key: string, idSuffix: string, byteLength: number, bounds: { min: number[]; max: number[] }) => ({
+      shape: 'render-glb',
+      key,
+      assetId: `asset_${idSuffix}`,
+      assetToProject: placement,
+      representation: {
+        id: `rep_${idSuffix}`,
+        variantFamilyId: `vf_${idSuffix}`,
+        contentKind: 'mesh',
+        role: 'meshPrimary',
+        blob: { byteLength },
+        representationToAsset: { ...placement, reflection: 'none' },
+        logicalBoundsAsset: bounds,
+        materialCatalog: {
+          layoutId: `layout_${idSuffix}`,
+          slots: [{
+            logicalMaterialSlotId: `slot_${idSuffix}`,
+            sourceLocator: { kind: 'gltfMaterial', materialIndex: 0 },
+            sourceSemantics: { coverage: { kind: 'opaque' }, optics: 'surface', lighting: 'lit', doubleSided: false },
+          }],
+        },
+      },
+    }) as unknown as ReadonlyRenderModel;
+
+    it('defers Pass 1 ImageBitmap decode when !wanted, validates metadata, decodes once on demand, and releases cleanly', async () => {
+      const bytes = glb(() => {}, true);
+      const source = await inspectValidationGlb(bytes, rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmap, bitmaps } = stubBitmaps(shape.width, shape.height);
+      const model = renderModelFor('compact-touch', '3a_1', bytes.length, source.bounds);
+      const reads = vi.fn(async () => source);
+      const resources = createRasterResources({ cpuBytes: 64_000 + 8 * bytes.length, gpuBytes: 0 });
+      const cache = await prepareReadonlyResidents([model], { modelContent: reads }, decodeValidationModel, false, resources, undefined, []);
+      try {
+        await cache.idle();
+        expect(bitmap).not.toHaveBeenCalled();
+        expect(reads).toHaveBeenCalledTimes(1);
+        expect(cache.state(model)).toEqual({ phase: 'loading' });
+        expect(resources.snapshot().cpuBytes).toBe(0);
+        expect(() => cache.validate!(model)).not.toThrow();
+
+        cache.demand!([model]);
+        await cache.idle();
+        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(reads).toHaveBeenCalledTimes(2);
+        expect(cache.state(model)).toEqual({ phase: 'ready' });
+        const surface = cache.create(model);
+        expect(bitmaps.some(b => b.close.mock.calls.length === 0)).toBe(true);
+        surface.dispose();
+
+        cache.demand!([]);
+        await cache.idle();
+        expect(resources.snapshot().cpuBytes).toBe(0);
+        for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledTimes(1);
+      } finally {
+        cache.dispose();
+        await cache.idle();
+        await resources.dispose();
+      }
+      expect(resources.snapshot().cpuBytes).toBe(0);
+    });
+
+    it('preserves Pass 1 validation failures on proofOnly with zero ImageBitmap allocations', async () => {
+      const bytes = glb(() => {}, true);
+      const source = await inspectValidationGlb(bytes, rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmap } = stubBitmaps(shape.width, shape.height);
+      const resources = createRasterResources({ cpuBytes: 64_000 + 8 * bytes.length, gpuBytes: 0 });
+      try {
+        await expect(decodeValidationModel(source, undefined, resources, true, true)).rejects.toThrow('テクスチャの検証方針が一致しません');
+
+        const wrongCount = { ...source, raster: { ...source.raster!, images: [shape, { width: 1, height: 1 }] } };
+        await expect(decodeValidationModel(wrongCount, undefined, resources, false, true)).rejects.toThrow('保存した画像数');
+
+        const zeroDim = { ...source, raster: { ...source.raster!, images: [{ width: 0, height: shape.height }] } };
+        await expect(decodeValidationModel(zeroDim, undefined, resources, false, true)).rejects.toThrow('整合性');
+
+        const badBounds = { ...source, bounds: { min: [9, 9, 9], max: [10, 10, 10] } };
+        await expect(decodeValidationModel(badBounds, undefined, resources, false, true)).rejects.toThrow('一致しません');
+
+        const badRanges = { ...source, surfaceRanges: [] };
+        await expect(decodeValidationModel(badRanges, undefined, resources, false, true)).rejects.toThrow('一致しません');
+
+        const externalUriBytes = glb(json => { json.images = [{ uri: 'https://example.com/tex.png' }]; }, true);
+        const externalUriSource = { ...source, bytes: externalUriBytes };
+        await expect(decodeValidationModel(externalUriSource, undefined, resources, false, true)).rejects.toThrow('整合性');
+
+        // Corrupt embedded PNG rejected during content inspection with zero ImageBitmap decodes.
+        const corruptBytes = glb((_json, bin) => { bin[60] = 0x00; bin[61] = 0x00; }, true);
+        const corruptModel = renderModelFor('corrupt-png', '3a_corrupt', corruptBytes.length, source.bounds);
+        await expect(prepareReadonlyResidents([corruptModel], {
+          modelContent: () => inspectValidationGlb(corruptBytes, rasterBudget, decode),
+        }, decodeValidationModel, false, resources, undefined, [])).rejects.toThrow();
+
+        const closedResources = createRasterResources();
+        await closedResources.dispose();
+        await expect(decodeValidationModel(source, undefined, closedResources, false, true)).rejects.toThrow('表示の準備を終了しました');
+
+        expect(bitmap).not.toHaveBeenCalled();
+      } finally {
+        await resources.dispose();
+      }
+    });
+
+    it('never admits a proofOnly stub when demand([model]) arrives mid-flight before Pass 1 resolves', async () => {
+      const bytes = glb(() => {}, true);
+      const source = await inspectValidationGlb(bytes, rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmap, bitmaps } = stubBitmaps(shape.width, shape.height);
+      const model = renderModelFor('race-model', '3a_race', bytes.length, source.bounds);
+      const resources = createRasterResources({ cpuBytes: 64_000 + 8 * bytes.length, gpuBytes: 0 });
+
+      const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+      let releaseDigest: (() => void) | undefined;
+      let digestIntercepted = false;
+      const digestPaused = new Promise<void>(resolve => { releaseDigest = resolve; });
+      let resumeDigest!: () => void;
+      const allowDigest = new Promise<void>(resolve => { resumeDigest = resolve; });
+      const digestSpy = vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (alg, data) => {
+        if (!digestIntercepted) {
+          digestIntercepted = true;
+          releaseDigest?.();
+          await allowDigest;
+        }
+        return origDigest(alg, data);
+      });
+
+      const cache = await prepareReadonlyResidents([model], { modelContent: async () => source }, decodeValidationModel, true, resources, undefined, []);
+      try {
+        await digestPaused;
+        expect(bitmap).not.toHaveBeenCalled();
+        cache.demand!([model]);
+        resumeDigest();
+        await cache.ready;
+        await cache.idle();
+
+        expect(cache.state(model)).toEqual({ phase: 'ready' });
+        expect(bitmap).toHaveBeenCalledTimes(2);
+        const surface = cache.create(model);
+        let foundRealBitmap = false;
+        surface.mesh.traverse(node => {
+          if (node instanceof THREE.Mesh) {
+            const map = (node.material as THREE.MeshStandardMaterial).map;
+            if (map?.image && typeof (map.image as ImageBitmap).close === 'function') foundRealBitmap = true;
+          }
+        });
+        expect(foundRealBitmap).toBe(true);
+        surface.dispose();
+      } finally {
+        resumeDigest();
+        digestSpy.mockRestore();
+        cache.dispose();
+        await cache.idle();
+        await resources.dispose();
+      }
+      for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledTimes(1);
+      expect(resources.snapshot().cpuBytes).toBe(0);
+    });
+
+    it('keeps single-pass PC wide wanted decodes and shrinks multi-model Pass 1 bitmap allocations', async () => {
+      const bytes = glb(() => {}, true);
+      const source = await inspectValidationGlb(bytes, rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmap, bitmaps } = stubBitmaps(shape.width, shape.height);
+
+      // Single-model PC wide (wanted = [m0]): full decode in Pass 1 with zero Pass 2 re-reads.
+      const single = renderModelFor('pc-wide', '3a_pc', bytes.length, source.bounds);
+      const singleReads = vi.fn(async () => source);
+      const singleRes = createRasterResources({ cpuBytes: 64_000 + 8 * bytes.length, gpuBytes: 0 });
+      const singleCache = await prepareReadonlyResidents([single], { modelContent: singleReads }, decodeValidationModel, false, singleRes, undefined, [single]);
+      try {
+        await singleCache.idle();
+        expect(singleReads).toHaveBeenCalledTimes(1);
+        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(singleCache.state(single)).toEqual({ phase: 'ready' });
+      } finally {
+        singleCache.dispose();
+        await singleCache.idle();
+        await singleRes.dispose();
+      }
+      expect(singleRes.snapshot().cpuBytes).toBe(0);
+
+      // Multi-model (initialDemand = [m0, m1]): m0 uses proofOnly in Pass 1 (0 bitmaps), m1 full decodes (2 bitmaps), Pass 2 decodes m0 (2 bitmaps) => 4 total instead of 6.
+      bitmap.mockClear();
+      bitmaps.length = 0;
+      const m0 = renderModelFor('multi-0', '3a_m0', bytes.length, source.bounds);
+      const m1 = renderModelFor('multi-1', '3a_m1', bytes.length, source.bounds);
+      const multiReads = vi.fn(async () => source);
+      const multiRes = createRasterResources({ cpuBytes: 64_000 + 16 * bytes.length, gpuBytes: 0 });
+      const multiCache = await prepareReadonlyResidents([m0, m1], { modelContent: multiReads }, decodeValidationModel, false, multiRes, undefined, [m0, m1]);
+      try {
+        await multiCache.idle();
+        expect(bitmap).toHaveBeenCalledTimes(4);
+        expect(multiCache.state(m0)).toEqual({ phase: 'ready' });
+        expect(multiCache.state(m1)).toEqual({ phase: 'ready' });
+      } finally {
+        multiCache.dispose();
+        await multiCache.idle();
+        await multiRes.dispose();
+      }
+      for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledTimes(1);
+      expect(multiRes.snapshot().cpuBytes).toBe(0);
+    });
+  });
 });

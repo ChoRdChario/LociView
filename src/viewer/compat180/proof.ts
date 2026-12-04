@@ -1,4 +1,4 @@
-import { loadProofRoot, disposeModelResources } from './modelRuntime';
+import { loadProofRoot, disposeModelResources, type ProofImageShape } from './modelRuntime';
 import { snapshotTargets, type NeutralTarget, type NeutralTargetTable } from './sceneProof';
 import type { ModelFormat, LoadDeps } from '../modelLoader';
 import { digestNativeBytes, hashOwnedBytes } from '../../nativeGs/sha256';
@@ -32,16 +32,16 @@ export function readOwnedLegacyModelTargets(format:ModelFormat, bytes:Uint8Array
 
 /** Regular validated GLB already owns an exact buffer. Use its former proof-copy space
  * for one browser digest at a time, outside the native image decoder. */
-export function readOwnedGlbProof(bytes: Uint8Array<ArrayBuffer>, deps: Pick<LoadDeps, 'signal' | 'rasterResources'>, reviewTextureFrames = false): Promise<LegacyModelProof> {
-  return checkOwnedModel('glb', bytes, deps, async () => inputKey('glb', await hashOwnedBytes(bytes), deps), reviewTextureFrames);
+export function readOwnedGlbProof(bytes: Uint8Array<ArrayBuffer>, deps: Pick<LoadDeps, 'signal' | 'rasterResources'>, reviewTextureFrames = false, proofImages?: readonly ProofImageShape[]): Promise<LegacyModelProof> {
+  return checkOwnedModel('glb', bytes, deps, async () => inputKey('glb', await hashOwnedBytes(bytes), deps), reviewTextureFrames, proofImages);
 }
 
-async function checkOwnedModel(format: ModelFormat, bytes: Uint8Array, deps: LoadDeps, key: () => string | Promise<string>, reviewTextureFrames = false): Promise<LegacyModelProof> {
+async function checkOwnedModel(format: ModelFormat, bytes: Uint8Array, deps: LoadDeps, key: () => string | Promise<string>, reviewTextureFrames = false, proofImages?: readonly ProofImageShape[]): Promise<LegacyModelProof> {
   deps.signal?.throwIfAborted();
   const first = key();
   const before = typeof first === 'string' ? first : await first;
   deps.signal?.throwIfAborted();
-  const root = await loadProofRoot(format, bytes, deps, reviewTextureFrames);
+  const root = await loadProofRoot(format, bytes, deps, reviewTextureFrames, proofImages);
   try {
     deps.signal?.throwIfAborted();
     const last = key();

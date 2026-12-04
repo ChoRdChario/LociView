@@ -269,6 +269,21 @@ Caption本文・検索・編集・保存の可否と3Dの表示寿命を混ぜ�
 維持する。初回の明示deactivateでもseed需要とtemplateを解放する一方、wide初回の
 inactive update→activateでは従来どおりseedを保持する。再表示は同じposeと記録で再準備する。
 
+#### 2026-12-04 改訂（Proposal 3-A: 初回非表示 / 即時退避 Pass 1 における不要な表示用 Bitmap 展開の省略）
+
+`render.model.content` が通常 GLB（non-occurrence）を全件実デコードし、各内蔵画像の寸法
+（`raster.images`）および破損・上限超過の検証を完了した直後に走る Pass 1 canonical 巡回において、
+対象モデルが `!wanted.has(key)`（compact で `3D` タブ非表示など）または後続の未検査モデル保持のために
+`proofOnly` と判定された場合（即時に template を保持せず退避される経路）に限り、0.180 proof と
+0.186 canonical 構築の双方で使い捨て `ImageBitmap` の生成（GPU/ネイティブ画像展開）を省略できる。
+この場合も external URI 拒否、`bufferView` 整数検証、`blob:` URL modifier、`trackGltfImages`
+(`gltf-image:${index}`)、`raster.images` と一致する正確な `[width, height]` texture source 束縛、
+`assertTargetTables`、mesh/geometry/material/triangle/bounds 検証、`remember()`、および `validate()`
+は省略せず全項目実行する。`3D` タブ切替等で `wanted` に含まれた場合（進行中の `proofOnly` 完了直後の
+Pass 2 `scheduleDemand()` を含む）は、`proofOnly` 結果を `staged`/`templates` へ残さず退避した上で
+従来どおり実 `ImageBitmap` を 1 回だけ展開する。PC wide の `wanted` 単一モデル経路、occurrence GLB、
+および写真復帰経路の既存動作は変更しない。
+
 非表示時の一覧の位置調整・親変更・座標追加は、Scene内のmetadata上の候補を示し、操作開始で
 3Dを表示して準備する。実際の`WorkspaceSurface`は既存の可視・ready・同じSourceToken／Scene／
 モデルの照合後だけ取得する。準備待ちの意図はUI内だけに保持し、取消・選択切替・更新・閉じるで
