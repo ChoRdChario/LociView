@@ -13714,5 +13714,95 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledTimes(1);
       expect(multiRes.snapshot().cpuBytes).toBe(0);
     });
+
+    it('re-evaluates wanted after modelContent resolves for both PC startup demand and touch compact deactivation', async () => {
+      const bytes = glb(() => {}, true);
+      const source = await inspectValidationGlb(bytes, rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmap, bitmaps } = stubBitmaps(shape.width, shape.height);
+
+      // 1. PC wide validationBrowser ordering: prepare starts with empty wanted -> demand([model]) arrives while modelContent is pending -> single-pass full decode.
+      const pcModel = renderModelFor('pc-startup-order', '3a_pc_order', bytes.length, source.bounds);
+      const pcRes = createRasterResources({ cpuBytes: 64_000 + 8 * bytes.length, gpuBytes: 0 });
+      let resolvePcContent!: (value: Awaited<ReturnType<typeof inspectValidationGlb>>) => void;
+      let pcStarted!: () => void;
+      const pcReading = new Promise<void>(resolve => { pcStarted = resolve; });
+      const pcReads = vi.fn(() => {
+        pcStarted();
+        return new Promise<Awaited<ReturnType<typeof inspectValidationGlb>>>(resolve => { resolvePcContent = resolve; });
+      });
+      const pcCache = await prepareReadonlyResidents([pcModel], { modelContent: pcReads }, decodeValidationModel, true, pcRes);
+      try {
+        await pcReading;
+        pcCache.demand!([pcModel]);
+        resolvePcContent(source);
+        await pcCache.ready;
+        await pcCache.idle();
+
+        expect(pcReads).toHaveBeenCalledTimes(1);
+        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(pcCache.state(pcModel)).toEqual({ phase: 'ready' });
+        const surface = pcCache.create(pcModel);
+        let hasCloseableBitmap = false;
+        surface.mesh.traverse(node => {
+          if (node instanceof THREE.Mesh) {
+            const map = (node.material as THREE.MeshStandardMaterial).map;
+            if (map?.image && typeof (map.image as ImageBitmap).close === 'function') hasCloseableBitmap = true;
+          }
+        });
+        expect(hasCloseableBitmap).toBe(true);
+        surface.dispose();
+      } finally {
+        pcCache.dispose();
+        await pcCache.idle();
+        await pcRes.dispose();
+      }
+      for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledTimes(1);
+      expect(pcRes.snapshot().cpuBytes).toBe(0);
+
+      // 2. Touch compact ordering: prepare starts -> startup demand([model]) -> compact demand([]) arrives while modelContent is pending -> Pass 1 proofOnly preserved.
+      bitmap.mockClear();
+      bitmaps.length = 0;
+      const touchModel = renderModelFor('touch-compact-order', '3a_touch_order', bytes.length, source.bounds);
+      const touchRes = createRasterResources({ cpuBytes: 64_000 + 8 * bytes.length, gpuBytes: 0 });
+      let resolveTouchContent!: (value: Awaited<ReturnType<typeof inspectValidationGlb>>) => void;
+      let touchStarted!: () => void;
+      const touchReading = new Promise<void>(resolve => { touchStarted = resolve; });
+      let touchCalls = 0;
+      const touchReads = vi.fn(async () => {
+        if (++touchCalls === 1) {
+          touchStarted();
+          return new Promise<Awaited<ReturnType<typeof inspectValidationGlb>>>(resolve => { resolveTouchContent = resolve; });
+        }
+        return source;
+      });
+      const touchCache = await prepareReadonlyResidents([touchModel], { modelContent: touchReads }, decodeValidationModel, true, touchRes);
+      try {
+        await touchReading;
+        touchCache.demand!([touchModel]);
+        touchCache.demand!([]);
+        resolveTouchContent(source);
+        await touchCache.ready;
+        await touchCache.idle();
+
+        expect(touchReads).toHaveBeenCalledTimes(1);
+        expect(bitmap).not.toHaveBeenCalled();
+        expect(touchCache.state(touchModel)).toEqual({ phase: 'loading' });
+        expect(touchRes.snapshot().cpuBytes).toBe(0);
+        expect(() => touchCache.validate!(touchModel)).not.toThrow();
+
+        touchCache.demand!([touchModel]);
+        await touchCache.idle();
+        expect(touchReads).toHaveBeenCalledTimes(2);
+        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(touchCache.state(touchModel)).toEqual({ phase: 'ready' });
+      } finally {
+        touchCache.dispose();
+        await touchCache.idle();
+        await touchRes.dispose();
+      }
+      for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledTimes(1);
+      expect(touchRes.snapshot().cpuBytes).toBe(0);
+    });
   });
 });

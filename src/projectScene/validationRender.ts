@@ -197,7 +197,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
   const keyFor=(c:ValidationModelClosure|ReadonlyRenderModel)=>`${c.representation.id}/${c.proxy?.id??''}`;
   const dispose = () => { if (closed) return; closed = true; lifetime.abort(); for (const release of [...live]) release();
     for (const item of templates.values()) retire(item.model); templates.clear();checked.clear();demanded.clear();listeners.clear(); };
-  const loadSingle = (record: JsonObject, proxy = false, photo?: AbortSignal, canDeferBitmaps = false, markDeferred?: () => void) => {
+  const loadSingle = (record: JsonObject, proxy = false, photo?: AbortSignal, canDeferBitmaps?: () => boolean, markDeferred?: () => void) => {
     const blob = record.blob as JsonObject | undefined, count = blob?.byteLength;
     if (resources && (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0)) throw Error('保存したモデルの容量を確認してください。');
     return measureResident(timing, 'render.model.load', () => retainRasterModelReadStage<ValidatedModel, DecodedValidationModel>(typeof count === 'number' ? count : 0, record.contentKind === 'gaussianSplat' ? undefined : resources,
@@ -212,7 +212,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
         if (isPointModel(source)) return { point: source, root: new THREE.Group(), materialLocators: new Map(), dispose() {} } as DecodedValidationModel;
         const photoSignal = photo && typeof AbortSignal.any === 'function' && !isMeshSourceModel(source) && source.jpeg && !source.occurrences &&
           decode === decodeValidationModel ? AbortSignal.any([lifetime.signal, photo]) : undefined;
-        const proofOnly = !proxy && !photoSignal && canDeferBitmaps && !isMeshSourceModel(source) && !source.occurrences &&
+        const proofOnly = !proxy && !photoSignal && Boolean(canDeferBitmaps?.()) && !isMeshSourceModel(source) && !source.occurrences &&
           Boolean(resources && source.raster?.images.length) && decode === decodeValidationModel;
         if (proofOnly) markDeferred?.();
         const model = await measureResident<DecodedValidationModel>(timing, 'render.model.decode', () => isMeshSourceModel(source) ? decodeMeshSource(source, lifetime.signal, resources) :
@@ -221,7 +221,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
         return source.raster ? { ...model, raster: source.raster } : model;
       }));
   };
-  const load = async (c: ReadonlyRenderModel, photo?: AbortSignal, canDeferBitmaps = false, markDeferred?: () => void): Promise<DecodedValidationModel> => {
+  const load = async (c: ReadonlyRenderModel, photo?: AbortSignal, canDeferBitmaps?: () => boolean, markDeferred?: () => void): Promise<DecodedValidationModel> => {
     const model = await loadSingle(c.representation, false, photo, canDeferBitmaps, markDeferred);
     if (model.gs && c.proxy) try {
       model.proxy = await loadSingle(c.proxy, true);
@@ -266,8 +266,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
       const previous = templates.get(key) ?? staged.get(key) ?? (resources ? checked.get(key) : undefined);
       if (previous) { if (previous.record !== record) throw Error('モデルの本体が一致しません。'); continue; }
       let usedProofOnly = false;
-      const canDeferBitmaps = Boolean(resources && (!wanted.has(key) || hasUncheckedPeer(key)));
-      const decoded = await load(c, undefined, canDeferBitmaps, () => { usedProofOnly = true; }); remember(c, decoded);
+      const decoded = await load(c, undefined, () => Boolean(resources && (!wanted.has(key) || hasUncheckedPeer(key))), () => { usedProofOnly = true; }); remember(c, decoded);
       const laterCanonical = resources && (decoded.raster?.cpuBytes || decoded.proxy?.raster?.cpuBytes) && next.some(other => !checked.has(keyFor(other)));
       if (resources && (usedProofOnly || !wanted.has(key) || laterCanonical)) { retire(decoded); failures.delete(key); continue; }
       staged.set(key, { record, model:decoded });
