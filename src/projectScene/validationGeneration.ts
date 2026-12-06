@@ -56,7 +56,9 @@ export async function openValidationGeneration(root: ProjectWorkspaceFS, options
       assertOriginalTextWritable: () => assertOriginalTextWorkspace(root, limits) } : {}),
     assertSelected: async () => { const current = await readRestoreControls(root, limits);
       if (current.selection) throw Error('プロジェクトの作成先が変わりました。'); },
-    assertWritable: () => assertOriginalTextWorkspace(root, limits) }, databases.open) :
+    assertOriginalWritable: () => assertOriginalTextWorkspace(root, limits, () => {
+      throw Error('プロジェクトの作成先が変わりました。');
+    }) }, databases.open) :
     await BackupRestoreJob.openSelected(root, limits, databases, selected => service = validationGenerationService(selected, options), {
       ordinarySession: diagnostics?.context !== 'catalog',
       reopenTextRecovery: true,

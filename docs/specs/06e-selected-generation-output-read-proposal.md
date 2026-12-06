@@ -1024,6 +1024,25 @@ framework. Measure Ki-84 and500k SH4 normal same-input3+3, including Apply-to-vi
 completion. The existing approx1s goal is not a new numeric guarantee. Adopt only
 with effect/no regression and final independent review and automated checks.
 
+### 12.1. Original-root combined write fence (2026-12-06, Candidate 1-A)
+
+Keep the generic `assertWritable` binding (`check -> assertWritable -> check`) unchanged.
+Add an explicit `assertOriginalWritable` combined write-fence binding on
+`openWorkspaceGeneration` for original-root (`generationId === null`,
+`auditReadOperations === true`, no `stagingReadOwner`, no `assertWritable`, no
+`assertSelectedWritable`; valid for both `allowCreate: false` and `allowCreate: true`,
+and accepted as the original write fence for `assertOriginalTextWritable`).
+
+Both original-root callers (`BackupRestoreJob.openSelected` when `generationId === null`,
+and `openValidationGeneration` when `create === true`) pass one fresh STRICT
+`readRestoreControls(..., 'detect')` check covering selection, tail, pending recovery, and
+first-backup (`prepared-2`) absence/exclusion with identical error semantics
+(`create === true` preserves `'プロジェクトの作成先が変わりました。'` when `selection`
+is present). Every outer `underWriteLease` entry/exit, public FS/IDB write entry/exit, and
+`writeStream` chunk fence keeps a fresh root-backed audit (1 strict read per fence instead
+of 3 redundant reads). No `outputReady`-crossing reuse, no `ordinary-selected`
+single-open mode on original root, and no storage/package/recovery/dependency changes.
+
 ## 13. 新規タグの作成と記録1件への付与
 
 2026-11-26 PO評価承認。通常編集で検査済みの同じ保存先を所有している間、`createTag` と

@@ -456,7 +456,7 @@ export class BackupRestoreJob {
     };
     const scope = await openWorkspaceGeneration(root, { generationId, allowCreate: false, auditReadOperations: true,
       assertSelected: async () => { await checkSelected(); },
-      ...(generationId === null ? { assertWritable: () => assertOriginalTextWorkspace(root, limits),
+      ...(generationId === null ? { assertOriginalWritable: () => assertOriginalTextWorkspace(root, limits),
         ...(diagnostics?.ordinarySession === true ? { ordinaryTextCommit: () => true,
           assertOriginalTextWritable: () => assertOriginalTextWorkspace(root, limits) } : {}) } : { assertSelectedWritable: checkWritable,
         ordinaryTextCommit: () => ordinary }) }, databases.open);

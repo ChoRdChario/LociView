@@ -284,9 +284,10 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
 }
 
 /** Exact original-root text transaction only; never ordinary-selected observation. */
-export async function assertOriginalTextWorkspace(fs: ProjectWorkspaceFS, limits: MetadataLimits) {
+export async function assertOriginalTextWorkspace(fs: ProjectWorkspaceFS, limits: MetadataLimits, onSelection?: () => never) {
   const state = await readRestoreControls(fs, limits, 'detect');
-  if (state.selection || state.tail) fail('restore-generation-retired');
+  if (state.selection) { onSelection?.(); fail('restore-generation-retired'); }
+  if (state.tail) fail('restore-generation-retired');
   if (state.pending) fail('restore-pending');
   if (state.jobs.some(job => job.prepared?.schema === 'lociview-local-restore-prepared-2')) fail('restore-original-text-unavailable');
 }

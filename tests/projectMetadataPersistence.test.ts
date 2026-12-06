@@ -731,6 +731,71 @@ describe('local generation capabilities (ports only, not backup restore/selectio
     finally { await scope.dispose(); }
   });
 
+  it('runs one fresh combined audit at each original-root write fence and enforces assertOriginalWritable bindings', async () => {
+    const f = local(), chosen = setup(f.fs), audit = async () => {};
+    const validBase = { generationId: null as WorkspaceGenerationId, allowCreate: false, auditReadOperations: true, assertSelected: audit };
+    for (const variant of [{ generationId: nextId }, { auditReadOperations: false }, { assertWritable: audit }, { assertSelectedWritable: audit }])
+      await expect(openWorkspaceGeneration(f.fs, { ...validBase, ...variant, assertOriginalWritable: audit }, async () => ({ factory: chosen.storage, dispose: async () => {} }))).rejects.toThrow('generation-write-binding');
+    await expect(openWorkspaceGeneration(f.fs, { ...validBase, stagingReadOwner: { assertOwner() {} }, assertOriginalWritable: audit }, async () => ({ factory: chosen.storage, dispose: async () => {} }))).rejects.toThrow('generation-read-binding');
+
+    for (const allowCreate of [false, true] as const) {
+      const entered = deferred(), release = deferred();
+      let allowed = true, pause = false;
+      const assertSelected = vi.fn(async () => {}), assertOriginalWritable = vi.fn(async () => {
+        if (pause) { entered.release(); await release.promise; }
+        if (!allowed) throw Error('Original generation is not writable');
+      });
+      const scope = await openWorkspaceGeneration(f.fs, { generationId: null, allowCreate, auditReadOperations: true,
+        assertSelected, assertOriginalWritable, assertOriginalTextWritable: assertOriginalWritable, ordinaryTextCommit: () => true },
+        async () => ({ factory: chosen.storage, dispose: async () => {} }));
+      try {
+        assertSelected.mockClear();
+        const path = allowCreate ? 'create-test' : 'open-test';
+        await underWriteLease(scope.fs, () => scope.fs.writeText(path, 'saved'));
+        expect(assertOriginalWritable).toHaveBeenCalledTimes(4);
+        expect(assertSelected).not.toHaveBeenCalled();
+
+        assertOriginalWritable.mockClear();
+        await underWriteLease(scope.fs, () => scope.factory().save(['test'], new Uint8Array([1])));
+        expect(assertOriginalWritable).toHaveBeenCalledTimes(4);
+        expect(assertSelected).not.toHaveBeenCalled();
+
+        assertOriginalWritable.mockClear();
+        await scope.fs.writeStream('stream-test', new ReadableStream({
+          start(controller) { controller.enqueue(new Uint8Array([1, 2])); controller.close(); },
+        }));
+        expect(assertOriginalWritable.mock.calls.length).toBeGreaterThanOrEqual(4);
+        expect(assertSelected).not.toHaveBeenCalled();
+
+        allowed = false;
+        const forbidden = vi.fn(async () => 'false success');
+        await expect(underWriteLease(scope.fs, forbidden)).rejects.toThrow('not writable');
+        expect(forbidden).not.toHaveBeenCalled();
+
+        allowed = true;
+        await expect(underWriteLease(scope.fs, async () => { allowed = false; return 'false success'; })).rejects.toThrow('not writable');
+
+        allowed = true; pause = true;
+        const late = underWriteLease(scope.fs, forbidden);
+        await entered.promise; await scope.dispose(); release.release();
+        await expect(late).rejects.toThrow('generation-closed');
+        expect(forbidden).not.toHaveBeenCalled();
+        expect(await f.fs.readText(path)).toBe('saved');
+      } finally { await scope.dispose(); }
+    }
+
+    // Generic assertWritable retains selection -> writability -> selection (3 audits per fence).
+    const selectedCalls = vi.fn(async () => {}), writableCalls = vi.fn(async () => {});
+    const generic = await openWorkspaceGeneration(f.fs, { generationId: null, allowCreate: false, auditReadOperations: true,
+      assertSelected: selectedCalls, assertWritable: writableCalls }, async () => ({ factory: chosen.storage, dispose: async () => {} }));
+    try {
+      selectedCalls.mockClear(); writableCalls.mockClear();
+      await underWriteLease(generic.fs, () => generic.fs.writeText('generic-test', 'ok'));
+      expect(writableCalls).toHaveBeenCalledTimes(4);
+      expect(selectedCalls).toHaveBeenCalledTimes(8);
+    } finally { await generic.dispose(); }
+  });
+
   it.each(['selected', 'original-open', 'original-create'] as const)('restricts %s text-commit writes to one transaction and document, and expires them with the edit lease', async route => {
     const f = local(), chosen = setup(f.fs), audit = vi.fn(async () => {});
     let ordinary = true, escaped: TextCommitPorts | undefined;

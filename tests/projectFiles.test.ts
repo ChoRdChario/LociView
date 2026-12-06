@@ -13805,4 +13805,123 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       expect(touchRes.snapshot().cpuBytes).toBe(0);
     });
   });
+
+  describe('Candidate 1-A original-root combined write fence', () => {
+    const createTerminalPrepared2Job = async (backupFile: Blob) => {
+      const first = await firstBackupRecipient();
+      const firstPrepared = await BackupRestoreJob.prepareFirstOpen(first.fs, backupFile, metadata, first.databases);
+      first.lease.activateNewProject();
+      const job = await firstPrepared.persist(null, first.databases);
+      await BackupRestoreJob.cancel(first.fs, job.id, metadata, first.databases);
+      const prefix = `${first.fs.projectRoot}/v2/local-restore/`;
+      const files = await Promise.all((await first.fs.list(prefix)).map(async path => ({
+        suffix: path.slice(`${first.fs.projectRoot}/`.length),
+        bytes: (await first.fs.readBytes(path))!,
+      })));
+      return files;
+    };
+
+    it('reduces original-open write fences from 12 to 4 control scans and preserves error semantics', async () => {
+      const f = await restoreFileFixture();
+      const ports = (scope: { fs: ProjectWorkspaceFS; factory: MetadataStorageFactory }) => ({ fs: scope.fs, factory: scope.factory, store: f.store,
+        session: validationProjectService(scope.fs, scope.factory, f.store, budget, decode).session });
+      const original = owned(await BackupRestoreJob.openSelected(f.fs, metadata, f.databases, ports, { ordinarySession: true }));
+
+      const listSpy = vi.spyOn(f.fs, 'list');
+      const controlListCalls = () => listSpy.mock.calls.filter(([path]) => path.endsWith('v2/local-restore/')).length;
+      const rootPrefix = original.fs.projectRoot ? `${original.fs.projectRoot}/` : '';
+      try {
+        listSpy.mockClear();
+        await underWriteLease(original.fs, () => original.fs.writeText(`${rootPrefix}fence-open.txt`, 'ok'));
+        expect(controlListCalls()).toBe(4);
+
+        listSpy.mockClear();
+        await original.fs.writeStream(`${rootPrefix}fence-open-stream.bin`, new ReadableStream({
+          start(controller) { controller.enqueue(new Uint8Array([1, 2, 3])); controller.close(); },
+        }));
+        expect(controlListCalls()).toBe(6);
+      } finally { listSpy.mockRestore(); }
+
+      // 1. Prepared-2 (first-backup) rejects with restore-original-text-unavailable.
+      const prepared2Files = await createTerminalPrepared2Job(f.backupFile);
+      for (const file of prepared2Files) await f.fs.writeBytes(file.suffix, file.bytes);
+      await expect(underWriteLease(original.fs, async () => {})).rejects.toThrow('restore-original-text-unavailable');
+      for (const file of prepared2Files) await f.fs.remove(file.suffix);
+
+      // 2. Pending restore rejects with restore-pending.
+      const persistent = await (await BackupRestoreJob.prepare(f.fs, original.ports, f.backupFile, metadata, f.databases)).persist(original.ports, f.databases);
+      await expect(underWriteLease(original.fs, async () => {})).rejects.toThrow('restore-pending');
+
+      // 3. Retired selection rejects with restore-generation-retired.
+      const staging = owned(await persistent.openStaging(f.databases));
+      const destPorts = { fs: staging.fs, factory: staging.factory, store: f.store,
+        session: validationProjectService(staging.fs, staging.factory, f.store, budget, decode).session };
+      await destPorts.session.initializeBackup(persistent);
+      await persistent.select(original.ports, destPorts, f.databases, ports);
+      await expect(underWriteLease(original.fs, async () => {})).rejects.toThrow('restore-generation-retired');
+    }, 60_000);
+
+    it('reduces original-create write fences from 12 to 4 control scans and preserves selection error message', async () => {
+      const f = await restoreFileFixture();
+      const base = new TestFS(), locks = lockManager(), run = newId();
+      const coordinator = ProjectMutationCoordinator.browser(locks);
+      const lease = await coordinator.tryAcquire(base, `${validationArea}/${run}`, run);
+      owned({ dispose: async () => { lease.beginClose(); await lease.waitForWorkspaceIdle(); lease.sealWorkspaceWritesForRelease(); lease.release(); } });
+      lease.activateNewProject();
+      const root = lease.workspace;
+      const store = new OriginBlobStore(base, { maxBlobBytes: budget.maxFileBytes, maxChunkBytes: 1_000_000, maxChunks: 10000, metadata }, locks);
+      const factories = new Map<string, MetadataStorageFactory>();
+      const scope = owned(await validationGenerationModule.openValidationGeneration(root, {
+        run, openStorage: async () => ({ factory: storageFactory(), dispose: async () => {} }), store, fileLimits: budget, decode,
+        generations: () => ({
+          listGenerations: async () => [...factories.keys()],
+          open: async (id, allowCreate) => {
+            if (id === null) return { factory: storageFactory(), dispose: async () => {} };
+            if (!factories.has(id) && allowCreate) factories.set(id, storageFactory());
+            return { factory: factories.get(id)!, dispose: async () => {} };
+          },
+        }),
+      }, true));
+
+      const listSpy = vi.spyOn(root, 'list');
+      const controlListCalls = () => listSpy.mock.calls.filter(([path]) => path.endsWith('v2/local-restore/')).length;
+      try {
+        listSpy.mockClear();
+        await underWriteLease(scope.fs, () => scope.fs.writeText(`${scope.fs.projectRoot}/fence-create.txt`, 'ok'));
+        expect(controlListCalls()).toBe(4);
+      } finally { listSpy.mockRestore(); }
+
+      // 1. Pending non-first backup rejects with restore-pending.
+      const pendingJobDir = `${root.projectRoot}/v2/local-restore/jobs/${'b'.repeat(32)}`;
+      const prepared1 = { schema: 'lociview-local-restore-prepared-1', jobId: 'b'.repeat(32) };
+      await base.writeText(`${pendingJobDir}/prepared.json`, json(prepared1));
+      await expect(underWriteLease(scope.fs, async () => {})).rejects.toThrow('restore-pending');
+      await base.remove(`${pendingJobDir}/prepared.json`);
+
+      // 2. First-backup prepared-2 rejects with restore-original-text-unavailable.
+      const prepared2Files = await createTerminalPrepared2Job(f.backupFile);
+      for (const file of prepared2Files) await base.writeBytes(`${root.projectRoot}/${file.suffix}`, file.bytes);
+      await expect(underWriteLease(scope.fs, async () => {})).rejects.toThrow('restore-original-text-unavailable');
+      for (const file of prepared2Files) await base.remove(`${root.projectRoot}/${file.suffix}`);
+
+      // 3. Retired selection preserves the original-create error string.
+      const controlPorts = (s: { fs: ProjectWorkspaceFS; factory: MetadataStorageFactory }) => ({ fs: s.fs, factory: s.factory, store: f.store,
+        session: validationProjectService(s.fs, s.factory, f.store, budget, decode).session });
+      const orig = owned(await BackupRestoreJob.openSelected(f.fs, metadata, f.databases, controlPorts));
+      const persistent = await (await BackupRestoreJob.prepare(f.fs, orig.ports, f.backupFile, metadata, f.databases)).persist(orig.ports, f.databases);
+      const staging = owned(await persistent.openStaging(f.databases));
+      const destPorts = { fs: staging.fs, factory: staging.factory, store: f.store,
+        session: validationProjectService(staging.fs, staging.factory, f.store, budget, decode).session };
+      await destPorts.session.initializeBackup(persistent);
+      await persistent.select(orig.ports, destPorts, f.databases, controlPorts);
+      const createdAtRoot = owned(await validationGenerationModule.openValidationGeneration(root, {
+        run, openStorage: async () => ({ factory: storageFactory(), dispose: async () => {} }), store, fileLimits: budget, decode,
+      }, true));
+      // Copy the valid local-restore control directory into root after create-scope opened, simulating selection change during create.
+      for (const path of await f.fs.list('v2/local-restore/')) {
+        await base.writeBytes(`${root.projectRoot}/${path}`, (await f.fs.readBytes(path))!);
+      }
+      await expect(underWriteLease(createdAtRoot.fs, async () => {})).rejects.toThrow('プロジェクトの作成先が変わりました。');
+    }, 60_000);
+  });
 });

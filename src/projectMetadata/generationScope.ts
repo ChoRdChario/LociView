@@ -70,17 +70,19 @@ function fencedStream(open: () => ReadableStream<Uint8Array>, check: () => Promi
  */
 export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
   input: Readonly<{ generationId: WorkspaceGenerationId; allowCreate: boolean; assertSelected: () => Promise<void>;
-    assertWritable?: () => Promise<void>; assertSelectedWritable?: () => Promise<void>;
+    assertWritable?: () => Promise<void>; assertOriginalWritable?: () => Promise<void>; assertSelectedWritable?: () => Promise<void>;
     auditReadOperations?: boolean; stagingReadOwner?: StagingReadOwner; ordinaryTextCommit?: () => boolean;
     assertOriginalTextWritable?: () => Promise<void> }>,
   openStorage: GenerationStorageOpener) {
   const generationId = checkedId(input.generationId), allowCreate = input.allowCreate,
-    assertSelected = input.assertSelected, assertWritable = input.assertWritable, assertSelectedWritable = input.assertSelectedWritable,
+    assertSelected = input.assertSelected, assertWritable = input.assertWritable,
+    assertOriginalWritable = input.assertOriginalWritable, assertSelectedWritable = input.assertSelectedWritable,
     auditReadOperations = input.auditReadOperations === true,
     stagingReadOwner = input.stagingReadOwner?.assertOwner.bind(input.stagingReadOwner), originalTextWritable = input.assertOriginalTextWritable;
   if (auditReadOperations && stagingReadOwner || stagingReadOwner && generationId === null) fail('generation-read-binding');
-  if (assertSelectedWritable && (!auditReadOperations || stagingReadOwner || assertWritable || allowCreate || generationId === null)) fail('generation-write-binding');
-  if (originalTextWritable && (generationId !== null || !auditReadOperations || stagingReadOwner || !assertWritable || assertSelectedWritable || !input.ordinaryTextCommit)) fail('generation-text-binding');
+  if (assertSelectedWritable && (!auditReadOperations || stagingReadOwner || assertWritable || assertOriginalWritable || allowCreate || generationId === null)) fail('generation-write-binding');
+  if (assertOriginalWritable && (!auditReadOperations || stagingReadOwner || assertWritable || assertSelectedWritable || generationId !== null)) fail('generation-write-binding');
+  if (originalTextWritable && (generationId !== null || !auditReadOperations || stagingReadOwner || !(assertWritable || assertOriginalWritable) || assertSelectedWritable || !input.ordinaryTextCommit)) fail('generation-text-binding');
   const logicalRoot = root.projectRoot === null ? '' : canonicalPath(root.projectRoot, false);
   const prefix = logicalRoot ? `${logicalRoot}/` : '';
   const projectRoot = generationId === null ? root.projectRoot : `${prefix}v2/generations/${generationId}`;
@@ -94,6 +96,7 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
   const check = () => checkState(assertSelected);
   const checkWrite = async () => {
     if (assertSelectedWritable) return checkState(assertSelectedWritable);
+    if (assertOriginalWritable) return checkState(assertOriginalWritable);
     if (!assertWritable) return check();
     await check(); await assertWritable(); await check();
   };
