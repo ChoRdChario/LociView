@@ -72,7 +72,7 @@ import type { MetadataEdit } from '../src/projectMetadata/commands';
 import type { ValidationModelClosure, ReadonlyRenderModel } from '../src/projectScene/modelTypes';
 import { fieldValue, projectCaptions, projectMediaResources, projectMediaUncertain, projectCaptionInventory } from '../src/ui/projectScene/projectRead';
 import type { WorkspaceProvider } from '../src/ui/projectScene/projectWorkspacePorts';
-import { surfaceAnchor } from '../src/ui/projectScene/projectWorkspacePorts';
+import { COMPACT_WORKSPACE_LAYOUT_QUERY, MOBILE_WORKSPACE_LAYOUT_QUERY, surfaceAnchor } from '../src/ui/projectScene/projectWorkspacePorts';
 import { listValidationProjects } from '../src/harness/projectScene/validationCatalog';
 import { createSavedWorkspace } from '../src/harness/projectScene/metadataWorkspace';
 import type { DisplayCapture } from '../src/harness/projectScene/viewSession';
@@ -93,6 +93,7 @@ function chooseWorkspaceScene(root: RecordedNode, label: string): void {
 }
 import { record, type RecordedNode } from './ui/domRecorder';
 import { createValidationWorkspace, type ValidationWorkspacePorts } from '../src/harness/projectScene/validationWorkspace';
+import { applyInitialStartupDemand } from '../src/projectScene/validationBrowser';
 import { createValidationWorkspace as createApplicationWorkspace, DisplayRetirementError } from '../src/projectScene/validationWorkspace';
 import { createMediaControls } from '../src/harness/projectScene/mediaControls';
 import { createModelAdditionControls } from '../src/harness/projectScene/modelAdditionControls';
@@ -13804,6 +13805,145 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledTimes(1);
       expect(touchRes.snapshot().cpuBytes).toBe(0);
     });
+
+    it('suppresses initial startup demand during unmounted compact prepare, validates with 0 bitmaps, decodes once on 3D tap, and releases on return', async () => {
+      const bytes = glb(() => {}, true);
+      const source = await inspectValidationGlb(bytes, rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmap, bitmaps } = stubBitmaps(shape.width, shape.height);
+      const compactModel = renderModelFor('compact-unmounted', '3a_compact_unmounted', bytes.length, source.bounds);
+      const compactRes = createRasterResources({ cpuBytes: 64_000 + 8 * bytes.length, gpuBytes: 0 });
+      let calls = 0;
+      const compactReads = vi.fn(async () => {
+        calls++;
+        return source;
+      });
+      const cache = await prepareReadonlyResidents([compactModel], { modelContent: compactReads }, decodeValidationModel, true, compactRes);
+      try {
+        // Unmounted compact first-restore / backup-restore prepare suppresses initial startup demand.
+        applyInitialStartupDemand(cache, { state: { token: 'compact', scenes: {} } } as unknown as Parameters<typeof applyInitialStartupDemand>[1], false);
+        await cache.ready;
+        await cache.idle();
+
+        expect(compactReads).toHaveBeenCalledTimes(1);
+        expect(bitmap).not.toHaveBeenCalled();
+        expect(compactRes.snapshot().cpuBytes).toBe(0);
+        expect(() => cache.validate!(compactModel)).not.toThrow();
+
+        // Compact UI mounts onto captions panel (stageVisible === false) and reinforces empty demand.
+        cache.demand!([]);
+        await cache.idle();
+        expect(bitmap).not.toHaveBeenCalled();
+        expect(compactReads).toHaveBeenCalledTimes(1);
+
+        // User opens 3D tab -> decodes once (180 proof + 186 display).
+        cache.demand!([compactModel]);
+        await cache.idle();
+        expect(calls).toBe(2);
+        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(cache.state(compactModel)).toEqual({ phase: 'ready' });
+
+        // Returning to captions releases decoded bitmaps back to 0.
+        cache.demand!([]);
+        await cache.idle();
+        expect(compactRes.snapshot().cpuBytes).toBe(0);
+        for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledTimes(1);
+      } finally {
+        cache.dispose();
+        await cache.idle();
+        await compactRes.dispose();
+      }
+    });
+
+    it('passes initialDisplayVisible from shared compact/mobile layout queries into ports.render across firstRecovery, restoreDisplay, and PC wide', async () => {
+      const makeDocument = (matches: (query: string) => boolean, hidden = false) => {
+        const rec = new RecordedDocument();
+        const doc = Object.assign(rec.asDocument(), {
+          hidden,
+          defaultView: {
+            matchMedia: (query: string) => ({ matches: matches(query), addEventListener() {}, removeEventListener() {} }),
+            addEventListener() {},
+            removeEventListener() {},
+            setTimeout: () => 0,
+            clearTimeout() {},
+          },
+        });
+        return { rec, doc };
+      };
+      const fakeFactory: ViewportFactory = () => ({
+        update() {}, setActive() {}, camera() {}, retry() {}, dispose() {},
+        read: () => ({ ready: true, display: undefined, token: 'layout-check', pickToken: 'layout-check', pins: [], issue: null, dragging: false, projection: 'perspective', axis: null }),
+      });
+
+      // 1. Unmounted compact firstRecovery (max-width: 760px) passes initialDisplayVisible: false.
+      {
+        const f = await restoreFileFixture(true), r = await firstBackupHostFixture(f.backupFile);
+        const { rec, doc } = makeDocument(q => q === COMPACT_WORKSPACE_LAYOUT_QUERY);
+        const render = vi.fn<ValidationWorkspacePorts['render']>(async () => ({ factory: fakeFactory, ready: Promise.resolve(), dispose() {} }));
+        const ui = owned(createValidationWorkspace(doc, {
+          ...r.options, productEditor: true, progressivePresentation: true,
+          list: () => listValidationProjects(r.options, r.openStorage), selected() {}, render,
+          open: async (run, initial, mode, workspaceFile, reviewEdit, firstBackup) => {
+            const opened = await openValidationEntry({ ...r.options, run, initial, mode, workspaceFile, reviewEdit, firstBackup });
+            if ('kind' in opened && opened.kind === 'first-backup-recovery') {
+              const dispose = opened.dispose.bind(opened);
+              opened.dispose = async () => { rec.activeElement = null; await dispose(); };
+            }
+            return opened;
+          },
+        }));
+        const root = record(ui.root), all = (n: RecordedNode): RecordedNode[] => [n, ...n.children.flatMap(all)];
+        const input = all(root).find(n => n.attributes.get('aria-label') === 'ファイルを選択')!;
+        const button = (label: string) => all(root).filter(n => n.tag === 'button' && n.textContent === label).at(-1)!;
+        await vi.waitFor(() => expect(button('ファイルを開く').disabled).toBe(false));
+        Object.assign(input, { files: [new File([f.backupFile], 'compact-first.backup')] });
+        input.fire('change');
+        await vi.waitFor(() => expect(button('このファイルから再開')?.disabled).toBe(false));
+        button('このファイルから再開').fire('click');
+        await vi.waitFor(() => expect(render).toHaveBeenCalledOnce(), { timeout: 20_000 });
+        expect(render.mock.calls[0]![1]).toEqual({ initialDisplayVisible: false });
+        await vi.waitFor(() => expect(all(root).some(n => n.className === 'lv-project-workspace')).toBe(true), { timeout: 20_000 });
+      }
+
+      // 2. Unmounted restoreDisplay under coarse landscape (950x480) passes initialDisplayVisible: false, whereas PC wide passes true.
+      for (const coarseLandscape of [true, false]) {
+        const f = await receivedHostFixture();
+        const backup = await f.host.workspaceOutput.download(await f.host.workspaceOutput.generateBackup(f.host.read().source!.token));
+        await f.host.dispose();
+        const generations = new Map<string, MetadataStorageFactory>(), databases: RestoreDatabasePorts = {
+          listGenerations: async () => [...generations.keys()],
+          originalDatabasePresent: async () => true,
+          open: async (id, create) => {
+            if (id === null) return f.options.openStorage();
+            if (!generations.has(id) && create) generations.set(id, storageFactory());
+            const factory = generations.get(id); if (!factory) throw Error('missing generation');
+            return { factory, dispose: async () => {} };
+          },
+        };
+        const host = await openValidationHost({ ...f.options, generations: () => databases });
+        const { doc } = makeDocument(q => coarseLandscape && q === MOBILE_WORKSPACE_LAYOUT_QUERY);
+        const render = vi.fn<ValidationWorkspacePorts['render']>()
+          .mockRejectedValueOnce(Error('initial display failed'))
+          .mockResolvedValue({ factory: fakeFactory, ready: Promise.resolve(), dispose() {} });
+        const ui = owned(createValidationWorkspace(doc, {
+          productEditor: true, progressivePresentation: true, fileLimits: budget, decode, selected() {}, list: async () => [], open: async () => host, render,
+        }, f.options.run));
+        const root = record(ui.root), all = (n: RecordedNode): RecordedNode[] => [n, ...n.children.flatMap(all)];
+        const button = (text: string, parent = root) => all(parent).find(n => n.tag === 'button' && n.textContent === text)!;
+        await ui.ready;
+        const area = all(root).find(n => n.tag === 'details' && n.children.some(c => c.tag === 'summary' && c.textContent === 'バックアップから復元'))!;
+        const input = all(area).find(n => n.attributes.get('aria-label') === 'バックアップを選択')!;
+        Object.assign(input, { files: [backup] });
+        input.fire('change');
+        button('内容を確認', area).fire('click');
+        await vi.waitFor(() => expect(button('このバックアップから復元', area)?.disabled).toBe(false), { timeout: 10_000 });
+        button('このバックアップから復元', area).fire('click');
+        Object.assign(input, { files: [] });
+        await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(2), { timeout: 10_000 });
+        expect(render.mock.calls[0]![1]).toEqual({ initialDisplayVisible: !coarseLandscape });
+        expect(render.mock.calls[1]![1]).toEqual({ initialDisplayVisible: !coarseLandscape });
+      }
+    }, 60_000);
   });
 
   describe('Candidate 1-A original-root combined write fence', () => {

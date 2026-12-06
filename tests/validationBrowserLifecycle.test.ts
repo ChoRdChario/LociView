@@ -1,5 +1,8 @@
 import {describe,it,expect,vi} from 'vitest';
-import {createValidationBrowserDisposal} from '../src/projectScene/validationBrowser';
+import {applyInitialStartupDemand,createValidationBrowserDisposal} from '../src/projectScene/validationBrowser';
+import {COMPACT_WORKSPACE_LAYOUT_QUERY,MOBILE_WORKSPACE_LAYOUT_QUERY,isCompactWorkspaceLayout,isInitialWorkspaceStageVisible} from '../src/ui/projectScene/projectWorkspacePorts';
+import {createSyntheticProject} from '../src/harness/projectScene/fixture';
+import {syntheticVersions} from '../src/harness/projectScene/modelFixture';
 
 describe('browser workspace owned disposal',()=>{
   it.each(['detach','workspace','raster'] as const)('attempts all owners and preserves a %s failure',async failing=>{
@@ -19,5 +22,51 @@ describe('browser workspace owned disposal',()=>{
     const held=new Promise<void>(resolve=>{finish=resolve;});
     dispose=createValidationBrowserDisposal({detach(){calls.push('detach');reentrant=dispose();},workspace:async()=>{calls.push('workspace');await held;},raster:async()=>{calls.push('raster');}});
     const closing=dispose();expect(reentrant).toBe(closing);expect(calls).toEqual(['detach','workspace']);finish();await closing;expect(calls).toEqual(['detach','workspace','raster']);expect(dispose()).toBe(closing);
+  });
+});
+
+describe('initial workspace layout and startup demand visibility', () => {
+  const docWith = (matches: (query: string) => boolean, hidden = false): Document => ({
+    hidden,
+    defaultView: { matchMedia: (query: string) => ({ matches: matches(query) }) },
+  } as unknown as Document);
+
+  it('matches projectWorkspace compact and mobile queries identically across desktop, compact, coarse portrait, coarse landscape, and hidden tab', () => {
+    const pcWide = docWith(() => false);
+    expect(isCompactWorkspaceLayout(pcWide)).toBe(false);
+    expect(isInitialWorkspaceStageVisible(pcWide)).toBe(true);
+
+    const compactNarrow = docWith(q => q === COMPACT_WORKSPACE_LAYOUT_QUERY);
+    expect(isCompactWorkspaceLayout(compactNarrow)).toBe(true);
+    expect(isInitialWorkspaceStageVisible(compactNarrow)).toBe(false);
+
+    const coarsePortrait = docWith(q => q === MOBILE_WORKSPACE_LAYOUT_QUERY || q === COMPACT_WORKSPACE_LAYOUT_QUERY);
+    expect(isCompactWorkspaceLayout(coarsePortrait)).toBe(true);
+    expect(isInitialWorkspaceStageVisible(coarsePortrait)).toBe(false);
+
+    // Coarse landscape (<=950x480) is >760px wide so COMPACT_WORKSPACE_LAYOUT_QUERY is false while MOBILE_WORKSPACE_LAYOUT_QUERY matches.
+    const coarseLandscape = docWith(q => q === MOBILE_WORKSPACE_LAYOUT_QUERY);
+    expect(isCompactWorkspaceLayout(coarseLandscape)).toBe(true);
+    expect(isInitialWorkspaceStageVisible(coarseLandscape)).toBe(false);
+
+    const hiddenTab = docWith(() => false, true);
+    expect(isCompactWorkspaceLayout(hiddenTab)).toBe(false);
+    expect(isInitialWorkspaceStageVisible(hiddenTab)).toBe(false);
+  });
+
+  it('calls resident.demand only when enabled on startup scene saved models', () => {
+    const base = createSyntheticProject();
+    const initial = {
+      ...base,
+      modelVersions: syntheticVersions.map(v => ({ ...v, closure: { ...v.closure, shape: 'saved-glb' as const } })),
+    } as unknown as Parameters<typeof applyInitialStartupDemand>[1];
+    const demand = vi.fn();
+
+    applyInitialStartupDemand({ demand }, initial, false);
+    expect(demand).not.toHaveBeenCalled();
+
+    applyInitialStartupDemand({ demand }, initial, true);
+    expect(demand).toHaveBeenCalledTimes(1);
+    expect(demand.mock.calls[0]![0].length).toBeGreaterThan(0);
   });
 });

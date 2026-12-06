@@ -5,7 +5,7 @@ import {createOfflineControls,createOfflineSettings} from '../ui/projectScene/of
 import { mountContextHelp } from '../ui/projectScene/contextHelp';
 import {createFailureDetails,failurePresentation,metadataFailureText,storageFailureText} from '../ui/projectScene/storageFeedback';
 import { PACKAGE_LIMITS } from '../projectPackage/contract';
-import type {WorkspaceFileInteraction} from '../ui/projectScene/projectWorkspacePorts';
+import { isInitialWorkspaceStageVisible, type WorkspaceFileInteraction } from '../ui/projectScene/projectWorkspacePorts';
 import type {createProductWorkspace} from './productWorkspace';
 import { isPointPly } from '../projectFiles/pointPly';
 import { classifyMeshSource, inspectMeshSource } from '../projectFiles/meshSource';
@@ -74,14 +74,16 @@ export interface ValidationWorkspacePorts {
   open(run: string, initial?: ReturnType<typeof prepareValidationCreation>, mode?: LocalOpenMode, workspaceFile?: Blob | PackageArchive, reviewEdit?: PreparedReviewEdit | PreparedReviewCopy,
     firstBackup?: ValidationHostOptions['firstBackup'], standaloneWorkspace?: boolean, reading?: ResumeReadingRequest,
     importReading?: ValidationHostOptions['importReading']): Promise<ValidationNormalHost | FirstBackupRecovery | InterruptedLocalEditRecovery>;
-  render(host: ValidationDisplayHost): Promise<{ factory: ViewportFactory; readonly ready?:Promise<void>; detachPreparation?():void; dispose(): void; idle?():Promise<void> }>;
+  render(host: ValidationDisplayHost, options?: ValidationRenderOptions): Promise<{ factory: ViewportFactory; readonly ready?:Promise<void>; detachPreparation?():void; dispose(): void; idle?():Promise<void> }>;
   renderReview?(view: ReviewView): Promise<{ factory: ViewportFactory; dispose(): void; idle?():Promise<void> }>;
   renderModelCandidate?(host: ValidationDisplayHost, display: Parameters<ModelCandidateRenderer>[0]): ReturnType<ModelCandidateRenderer>;
   selected(run: string | null, mode?: LocalOpenMode): void;
 }
+export interface ValidationRenderOptions { readonly initialDisplayVisible?: boolean }
 
 /** One opt-in selector/editor. A switch is refused while input/save/IME is pending. */
 export function createValidationWorkspace(document: Document, ports: ValidationWorkspacePorts, initialRun?: string, initialMode: LocalOpenMode = 'edit') {
+  const initialRenderOptions = (): ValidationRenderOptions => ({ initialDisplayVisible: isInitialWorkspaceStageVisible(document) });
   const policy=projectFilePolicy(ports.filePolicy ?? ports.fileLimits);
   const root = document.createElement('section'), navigation = document.createElement('section'), content = document.createElement('section');
   const stopHelp = mountContextHelp(document, root);
@@ -585,7 +587,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
       const prepare=async()=>{
         checked=false;mounted=false;presentation={busy:true,reason:'モデルを読み込んでいます。記録は閲覧・検索できます。'};retry.hidden=true;resident?.detachPreparation?.();workspace?.render();
         try{
-          const next=await untilOpen(ownRender(ports.render(target).then(async value=>{if(!current()){await releaseRender(value);throw Error('表示先が変わりました。');}return value;})));
+          const next=await untilOpen(ownRender(ports.render(target, initialRenderOptions()).then(async value=>{if(!current()){await releaseRender(value);throw Error('表示先が変わりました。');}return value;})));
           if(!next)throw Error('表示の準備を確認できません。');
           if(!current()){await releaseRender(next);return;}
           const previous=resident;resident=next;try{bridge.attach(next.factory);}finally{await releaseRender(previous);}
@@ -600,7 +602,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     }
     presentation=null;presentationState=()=>presentation;
     status.textContent = 'モデルを読み込んでいます。';
-    const target = host, token = target.read().source?.token, next = prepared ?? await ownRender(ports.render(target));
+    const target = host, token = target.read().source?.token, next = prepared ?? await ownRender(ports.render(target, initialRenderOptions()));
     await next.ready;
     if (disposed || host !== target) { await releaseRender(next); return; }
     resident = next;
@@ -628,7 +630,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
         readContent = sourceContent;
         staged = await ownRender(ports.render({ authority: { ...target.authority, read: () => next },
           content: { model: record => readContent!.model(record), modelContent: record => readContent!.modelContent(record) },
-          setDisplayPreparation(callback) { stagedPrepare = callback; return () => { if (stagedPrepare === callback) stagedPrepare = undefined; }; } }));
+          setDisplayPreparation(callback) { stagedPrepare = callback; return () => { if (stagedPrepare === callback) stagedPrepare = undefined; }; } }, initialRenderOptions()));
         await staged.ready;
       });
       if (disposed || host !== target) throw Error('画面を閉じました。復元先は再度開いて確認してください。');
@@ -798,7 +800,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
           } catch { fallback?.dispose(); fallback = undefined; }
           sourceContent = preparedContent; const candidate = await untilOpen(ownRender(ports.render({ authority: { readOnly: true, read: () => next,  },
             content: { model: record => sourceContent!.model(record), modelContent: record => sourceContent!.modelContent(record) },
-            setDisplayPreparation(callback) { preparation = callback; return () => { if (preparation === callback) preparation = undefined; }; } }).then(async value => {
+            setDisplayPreparation(callback) { preparation = callback; return () => { if (preparation === callback) preparation = undefined; }; } }, initialRenderOptions()).then(async value => {
               if (disposed || firstRecovery !== target) { await releaseRender(value); throw Error('画面を閉じました。復元記録は保持しています。'); }
               return value;
             })));

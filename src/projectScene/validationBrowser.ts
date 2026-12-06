@@ -9,7 +9,7 @@ import { initializeBrowserMetadata, openBrowserMetadataStorage, browserMetadataD
 import { openValidationEntry, validationArea, measureValidation, type ValidationTiming } from './validationHost';
 import { listValidationProjects } from './validationCatalog';
 import { createValidationWorkspace, DisplayRetirementError, type MountedEditorFactory } from './validationWorkspace';
-import { decodeValidationModel, prepareValidationResidents, prepareReadonlyResidents } from './validationRender';
+import { decodeValidationModel, prepareValidationResidents, prepareReadonlyResidents, type SavedModelResidentPort } from './validationRender';
 import { sceneViewportFactory } from './viewport';
 import { projectDisplay } from './viewportModel';
 import type { ProjectDisplay } from './displayTypes';
@@ -37,6 +37,16 @@ export function createValidationBrowserDisposal(owners:{detach():void;workspace(
       if(errors.length)throw new AggregateError(errors,'画面の終了処理を完了できませんでした。保存済みの記録は保持しています。');
     })().then(resolve,reject);return work;
   };
+}
+/** Suppress initial startup model demand when UI starts with 3D hidden (compact layout or hidden document). */
+export function applyInitialStartupDemand(
+  resident: Pick<SavedModelResidentPort, 'demand'>,
+  initial: ProjectDisplay,
+  enabled: boolean,
+): void {
+  if (!enabled) return;
+  const startup = chooseStartupScene(initial.state);
+  if (startup.sceneId) resident.demand?.(projectDisplay(initial, startup.sceneId, null, null).models.filter(isSavedModel));
 }
 async function failedDisplay(resident:{dispose():void;idle?():Promise<void>},error:unknown):Promise<never>{
   const errors:unknown[]=[];try{resident.dispose();}catch(failure){errors.push(failure);}
@@ -107,7 +117,7 @@ export async function createValidationBrowserWorkspace(document: Document, compo
         return { factory: sceneViewportFactory(resident,composition.residency,undefined,composition.smoothDisplay), idle:()=>resident.idle(), dispose: () => resident.dispose() };
       } catch (error) { return failedDisplay(resident,error); }
     },
-    render: async host => {
+    render: async (host, renderOptions) => {
       // Keep unmeasured browsers on their current saved-texture check, including iOS Safari.
       const client = navigator as Navigator & { userAgentData?: { brands: readonly { brand: string }[] } };
       const returnJpeg = client.userAgentData?.brands.some(({ brand }) => brand === 'Chromium') ? rasterDecoders?.reviewTextureJpeg : undefined;
@@ -124,8 +134,7 @@ export async function createValidationBrowserWorkspace(document: Document, compo
           }
         };
         const initial=host.authority.read();
-        const startup=chooseStartupScene(initial.state);
-        if(raster&&composition.progressivePresentation&&startup.sceneId)resident.demand?.(projectDisplay(initial,startup.sceneId,null,null).models.filter(isSavedModel));
+        applyInitialStartupDemand(resident, initial, Boolean(raster && composition.progressivePresentation && renderOptions?.initialDisplayVisible !== false));
         const ready=resident.ready.then(()=>{for(const scene of Object.values(initial.state.scenes)){
           if(scene.lifecycle.kind!=='value'||scene.lifecycle.value.state!=='active')continue;
           const display=projectDisplay(initial,scene.id,null,null);for(const model of display.models)if(isSavedModel(model))resident.validate(model,display.savedMaterials?.[model.binding.assetId]);

@@ -283,6 +283,12 @@ inactive update→activateでは従来どおりseedを保持する。再表示�
 Pass 2 `scheduleDemand()` を含む）は、`proofOnly` 結果を `staged`/`templates` へ残さず退避した上で
 従来どおり実 `ImageBitmap` を 1 回だけ展開する。PC wide の `wanted` 単一モデル経路、occurrence GLB、
 および写真復帰経路の既存動作は変更しない。
+なお、初回復元（`firstRecovery`）・backup 復元準備（`restoreDisplay`）・初期 `render` の
+UI mount 前準備では、既存 `projectWorkspace` と同一の compact / 非表示判定
+（`MOBILE_WORKSPACE_LAYOUT_QUERY` / `COMPACT_WORKSPACE_LAYOUT_QUERY` / `document.hidden`）から
+算出した `initialDisplayVisible` を渡し、初期表示が非表示（`false`）の場合に限り
+startup `resident.demand(...)` を抑止する。PC wide（`initialDisplayVisible !== false`）の
+初回先行展開、全件 canonical 検査、`ready`、非表示解放、保存・復旧条件は従来どおり保持する。
 
 非表示時の一覧の位置調整・親変更・座標追加は、Scene内のmetadata上の候補を示し、操作開始で
 3Dを表示して準備する。実際の`WorkspaceSurface`は既存の可視・ready・同じSourceToken／Scene／

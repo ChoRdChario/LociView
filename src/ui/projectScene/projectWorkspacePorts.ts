@@ -204,6 +204,13 @@ export interface ProjectWorkspacePorts {
   /** Same mounted output owner/token only. Saved Caption reading, never mutation authority. */
   readDuringOutput?(): boolean;
 }
+export const MOBILE_WORKSPACE_LAYOUT_QUERY = '(pointer: coarse) and (max-width: 760px), (pointer: coarse) and (max-width: 950px) and (max-height: 480px)';
+export const COMPACT_WORKSPACE_LAYOUT_QUERY = '(max-width: 760px)';
+export const isCompactWorkspaceLayout = (document: Document): boolean =>
+  !!document.defaultView?.matchMedia?.(MOBILE_WORKSPACE_LAYOUT_QUERY).matches ||
+  !!document.defaultView?.matchMedia?.(COMPACT_WORKSPACE_LAYOUT_QUERY).matches;
+export const isInitialWorkspaceStageVisible = (document: Document): boolean =>
+  !isCompactWorkspaceLayout(document) && document.hidden !== true;
 export const surfaceAnchor = (proposal: WorkspacePinProposal): Anchor => ({ kind: 'asset',
   assetId: proposal.target.assetId, assetFrameId: proposal.target.assetFrameId, positionAsset: proposal.position,
   authoredAnchorCompatibilityId: proposal.target.compatibilityId, authoredAssetRevisionId: proposal.target.revisionId,
