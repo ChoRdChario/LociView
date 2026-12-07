@@ -8,7 +8,7 @@ import type { PhotoDecoder } from '../projectFiles/photo';
 import type { MediaDecoders } from '../projectFiles/media';
 import type { WorkspaceFS } from '../platform/fs';
 import { ProjectMutationCoordinator, type ProjectMutationSession } from '../platform/projectLock';
-import { technicalId, newId, metadataPath, json } from '../projectMetadata/persistence';
+import { technicalId, newId, metadataPath, json, withMetadataRead } from '../projectMetadata/persistence';
 import { TransactionJournal } from '../projectMetadata/journal';
 import type { MetadataStorageFactory } from '../projectMetadata/repository';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
@@ -527,8 +527,11 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
       try { showReading(validatedResumeReading(last, run)); } catch { /* Optional display formatting has no authority. */ }
     }
     await reloadReceive(last);
-    let localInitial = !!options.initial || await hasNativeConversion(fs, false) || await hasLociMyuConversion(fs, false) || await hasFrozenV1Conversion(fs, false) || !!await fs.readStream(metadataPath(fs, 'validation-initial.json')) ||
-      (await new TransactionJournal(fs, limits).entries()).some(e => e.start.purpose === 'initialize');
+    // Restored ready generations never carry originating-device conversion or initial-import artifacts.
+    let localInitial = connection.generationId !== null && last.state === 'ready' && !!last.source && !options.initial && !connection.restorePending ? false :
+      await withMetadataRead(fs, undefined, async ({ fs: readFs }) =>
+        !!options.initial || await hasNativeConversion(readFs, false) || await hasLociMyuConversion(readFs, false) || await hasFrozenV1Conversion(readFs, false) ||
+        !!await readFs.readStream(metadataPath(readFs, 'validation-initial.json')) || (await new TransactionJournal(readFs, limits).entries()).some(e => e.start.purpose === 'initialize'));
     let prepareDisplay: ((next: ProjectDisplay) => Promise<void>) | undefined;
     let images: Record<string, MediaImage> = {};
     const projectFrom = async (read: MetadataSessionRead, sourceContent = content, cache = images) => {

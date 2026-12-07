@@ -5,7 +5,7 @@ import { checkPackageEntryTable, readManifestControl, PackageControlError, type 
 import { ZipCrc32, rejectNestedZip, checkAbort } from './zipChecks';
 
 const fail = (code: string): never => { throw new PackageControlError(code); };
-const chunkBytes = 65_536;
+const chunkBytes = 65_536, nativeBlockBytes = 1_048_576;
 interface ZipEntry { readonly path: string; readonly byteLength: number; readonly crc32: number; readonly offset: number }
 const view = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.byteLength);
 function name(bytes: Uint8Array): string {
@@ -19,37 +19,79 @@ class Ranges {
   constructor(readonly file: Blob, readonly signal?: AbortSignal, private readonly owner?: () => void,
     readonly track?: (read: Promise<unknown>) => void) {}
   assertLive() { this.owner?.(); checkAbort(this.signal); }
+  private chargeHeader(count: number) {
+    if ((this.headerBytes += count) > L.containerMetadataBytes) return fail('zip-header-budget');
+  }
+  private chargeReads(count: number) {
+    if ((this.reads += count) > L.packageChunks) return fail('zip-read-budget');
+  }
   async read(at: number, count: number, header = false): Promise<Uint8Array> {
     this.assertLive();
     if (![at, count].every(n => Number.isSafeInteger(n) && n >= 0) || count > chunkBytes || at > this.file.size - count) return fail('zip-range');
-    if (++this.reads > L.packageChunks) return fail('zip-read-budget');
-    if (header && (this.headerBytes += count) > L.containerMetadataBytes) return fail('zip-header-budget');
+    this.chargeReads(1);
+    if (header) this.chargeHeader(count);
     const bytes = new Uint8Array(await this.file.slice(at, at + count).arrayBuffer()); this.assertLive();
     if (bytes.length !== count) return fail('zip-short-read');
     return bytes;
   }
-  /** Native I/O blocks only; every original logical piece is still inspected. */
-  async payload(entry: ZipEntry, consume: (bytes: Uint8Array, first: boolean) => void): Promise<void> {
-    const nativeBlockBytes = entry.path === 'manifest.json' || entry.path === 'manifest.sha256' ? chunkBytes : 1_048_576;
-    let reads = 0;
-    for (let at = 0; at < entry.byteLength; at += nativeBlockBytes) {
+  async readRange(at: number, total: number, header = false): Promise<Uint8Array> {
+    this.assertLive();
+    if (![at, total].every(n => Number.isSafeInteger(n) && n >= 0) || total > L.containerMetadataBytes || at > this.file.size - total) return fail('zip-range');
+    if (total <= chunkBytes) return this.read(at, total, header);
+    const out = new Uint8Array(total);
+    for (let pos = 0; pos < total; pos += chunkBytes) out.set(await this.read(at + pos, Math.min(chunkBytes, total - pos), header), pos);
+    return out;
+  }
+  private async scanSlice(block: Uint8Array, baseOffset: number, consume: (bytes: Uint8Array, at: number) => void) {
+    let started = performance.now();
+    for (let offset = 0; offset < block.length; offset += chunkBytes) {
+      checkAbort(this.signal);
+      consume(block.subarray(offset, Math.min(offset + chunkBytes, block.length)), baseOffset + offset);
+      if (offset + chunkBytes < block.length && performance.now() - started >= 8) {
+        this.assertLive(); await yieldTask(); this.assertLive(); started = performance.now();
+      }
+    }
+  }
+  /** Keep all header/control physical reads <= 64 KiB; coalesce only small non-control entries (<= 64 KiB total). */
+  async inspectEntry(entry: ZipEntry, checkLocal: (local: Uint8Array) => void, checkDescriptor: (descriptor: Uint8Array) => void,
+    consume: (bytes: Uint8Array, first: boolean, offset: number) => void, onHeader: (bytes: Uint8Array) => void, onDescriptor: (bytes: Uint8Array) => void): Promise<void> {
+    const localLen = 30 + entry.path.length, localAt = entry.offset - localLen, descriptorAt = entry.offset + entry.byteLength;
+    const totalBytes = localLen + entry.byteLength + 16;
+    const isControl = entry.path === 'manifest.json' || entry.path === 'manifest.sha256' ||
+      entry.path === 'protected-inventory.json' || entry.path === 'exchange-bases.json' ||
+      entry.path.startsWith('base-evidence/');
+    const logicalPayloadReads = Math.ceil(entry.byteLength / chunkBytes);
+    if (logicalPayloadReads > L.streamChunks) return fail('zip-stream-budget');
+    if (!isControl && totalBytes <= chunkBytes) {
       this.assertLive();
-      const count = Math.min(nativeBlockBytes, entry.byteLength - at), logicalReads = Math.ceil(count / chunkBytes);
-      if (reads + logicalReads > L.streamChunks) return fail('zip-stream-budget');
-      if (this.reads + logicalReads > L.packageChunks) return fail('zip-read-budget');
-      if (entry.offset + at > this.file.size - count) return fail('zip-range');
-      reads += logicalReads; this.reads += logicalReads;
+      if (localAt < 0 || localAt > this.file.size - totalBytes) return fail('zip-range');
+      this.chargeHeader(localLen + 16);
+      this.chargeReads(1);
+      const block = new Uint8Array(await this.file.slice(localAt, localAt + totalBytes).arrayBuffer());
+      this.assertLive(); if (block.length !== totalBytes) return fail('zip-short-read');
+      const localBytes = block.subarray(0, localLen), payloadBytes = block.subarray(localLen, localLen + entry.byteLength),
+        descriptorBytes = block.subarray(localLen + entry.byteLength, totalBytes);
+      checkLocal(localBytes); checkDescriptor(descriptorBytes);
+      onHeader(localBytes);
+      await this.scanSlice(payloadBytes, 0, (slice, at) => consume(slice, at === 0, at));
+      onDescriptor(descriptorBytes);
+      return;
+    }
+    const localBytes = await this.readRange(localAt, localLen, true);
+    checkLocal(localBytes); onHeader(localBytes);
+    const blockLimit = isControl ? chunkBytes : nativeBlockBytes;
+    for (let at = 0; at < entry.byteLength; at += blockLimit) {
+      this.assertLive();
+      const count = Math.min(blockLimit, entry.byteLength - at), logicalReads = Math.ceil(count / chunkBytes);
+      if (at + count > this.file.size - entry.offset) return fail('zip-range');
+      this.chargeReads(logicalReads);
       const block = new Uint8Array(await this.file.slice(entry.offset + at, entry.offset + at + count).arrayBuffer());
       this.assertLive(); if (block.length !== count) return fail('zip-short-read');
-      let started = performance.now();
-      for (let offset = 0; offset < count; offset += chunkBytes) {
-        checkAbort(this.signal); consume(block.subarray(offset, Math.min(offset + chunkBytes, count)), at === 0 && offset === 0);
-        if (offset + chunkBytes < count && performance.now() - started >= 8) {
-          this.assertLive(); await yieldTask(); this.assertLive(); started = performance.now();
-        }
-      }
+      await this.scanSlice(block, at, (slice, pos) => consume(slice, pos === 0, pos));
       if (at + count < entry.byteLength) await new Promise<void>(resolve => setTimeout(resolve, 0));
     }
+    const descriptorBytes = await this.read(descriptorAt, 16, true);
+    checkDescriptor(descriptorBytes); onDescriptor(descriptorBytes);
   }
   async bytes(entry: ZipEntry, max: number, signal?: AbortSignal): Promise<Uint8Array> {
     if (!Number.isSafeInteger(max) || max < 0 || entry.byteLength > max || max > L.sourceBytes) return fail('zip-buffer-budget');
@@ -110,59 +152,69 @@ export class PackageArchive {
     checkAbort(signal);
     if (!(input instanceof Blob) || input.size < 22 || input.size > L.archiveBytes) return fail('zip-size');
     const file = input.slice(0, input.size), ranges = new Ranges(file, signal);
-    const end = view(await ranges.read(file.size - 22, 22, true));
+    const endBytes = await ranges.read(file.size - 22, 22, true), end = view(endBytes);
     if (end.getUint32(0, true) !== 0x06054b50 || end.getUint16(4, true) || end.getUint16(6, true) || end.getUint16(20, true)) return fail('zip-eocd');
     const count = end.getUint16(8, true), centralSize = end.getUint32(12, true), centralAt = end.getUint32(16, true);
     if (count < 2 || count > L.entryCount || count !== end.getUint16(10, true) || centralSize > L.containerMetadataBytes ||
       centralAt + centralSize !== file.size - 22) return fail('zip-central-range');
-    const entries: ZipEntry[] = [], names = new Set<string>(); let at = centralAt, localAt = 0;
+    const centralBytes = await ranges.readRange(centralAt, centralSize, true);
+    const entries: ZipEntry[] = [], names = new Set<string>(); let at = 0, localAt = 0;
     for (let i = 0; i < count; i++) {
-      const central = view(await ranges.read(at, 46, true)), length = central.getUint16(28, true);
+      if (at + 46 > centralSize) return fail('zip-central-range');
+      const central = view(centralBytes.subarray(at, at + 46)), length = central.getUint16(28, true);
       if (central.getUint32(0, true) !== 0x02014b50 || central.getUint16(4, true) !== 20 || central.getUint16(6, true) !== 20 ||
         central.getUint16(8, true) !== 0x0808 || central.getUint16(10, true) || central.getUint16(12, true) || central.getUint16(14, true) !== 33 ||
         !length || length > 128 || central.getUint16(30, true) || central.getUint16(32, true) || central.getUint16(34, true) ||
         central.getUint16(36, true) || central.getUint32(38, true) || central.getUint32(42, true) !== localAt) return fail('zip-central');
       const size = central.getUint32(24, true), crc32 = central.getUint32(16, true);
       if (size !== central.getUint32(20, true) || size > L.payloadBytes) return fail('zip-entry-size');
-      const path = name(await ranges.read(at + 46, length, true));
+      if (at + 46 + length > centralSize) return fail('zip-central-range');
+      const path = name(centralBytes.subarray(at + 46, at + 46 + length));
       if (names.has(path)) return fail('zip-duplicate'); names.add(path);
-      const local = view(await ranges.read(localAt, 30, true));
+      const offset = localAt + 30 + length, descriptorAt = offset + size;
+      if (descriptorAt + 16 > centralAt) return fail('zip-overlap');
+      entries.push(Object.freeze({ path, byteLength: size, crc32, offset }));
+      localAt = descriptorAt + 16; at += 46 + length;
+    }
+    if (localAt !== centralAt || at !== centralSize) return fail('zip-gap');
+    if (entries[0]!.path !== 'manifest.json' || entries[1]!.path !== 'manifest.sha256') return fail('zip-control-order');
+    if (entries[0]!.byteLength > L.controlBytes || entries[1]!.byteLength > 64) return fail('zip-buffer-budget');
+    const observed: Entry[] = [], archiveHash = new NativeSha256();
+    const checkLocal = (entry: ZipEntry) => (localBytes: Uint8Array) => {
+      const local = view(localBytes), length = entry.path.length;
       if (local.getUint32(0, true) !== 0x04034b50 || local.getUint16(4, true) !== 20 || local.getUint16(6, true) !== 0x0808 ||
         local.getUint16(8, true) || local.getUint16(10, true) || local.getUint16(12, true) !== 33 || local.getUint32(14, true) ||
         local.getUint32(18, true) || local.getUint32(22, true) || local.getUint16(26, true) !== length || local.getUint16(28, true) ||
-        name(await ranges.read(localAt + 30, length, true)) !== path) return fail('zip-local');
-      const offset = localAt + 30 + length, descriptorAt = offset + size;
-      if (descriptorAt + 16 > centralAt) return fail('zip-overlap');
-      const descriptor = view(await ranges.read(descriptorAt, 16, true));
-      if (descriptor.getUint32(0, true) !== 0x08074b50 || descriptor.getUint32(4, true) !== crc32 ||
-        descriptor.getUint32(8, true) !== size || descriptor.getUint32(12, true) !== size) return fail('zip-descriptor');
-      entries.push(Object.freeze({ path, byteLength: size, crc32, offset }));
-      localAt = descriptorAt + 16; at += 46 + length;
-      if (at > centralAt + centralSize) return fail('zip-central-range');
-    }
-    if (localAt !== centralAt || at !== centralAt + centralSize) return fail('zip-gap');
-    if (entries[0]!.path !== 'manifest.json' || entries[1]!.path !== 'manifest.sha256') return fail('zip-control-order');
-    const manifest = await ranges.bytes(entries[0]!, L.controlBytes), checksum = await ranges.bytes(entries[1]!, 64);
+        name(localBytes.subarray(30, 30 + length)) !== entry.path) fail('zip-local');
+    };
+    const checkDescriptor = (entry: ZipEntry) => (descriptorBytes: Uint8Array) => {
+      const descriptor = view(descriptorBytes);
+      if (descriptor.getUint32(0, true) !== 0x08074b50 || descriptor.getUint32(4, true) !== entry.crc32 ||
+        descriptor.getUint32(8, true) !== entry.byteLength || descriptor.getUint32(12, true) !== entry.byteLength) fail('zip-descriptor');
+    };
+    const inspectOne = async (entry: ZipEntry, target?: Uint8Array) => {
+      const crc = new ZipCrc32(), hash = new NativeSha256();
+      await ranges.inspectEntry(entry, checkLocal(entry), checkDescriptor(entry), (bytes, first, offset) => {
+        if (first && entry.path.startsWith('blobs/')) rejectNestedZip(bytes);
+        if (target) target.set(bytes, offset);
+        crc.update(bytes); hash.update(bytes); archiveHash.update(bytes);
+      }, bytes => archiveHash.update(bytes), bytes => archiveHash.update(bytes));
+      if (crc.digest() !== entry.crc32) return fail('zip-crc');
+      observed.push({ path: entry.path, byteLength: entry.byteLength, sha256: hash.digestHex() });
+    };
+    const manifest = new Uint8Array(entries[0]!.byteLength), checksum = new Uint8Array(entries[1]!.byteLength);
+    await inspectOne(entries[0]!, manifest);
+    await inspectOne(entries[1]!, checksum);
     const control = readManifestControl(manifest, checksum);
     if (control.entries.length !== entries.length || control.archiveByteLength !== file.size) return fail('entry-table');
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i]!, expected = control.entries[i]!;
       if (entry.path !== expected.path || entry.byteLength !== expected.byteLength) return fail('entry-table');
     }
-    const observed: Entry[] = [], archiveHash = new NativeSha256();
-    for (const entry of entries) {
-      const crc = new ZipCrc32(), hash = new NativeSha256();
-      archiveHash.update(await ranges.read(entry.offset - 30 - entry.path.length, 30 + entry.path.length, true));
-      await ranges.payload(entry, (bytes, first) => {
-        if (first && entry.path.startsWith('blobs/')) rejectNestedZip(bytes);
-        crc.update(bytes); hash.update(bytes); archiveHash.update(bytes);
-      });
-      if (crc.digest() !== entry.crc32) return fail('zip-crc');
-      archiveHash.update(await ranges.read(entry.offset + entry.byteLength, 16, true));
-      observed.push({ path: entry.path, byteLength: entry.byteLength, sha256: hash.digestHex() });
-    }
+    for (let i = 2; i < entries.length; i++) await inspectOne(entries[i]!);
     checkPackageEntryTable(control, observed, file.size);
-    for (let at = centralAt; at < file.size; at += chunkBytes) archiveHash.update(await ranges.read(at, Math.min(chunkBytes, file.size - at), true));
+    archiveHash.update(centralBytes);
+    archiveHash.update(endBytes);
     checkAbort(signal);
     return new PackageArchive(ranges, Object.freeze(entries), control, file.size, archiveHash.digestHex());
   }

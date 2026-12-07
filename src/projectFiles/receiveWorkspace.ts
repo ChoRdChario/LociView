@@ -3,7 +3,7 @@ import type { MetadataProjectSession } from '../projectMetadata/session';
 import type { MetadataLimits } from '../projectMetadata/format';
 import { WorkspaceReceiveJob } from '../projectPackage/receiveJob';
 import { FileReadError, fileError } from './validation';
-import { json } from '../projectMetadata/persistence';
+import { json, withMetadataRead } from '../projectMetadata/persistence';
 import { OriginBlobStore } from '../projectMetadata/blobStore';
 import { PACKAGE_LIMITS as L } from '../projectPackage/contract';
 import { PackageArchive } from '../projectPackage/zipArchive';
@@ -115,29 +115,48 @@ export class WorkspaceReceiver {
     if ((options.completedReviewChildren?.size ?? 0) > L.entryCount) return fileError('受信記録が検査の上限を超えています。');
     // One display reload only. No command or recovery consumes this observation.
     const completed = new Map([...options.completedReviewChildren ?? []].map(([id, binding]) => [id, structuredClone(binding)]));
-    const result: WorkspaceReceiveState[] = [];
     // The journal is also an authority: a deleted input directory must not hide its import.
-    await withReceiveJobDiscovery(this.fs, this.store, this.limits, async (rows, entries) => {
-    for (const row of rows) {
-      const { key } = row;
-      const { id } = key;
-      try {
-        const observed = key.kind === 'clean' ? completed.get(id) : undefined;
-        if (observed) {
-          const binding = await reviewEditChildBinding(this.fs, id, this.limits).catch(() => undefined);
-          if (binding && json(binding) === json(observed)) continue;
+    const observedRows = await withMetadataRead(this.fs, undefined, async ({ fs }) => {
+      const rowsOut: ({ kind: 'resolved'; value: WorkspaceReceiveState } | { kind: 'checkStale'; id: string; receiverHeads: readonly string[] })[] = [];
+      await withReceiveJobDiscovery(fs, this.store, this.limits, async (rows, entries) => {
+        for (const row of rows) {
+          const { key } = row;
+          const { id } = key;
+          try {
+            const observed = key.kind === 'clean' ? completed.get(id) : undefined;
+            if (observed) {
+              const binding = await reviewEditChildBinding(fs, id, this.limits).catch(() => undefined);
+              if (binding && json(binding) === json(observed)) continue;
+            }
+            const observedJob = await row.read();
+            if (observedJob.state !== 'started') { rowsOut.push({ kind: 'resolved', value: { id, state: observedJob.state } }); continue; }
+            const { job, kinds } = observedJob;
+            const cancelled = kinds.includes('cancelled');
+            if (cancelled && entries.some(e => e.start.transactionId === id)) throw Error('取りやめた受信の履歴を確認してください。');
+            if (cancelled) { rowsOut.push({ kind: 'resolved', value: { id, state: 'cancelled' } }); continue; }
+            if (kinds.some(kind => ['baseRecorded', 'contributionPublished', 'contributionAlreadyPresent', 'cleanPublished'].includes(kind))) {
+              rowsOut.push({ kind: 'resolved', value: { id, state: 'completed' } }); continue;
+            }
+            if (job.start && 'receiver' in job.start && !kinds.length && !entries.some(e => e.start.transactionId === id)) {
+              rowsOut.push({ kind: 'checkStale', id, receiverHeads: [...job.start.receiver.heads] });
+              continue;
+            }
+            rowsOut.push({ kind: 'resolved', value: { id, state: 'incomplete' } });
+          } catch { rowsOut.push({ kind: 'resolved', value: { id, state: 'repair-required' } }); }
         }
-        const observedJob = await row.read();
-        if (observedJob.state !== 'started') { result.push({ id, state: observedJob.state }); continue; }
-        const { job, kinds } = observedJob;
-        const stale = job.start && 'receiver' in job.start && !kinds.length && !entries.some(e => e.start.transactionId === id) &&
-          json((await this.session.read()).source?.heads) !== json(job.start.receiver.heads);
-        const cancelled = kinds.includes('cancelled');
-        if (cancelled && entries.some(e => e.start.transactionId === id)) throw Error('取りやめた受信の履歴を確認してください。');
-        result.push({ id, state: cancelled ? 'cancelled' : kinds.some(kind => ['baseRecorded', 'contributionPublished', 'contributionAlreadyPresent', 'cleanPublished'].includes(kind)) ? 'completed' : stale ? 'stale' : 'incomplete' });
-      } catch { result.push({ id, state: 'repair-required' }); }
-    }
+      });
+      return rowsOut;
     });
+    let sessionHeads: { heads: readonly string[] | undefined } | undefined;
+    const result: WorkspaceReceiveState[] = [];
+    for (const row of observedRows) {
+      if (row.kind === 'resolved') { result.push(row.value); continue; }
+      try {
+        sessionHeads ??= { heads: (await this.session.read()).source?.heads };
+        const stale = json(sessionHeads.heads) !== json(row.receiverHeads);
+        result.push({ id: row.id, state: stale ? 'stale' : 'incomplete' });
+      } catch { result.push({ id: row.id, state: 'repair-required' }); }
+    }
     return result;
   }
 }

@@ -191,3 +191,20 @@ export async function underWriteLease<T>(fs: ProjectWorkspaceFS, action: (lease:
   queues.set(authority, run);
   try { return await run; } finally { if (queues.get(authority) === run) queues.delete(authority); }
 }
+
+/** Run independent async work across at most `limit` workers; stop dispatching and drain started workers on first failure. */
+export async function runBoundedWorkers<T>(items: readonly T[], limit: number, work: (item: T, index: number) => Promise<void>): Promise<void> {
+  if (!items.length) return;
+  let next = 0, failed = false, failure: unknown;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!failed) {
+      const index = next++;
+      if (index >= items.length) return;
+      try { await work(items[index]!, index); }
+      catch (error) { if (!failed) { failed = true; failure = error; } return; }
+    }
+  });
+  await Promise.all(workers);
+  if (failed) throw failure;
+}

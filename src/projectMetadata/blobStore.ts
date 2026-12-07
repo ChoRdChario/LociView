@@ -120,13 +120,9 @@ export class OriginBlobStore {
     } catch { return { presence: 'suspect' }; }
   }
   private async readStored(input: JsonObject | StoredBlobRef) {
-    const ref = this.ref(input);
-    if (await this.inspect(ref) !== 'verified-present') throw new BlobStoreError('unverified');
-    const r = await this.receipt(this.readFS, ref);
-    if (!r) throw new BlobStoreError('unverified');
-    const file = await this.readFS.readStream(objectPath(r.objectId));
-    if (!file || file.size !== ref.byteLength) throw new BlobStoreError('corrupt');
-    return { ref, file };
+    const ref = this.ref(input), observation = await this.observe(ref);
+    if (observation.presence !== 'verified-present') throw new BlobStoreError('unverified');
+    return { ref, file: observation.file };
   }
   /** Verified stream without diagnostic writes or lock acquisition, including on corruption. */
   private blobView(file: WorkspaceReadableFile, ref: StoredBlobRef,

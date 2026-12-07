@@ -44,6 +44,13 @@ export async function prepareProjectMedia(bytes:Uint8Array,limits:FileValidation
   return{...await inspectProjectMedia(bytes,limits,png,jpeg,photo,decoders,signal),portable:undefined};
 }
 const mediaAbort=()=>new DOMException('選択を取り消しました。','AbortError');
+let timedDecodeQueue: Promise<void> = Promise.resolve();
+/** Guarantee at most one timed-media element decode is active at a time, releasing on error too. */
+function runSerialTimedDecode<T>(decode: () => Promise<T>): Promise<T> {
+  const next = timedDecodeQueue.then(decode);
+  timedDecodeQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
 async function boundedHeic(decode:HeicDecoder,bytes:Uint8Array,signal?:AbortSignal){
   if(signal?.aborted)throw mediaAbort();let ended=false,timer:ReturnType<typeof setTimeout>|undefined,onAbort:(()=>void)|undefined;
   const pending=Promise.resolve().then(()=>{if(signal?.aborted)throw mediaAbort();return decode(bytes);}).then(bitmap=>{if(ended){bitmap.close();throw signal?.aborted?mediaAbort():Error(heicGuidance);}return bitmap;});
@@ -62,7 +69,7 @@ export async function inspectProjectMedia(bytes:Uint8Array,limits:FileValidation
   // Damaged familiar images retain their existing strict diagnostics.
   const text=(n:number)=>String.fromCharCode(...bytes.subarray(0,n));
   if(bytes[0]===137&&text(4)==='\x89PNG'||bytes[0]===255&&bytes[1]===216||text(4)==='RIFF'||text(4)==='GIF8')return{mediaKind:'image' as const,mediaType:await inspectProjectImage(bytes,limits,png,jpeg,photo)};
-  const shape=timedMediaStructure(bytes,limits),decoded=await(decoders.timed??browserTimedMediaDecoder)(bytes.slice(),shape);
+  const shape=timedMediaStructure(bytes,limits),decoded=await runSerialTimedDecode(()=>(decoders.timed??browserTimedMediaDecoder)(bytes.slice(),shape));
   if(!Number.isFinite(decoded.duration)||decoded.duration<=0||decoded.duration>shape.duration+1||shape.mediaKind==='video'&&(decoded.width!==shape.width||decoded.height!==shape.height))return fileError('動画・音声の内容と情報が一致しません。');
   return{mediaKind:shape.mediaKind,mediaType:shape.mediaType};
 }

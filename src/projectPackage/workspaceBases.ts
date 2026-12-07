@@ -3,7 +3,7 @@ import { checkRequiredCapabilities, PORTABLE_MEDIA_CAPABILITY, SCENE_PLACEMENT_C
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import type { ProjectWorkspaceFS } from '../platform/fs';
 import { fail, type MetadataLimits, type MetadataProof } from '../projectMetadata/format';
-import { digest, json, readReceipt, withMetadataRead, writeReceipt } from '../projectMetadata/persistence';
+import { digest, json, readReceipt, runBoundedWorkers, withMetadataRead, writeReceipt } from '../projectMetadata/persistence';
 import { checkRemoteHeads } from '../projectMetadata/remote';
 import { TransactionJournal, type JournalEntry } from '../projectMetadata/journal';
 import { ProjectMetadataSource } from '../projectMetadata/source';
@@ -83,7 +83,9 @@ export class WorkspaceBaseStore {
     return withMetadataRead(this.fs, undefined, async ({ fs }) => {
       const facts = new Map<string, { changes: number; named: boolean; portable: boolean; scenePlacement: boolean; deltaNamed: boolean }>();
       const rows = await new WorkspaceBaseStore(fs, limits, proof).readDirect(async (row, source, closure) => {
-        for (const ref of closure.semanticRefs) if (await store.inspect(ref) !== 'verified-present') fail('contribution-base-payload-unavailable');
+        await runBoundedWorkers(closure.semanticRefs, 4, async ref => {
+          if (await store.inspect(ref) !== 'verified-present') fail('contribution-base-payload-unavailable');
+        });
         const hashes = new Set(source.read().history.changes.map(c => c.id));
         facts.set(row.workspacePackageId, { changes: source.originalChanges().length, named: source.includesDeclaredEditorNames,
           portable: source.requiredCapabilities.includes(PORTABLE_MEDIA_CAPABILITY),

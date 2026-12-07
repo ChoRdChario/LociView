@@ -91,10 +91,31 @@ export class BackupSourceCapture {
     const streamLimits = { maxBlobBytes: L.blobBytes, maxChunkBytes: 65_536, maxChunks: L.streamChunks };
     const cancellation = signal ?? new AbortController().signal; let reads = 0;
     const charge = () => { if (++reads > L.packageChunks) fail('backup-stream-budget'); };
+    if (bodyCheck === 'manual-output-preflight') {
+      const entries = description.blobs;
+      if (entries.length) {
+        let next = 0, failed = false, failure: unknown;
+        const workers = Array.from({ length: Math.min(4, entries.length) }, async () => {
+          while (!failed) {
+            const index = next++;
+            if (index >= entries.length) return;
+            const entry = entries[index]!;
+            try {
+              checkAbort(signal);
+              const file = await store.openReadOnly(refs.get(entry.sha256)!, { ...streamLimits, maxChunkBytes: L.chunkBytes });
+              checkAbort(signal);
+              if (file.size !== entry.byteLength) fail('backup-body-size');
+            } catch (error) { if (!failed) { failed = true; failure = error; } return; }
+          }
+        });
+        await Promise.all(workers);
+        if (failed) throw failure;
+      }
+      checkAbort(signal); return new BackupSourceCapture(bytes, table, evidence, source, publication, description);
+    }
     for (const entry of description.blobs) {
       checkAbort(signal); const file = await store.openReadOnly(refs.get(entry.sha256)!, { ...streamLimits, maxChunkBytes: L.chunkBytes }); checkAbort(signal);
       if (file.size !== entry.byteLength) fail('backup-body-size');
-      if (bodyCheck === 'manual-output-preflight') continue;
       let verified = false;
       const reader = checkedBlobStream(workspaceInputChunks(file.stream(), cancellation, charge), streamLimits, () => { verified = true; },
         { digest: entry.sha256, byteLength: entry.byteLength }, signal).getReader();

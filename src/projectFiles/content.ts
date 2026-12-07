@@ -1,6 +1,6 @@
 import { validationDeclaredBodyBytes } from './bodyBudget';
 import type { ProjectProviderRead } from '../scene/projectProvider';
-import type { PhotoDecoder } from './photo';
+import { projectImageMime, type PhotoDecoder } from './photo';
 import { inspectProjectMedia, projectMediaKind, mediaDisplayDimensions, type MediaDecoders } from './media';
 import { portableDisplay, recordBlobRefs } from '../domain/portableMedia';
 import { inspectPortableHeic } from './portableHeic';
@@ -15,7 +15,7 @@ import { PersistentContentVerifier, type ContentEvidenceTiming } from '../projec
 import { blobInventory } from '../projectMetadata/blobInventory';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import type { MetadataMediaPort } from '../projectMetadata/session';
-import { digest, newId, textPreparationFS, type MetadataReadPorts } from '../projectMetadata/persistence';
+import { digest, newId, runBoundedWorkers, textPreparationFS, type MetadataReadPorts } from '../projectMetadata/persistence';
 import type { StoredBlobRef } from '../projectMetadata/blobStore';
 import { inspectValidationGlb, inspectValidationJpegGlb, inspectFreshValidationGlb, type ValidatedGlb } from './glb';
 import { inspectOccurrenceGlb, inspectOccurrenceJpegGlb } from './glbOccurrences';
@@ -270,17 +270,33 @@ export class ValidationContent implements MetadataMediaPort {
       const refs = recordBlobRefs(record).filter(ref => requested.has(canonical(ref))); if (!refs.length) continue;
       for (const ref of refs) { const k = canonical(ref), records = byRef.get(k) ?? []; records.push(record); byRef.set(k, records); }
     }
-    const verified = new Set<string>();
+    const smallMediaLimit = 4_194_304;
+    const isSmallImageBlob = (b: JsonObject) => (Boolean(projectImageMime(b.mediaType)) || b.mediaType === 'image/heic') &&
+      typeof b.byteLength === 'number' && b.byteLength <= smallMediaLimit;
+    const verified = new Set<string>(), parallelRecords: JsonObject[] = [], serialRecords: JsonObject[] = [], parallelBlobs: JsonObject[] = [], serialBlobs: JsonObject[] = [];
     for (const blob of blobs) {
       const records = byRef.get(canonical(blob));
       if (records?.length) {
-        for (const record of records) { const key = canonical(record); if (!verified.has(key)) { await this.image(record); verified.add(key); } }
+        for (const record of records) {
+          const key = canonical(record);
+          if (!verified.has(key)) {
+            verified.add(key);
+            const display = portableDisplay(record);
+            if (isSmallImageBlob(record.blob as JsonObject) && (!display || isSmallImageBlob(display.blob as JsonObject)))
+              parallelRecords.push(record);
+            else serialRecords.push(record);
+          }
+        }
         if (!legacyRefs.has(canonical(blob))) continue;
       }
+      if (isSmallImageBlob(blob)) parallelBlobs.push(blob);
+      else serialBlobs.push(blob);
+    }
+    const verifyBlob = async (blob: JsonObject) => {
       const file=await this.store.open(blob);
       if(blob.mediaType===pointSourceMediaType&&file.blob){
         const snapshot=await file.blob(),prefix=new Uint8Array(await snapshot.slice(0,65536).arrayBuffer());
-        if(hasGsPlySignature(prefix)){const gs=await inspectGsPlyFile(snapshot,this.policy.gs);if(gs.digest!==blob.digest||gs.byteLength!==blob.byteLength)return fileError('GSの原本が一致しません。');continue;}
+        if(hasGsPlySignature(prefix)){const gs=await inspectGsPlyFile(snapshot,this.policy.gs);if(gs.digest!==blob.digest||gs.byteLength!==blob.byteLength)return fileError('GSの原本が一致しません。');return;}
       }
       const bytes = await readValidationBody(file, this.limits.maxFileBytes);
       if (projectMediaKind(blob.mediaType)) await this.inspectImage(bytes, blob);
@@ -288,10 +304,16 @@ export class ValidationContent implements MetadataMediaPort {
       else if (blob.mediaType === pointSourceMediaType) await (hasGsPlySignature(bytes) ? inspectGsPly(bytes, this.policy.gs) : classifyMeshSource(bytes)==='ply'?inspectMeshSource('ply',bytes,this.limits,this.decode,this.jpeg):inspectPointPly(bytes, this.limits));
       else if(['model/stl','text/plain','model/gltf+json'].includes(blob.mediaType as string)){const format=(Object.keys(meshSourceDeclarations) as MeshSourceFormat[]).find(f=>meshSourceDeclarations[f].mediaType===blob.mediaType)!;await inspectMeshSource(format,bytes,this.limits,this.decode,this.jpeg);}
       else return fileError('追加する本体形式が不正です。');
-    }
+    };
+    await runBoundedWorkers(parallelRecords, 4, async record => { await this.image(record); });
+    for (const record of serialRecords) await this.image(record);
+    await runBoundedWorkers(parallelBlobs, 4, verifyBlob);
+    for (const blob of serialBlobs) await verifyBlob(blob);
   }
   async inventory(blobs: readonly JsonObject[]): Promise<void> {
-    for (const blob of blobs) if (await this.store.inspect(blob) !== 'verified-present') return fileError('受信ファイルの本体を確認できません。');
+    await runBoundedWorkers(blobs, 4, async blob => {
+      if (await this.store.inspect(blob) !== 'verified-present') return fileError('受信ファイルの本体を確認できません。');
+    });
   }
   /** Project-owned fact witness. An unrelated origin's CAS body grants no media admission. */
   async retained(record: JsonObject, preparation?: MetadataReadPorts): Promise<boolean> {

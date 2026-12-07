@@ -213,4 +213,69 @@ describe('exact external-content composition; not SceneResources or profile adop
     const proof = result.checks.find(c => c.request.fact === 'surface-equivalence')!.request;
     expect((await verifierFor(r).verify(proof) as { outcome: string }).outcome).toBe('missing');
   });
+
+  it('bounds withReadonlyContent media verification to at most 4 concurrent workers with deterministic output and fatal-error draining', async () => {
+    const r = fixture(), { fixtureMedia } = await import('../src/harness/projectScene/mediaHistory');
+    const seed = structuredClone(fixtureMedia[1]!.record), attSeed = structuredClone(r.captionAttachmentsById[id('att')]);
+    const mediaRecords: Record<string, any> = {}, attachments: Record<string, any> = { ...r.captionAttachmentsById };
+    for (let i = 1; i <= 6; i++) {
+      const mId = id('med', i + 10);
+      const rec = structuredClone(seed);
+      rec.id = mId;
+      rec.payloadDigest = await immutableDigest('media-resource', rec);
+      mediaRecords[mId] = rec;
+      attachments[id('att', i + 10)] = { ...structuredClone(attSeed), id: id('att', i + 10), mediaResourceId: mId, orderKey: `Z${i}` };
+    }
+    r.mediaResourcesById = mediaRecords;
+    r.captionAttachmentsById = attachments;
+    const source = candidateFixture(r), base = verifierFor(r);
+    const sequential = await inspect(r, base, source);
+
+    let inFlight = 0, maxInFlight = 0, hold!: () => void;
+    const gate = new Promise<void>(resolve => { hold = resolve; });
+    const scoped: ProjectContentVerifier = {
+      scope: base.scope,
+      verify: base.verify,
+      withReadonlyContent: async action => action({
+        scope: base.scope,
+        verify: async q => {
+          if (q.fact !== 'media') return base.verify(q);
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          if (inFlight === 4) hold();
+          await gate;
+          try { return await base.verify(q); }
+          finally { inFlight--; }
+        },
+      }),
+    };
+    const concurrent = await inspect(r, scoped, source);
+    expect(maxInFlight).toBe(4);
+    expect(concurrent).toEqual(sequential);
+
+    // Fatal contentWork error during response charging drains all started workers and keeps deterministic failure.
+    const candidate = await inspectProjectCandidates(source, limits);
+    if (candidate.kind === 'rejected') throw Error();
+    let started = 0, settled = 0;
+    let releaseWork!: () => void;
+    const gate2 = new Promise<void>(resolve => { releaseWork = resolve; });
+    const tinyBudget: ProjectContentVerifier = {
+      scope: base.scope,
+      verify: base.verify,
+      withReadonlyContent: async action => action({
+        scope: base.scope,
+        verify: async q => {
+          if (q.fact !== 'media') return base.verify(q);
+          started++;
+          if (started === 4) releaseWork();
+          await gate2;
+          try { return await base.verify(q); }
+          finally { settled++; }
+        },
+      }),
+    };
+    const rejected = await inspectProjectContent(source, { ...limits, maxWork: sequential.workUsed - 1 }, tinyBudget);
+    expect(rejected.kind).toBe('rejected');
+    expect(settled).toBe(started);
+  });
 });

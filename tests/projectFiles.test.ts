@@ -25,7 +25,7 @@ import { MetadataProjectSession, type MetadataSessionRead } from '../src/project
 import { MetadataRepository } from '../src/projectMetadata/repository';
 import { withProtectedOutputJobDiscovery } from '../src/projectPackage/outputJobs';
 import { openWorkspaceGeneration } from '../src/projectMetadata/generationScope';
-import { digest, newId, json, readReceipt, underWriteLease, withMetadataRead, registerWriteFence } from '../src/projectMetadata/persistence';
+import { digest, newId, json, readReceipt, runBoundedWorkers, underWriteLease, withMetadataRead, registerWriteFence } from '../src/projectMetadata/persistence';
 import { validationMetadataLimits as metadata, validationGlbProfile, occurrenceGlbProfile, occurrenceGlbProfileText, jpegGlbProfile, occurrenceJpegGlbProfile, FileReadError, desktopStaticRasterLimits, projectFilePolicy, type FileValidationLimits } from '../src/projectFiles/validation';
 import { inspectValidationGlb, inspectValidationJpegGlb, validationGlbParts } from '../src/projectFiles/glb';
 import { inspectOccurrenceGlb, decodeOccurrenceGlb } from '../src/projectFiles/glbOccurrences';
@@ -14063,5 +14063,253 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       }
       await expect(underWriteLease(createdAtRoot.fs, async () => {})).rejects.toThrow('プロジェクトの作成先が変わりました。');
     }, 60_000);
+  });
+
+  describe('Cold reopen existing-contract optimizations (06e §12.2)', () => {
+    it('scopes WorkspaceReceiver.jobs() inside one withMetadataRead without nesting session.read(), preserves incomplete state, and rejects closing audit failure', async () => {
+      const f = await restoreFileFixture();
+      let selectedSession!: MetadataProjectSession;
+      const portsFor = (scope: { fs: ProjectWorkspaceFS; factory: MetadataStorageFactory }) => {
+        const session = validationProjectService(scope.fs, scope.factory, f.store, budget, decode).session;
+        selectedSession = session;
+        return { fs: scope.fs, factory: scope.factory, store: f.store, session };
+      };
+      const orig = owned(await BackupRestoreJob.openSelected(f.fs, metadata, f.databases, portsFor));
+      const job = await (await BackupRestoreJob.prepare(f.fs, orig.ports, f.backupFile, metadata, f.databases)).persist(orig.ports, f.databases);
+      const staging = owned(await job.openStaging(f.databases)), destPorts = portsFor(staging);
+      await destPorts.session.initializeBackup(job);
+      await job.select(orig.ports, destPorts, f.databases, portsFor);
+
+      const selected = owned(await BackupRestoreJob.openSelected(f.fs, metadata, f.databases, portsFor, { ordinarySession: true }));
+      const receiver = new WorkspaceReceiver(f.fs, selected.fs, selectedSession, metadata, f.locks);
+      const listSpy = vi.spyOn(f.fs, 'list');
+      const controlScans = () => listSpy.mock.calls.filter(([path]) => path.endsWith('v2/local-restore/')).length;
+      try {
+        listSpy.mockClear();
+        expect(await receiver.jobs()).toEqual([]);
+        // Entry + closing audit of one withMetadataRead (2 scans total, instead of 16 unscoped scans).
+        expect(controlScans()).toBe(2);
+      } finally { listSpy.mockRestore(); }
+
+      // Closing audit refusal must reject jobs() cleanly without returning a prior snapshot.
+      let scans = 0;
+      const origList = f.fs.list.bind(f.fs);
+      const closingTamper = vi.spyOn(f.fs, 'list').mockImplementation(async path => {
+        if (path.endsWith('v2/local-restore/') && ++scans === 2) throw Error('closing-audit-refused');
+        return origList(path);
+      });
+      try {
+        await expect(receiver.jobs()).rejects.toThrow('closing-audit-refused');
+      } finally { closingTamper.mockRestore(); }
+    }, 60_000);
+
+    it('skips redundant localInitial scans on ready restored cold reopen while keeping original conversion detection and conversionReportAvailable() === false', async () => {
+      const f = await receivedHostFixture();
+      const backup = await f.host.workspaceOutput.download(await f.host.workspaceOutput.generateBackup(f.host.read().source!.token));
+      await f.host.dispose();
+      const generations = new Map<string, MetadataStorageFactory>(), databases: RestoreDatabasePorts = {
+        listGenerations: async () => [...generations.keys()],
+        originalDatabasePresent: async () => true,
+        open: async (id, create) => {
+          if (id === null) return f.options.openStorage();
+          if (!generations.has(id) && create) generations.set(id, storageFactory());
+          const factory = generations.get(id); if (!factory) throw Error('missing generation');
+          return { factory, dispose: async () => {} };
+        },
+      };
+      const restoring = owned(await openValidationHost({ ...f.options, generations: () => databases }));
+      const area = restoring.workspaceFiles;
+      void area;
+      await restoring.backupRestore.prepare(backup);
+      await restoring.backupRestore.confirm(async () => {});
+      restoring.backupRestore.displayReady(restoring.read().source!.token);
+      await restoring.dispose();
+
+      const readStreamSpy = vi.spyOn(f.options.base, 'readStream');
+      try {
+        readStreamSpy.mockClear();
+        const reopened = owned(await openTypedValidationEntry({ ...f.options, generations: () => databases }));
+        if ('kind' in reopened) throw Error(`unexpected ${reopened.kind}`);
+        const initialProbeCalls = readStreamSpy.mock.calls.filter(([path]) =>
+          path.includes('validation-initial.json') || path.includes('conversion') || path.includes('locimyu') || path.includes('frozen-v1'));
+        expect(initialProbeCalls).toEqual([]);
+        expect(reopened.workspaceFiles.initialImport).toBe(false);
+        readStreamSpy.mockClear();
+        expect(await reopened.conversionReportAvailable()).toBe(false);
+        expect(readStreamSpy).not.toHaveBeenCalled();
+      } finally { readStreamSpy.mockRestore(); }
+    }, 60_000);
+
+    it('bounds runBoundedWorkers and validateFrozenProtection to <= 4 workers, keeps verifyDestination bodies sequential, and stops/releases on failure', async () => {
+      // 1. Direct unit check of runBoundedWorkers: concurrency <= 4, > 1 when >= 4 items, drains on first failure, preserves first error.
+      let active = 0, maxActive = 0, started = 0, settled = 0;
+      let releaseFirst!: () => void, releaseRest!: () => void;
+      const firstReady = new Promise<void>(resolve => { releaseFirst = resolve; });
+      const restGate = new Promise<void>(resolve => { releaseRest = resolve; });
+      const items = [0, 1, 2, 3, 4, 5, 6];
+      const failingRun = runBoundedWorkers(items, 4, async item => {
+        started++;
+        active++;
+        maxActive = Math.max(maxActive, active);
+        try {
+          if (started === 4) releaseFirst();
+          await firstReady;
+          if (item === 1) throw Error('first-blob-missing');
+          if (item === 2) { await restGate; throw Error('second-blob-missing'); }
+          await restGate;
+        } finally {
+          active--;
+          settled++;
+        }
+      });
+      await firstReady;
+      expect(maxActive).toBe(4);
+      setTimeout(releaseRest, 5);
+      await expect(failingRun).rejects.toThrow('first-blob-missing');
+      // Workers stopped dispatching items [4, 5, 6] after failure while draining started workers [0, 1, 2, 3].
+      expect(started).toBeLessThanOrEqual(5);
+      expect(settled).toBe(started);
+
+      // 2. Real openSelected destination body verification runs sequentially (<= 1 active stream) and releases on failure.
+      const f = await restoreFileFixture();
+      let activeBodies = 0, peakBodies = 0, injectFault = false, cancelledOnFailure = false, releasedOnFailure = false;
+      const rawOpenReadOnly = f.store.openReadOnly.bind(f.store);
+      const openSpy = vi.spyOn(f.store, 'openReadOnly').mockImplementation(async (ref: any, limit?: any) => {
+        if (injectFault) {
+          return { size: ref.byteLength, stream: () => ({ getReader: () => ({
+            read: () => Promise.reject(Error('dest-body-stream-fault')),
+            cancel: async () => { cancelledOnFailure = true; },
+            releaseLock: () => { releasedOnFailure = true; },
+          }) }) as any };
+        }
+        const inner = await rawOpenReadOnly(ref, limit);
+        return { ...inner, stream: () => {
+          const r = inner.stream().getReader();
+          activeBodies++; peakBodies = Math.max(peakBodies, activeBodies);
+          let closed = false;
+          return new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              const res = await r.read();
+              if (res.done) { if (!closed) { closed = true; activeBodies--; } r.releaseLock(); controller.close(); }
+              else controller.enqueue(res.value);
+            },
+            async cancel(reason) { if (!closed) { closed = true; activeBodies--; } try { await r.cancel(reason); } finally { r.releaseLock(); } },
+          });
+        } };
+      });
+      try {
+        const portsFor = (scope: { fs: ProjectWorkspaceFS; factory: MetadataStorageFactory }) => ({ fs: scope.fs, factory: scope.factory, store: f.store,
+          session: validationProjectService(scope.fs, scope.factory, f.store, budget, decode).session });
+        const orig = owned(await BackupRestoreJob.openSelected(f.fs, metadata, f.databases, portsFor));
+        const job = await (await BackupRestoreJob.prepare(f.fs, orig.ports, f.backupFile, metadata, f.databases)).persist(orig.ports, f.databases);
+        const staging = owned(await job.openStaging(f.databases)), destPorts = portsFor(staging);
+        await destPorts.session.initializeBackup(job);
+        await job.select(orig.ports, destPorts, f.databases, portsFor);
+        peakBodies = 0; activeBodies = 0;
+        const verified = owned(await BackupRestoreJob.openSelected(f.fs, metadata, f.databases, portsFor, { ordinarySession: true }));
+        expect((await verified.ports.session.read()).state).toBe('ready');
+        expect(peakBodies).toBe(1);
+        expect(activeBodies).toBe(0);
+        await verified.dispose();
+
+        injectFault = true;
+        await expect(BackupRestoreJob.openSelected(f.fs, metadata, f.databases, portsFor)).rejects.toThrow('dest-body-stream-fault');
+        expect(cancelledOnFailure).toBe(true);
+        expect(releasedOnFailure).toBe(true);
+      } finally { openSpy.mockRestore(); }
+    }, 60_000);
+
+    it('ValidationContent.verify and inventory bound small media checks to <= 4 workers, keep models serial, and drain failures', async () => {
+      const fs = new TestFS(), store = new OriginBlobStore(fs, { maxBlobBytes: budget.maxFileBytes, maxChunkBytes: 65_536, maxChunks: 4096, metadata }, lockManager());
+      const pngs = Array.from({ length: 6 }, (_, i) => portablePng(96, 64, 100 + i * 10));
+      const glbs = Array.from({ length: 2 }, (_, i) => glb(j => { j.nodes[0].translation = [i + 1, 0, 0]; }));
+      const refs: JsonObject[] = [];
+      for (const [i, bytes] of [...pngs, ...glbs].entries()) {
+        const mediaType = i < pngs.length ? 'image/png' : 'model/gltf-binary';
+        const ref = { algorithm: 'sha256', digest: await digest(bytes), byteLength: bytes.length, mediaType };
+        await store.put(new Blob([bytes.slice().buffer]).stream(), mediaType, ref);
+        refs.push(ref);
+      }
+      const mediaDigests = new Set(refs.slice(0, pngs.length).map(r => r.digest));
+      let activeMedia = 0, peakMedia = 0, activeModel = 0, peakModel = 0, activeInspect = 0, peakInspect = 0;
+      const rawOpen = store.open.bind(store), rawInspect = store.inspect.bind(store);
+      const openSpy = vi.spyOn(store, 'open').mockImplementation(async ref => {
+        const isMedia = mediaDigests.has((ref as JsonObject).digest);
+        if (isMedia) { activeMedia++; peakMedia = Math.max(peakMedia, activeMedia); }
+        else { activeModel++; peakModel = Math.max(peakModel, activeModel); }
+        await new Promise(resolve => setTimeout(resolve, 10));
+        try { return await rawOpen(ref); }
+        finally { if (isMedia) activeMedia--; else activeModel--; }
+      });
+      const inspectSpy = vi.spyOn(store, 'inspect').mockImplementation(async ref => {
+        activeInspect++; peakInspect = Math.max(peakInspect, activeInspect);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        try { return await rawInspect(ref); } finally { activeInspect--; }
+      });
+      const content = new ValidationContent(fs, store, budget, decode);
+      await content.inventory(refs);
+      expect(peakInspect).toBeGreaterThan(1);
+      expect(peakInspect).toBeLessThanOrEqual(4);
+      await content.verify(refs);
+      expect(peakMedia).toBeGreaterThan(1);
+      expect(peakMedia).toBeLessThanOrEqual(4);
+      expect(peakModel).toBe(1);
+      expect(activeMedia).toBe(0);
+      expect(activeModel).toBe(0);
+
+      // Failure in one parallel small media worker drains all started workers before rejecting.
+      const failingOpenSpy = openSpy.mockImplementation(async ref => {
+        activeMedia++; peakMedia = Math.max(peakMedia, activeMedia);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        try {
+          if ((ref as JsonObject).digest === refs[1]!.digest) throw Error('media-worker-fault');
+          return await rawOpen(ref);
+        } finally { activeMedia--; }
+      });
+      await expect(content.verify(refs.slice(0, pngs.length))).rejects.toThrow('media-worker-fault');
+      expect(activeMedia).toBe(0);
+      failingOpenSpy.mockRestore();
+      inspectSpy.mockRestore();
+
+      // Declared video/audio blobs and spoofed image MIMEs containing timed bytes keep concurrent timed decode <= 1 and release on failure.
+      const videoBytes = new Uint8Array(readFileSync(new URL('./fixtures/daily-media/owned-video.mp4', import.meta.url)));
+      const audioBytes = new Uint8Array(readFileSync(new URL('./fixtures/daily-media/owned-audio.m4a', import.meta.url)));
+      const timedFs = new TestFS();
+      const timedStore = new OriginBlobStore(timedFs, { maxBlobBytes: budget.maxFileBytes, maxChunkBytes: 65_536, maxChunks: 4096, metadata }, lockManager());
+      const videoRef = { algorithm: 'sha256', digest: await digest(videoBytes), byteLength: videoBytes.length, mediaType: 'video/mp4' };
+      const audioRef = { algorithm: 'sha256', digest: await digest(audioBytes), byteLength: audioBytes.length, mediaType: 'audio/mp4' };
+      const spoofedVideoRef = { ...videoRef, mediaType: 'image/png' };
+      const spoofedAudioRef = { ...audioRef, mediaType: 'image/jpeg' };
+      await timedStore.put(new Blob([videoBytes.slice().buffer]).stream(), 'video/mp4', videoRef);
+      await timedStore.put(new Blob([audioBytes.slice().buffer]).stream(), 'audio/mp4', audioRef);
+
+      let activeTimedDecode = 0, peakTimedDecode = 0, timedCallCount = 0;
+      const timedDecoders: MediaDecoders = {
+        timed: async bytes => {
+          activeTimedDecode++; peakTimedDecode = Math.max(peakTimedDecode, activeTimedDecode);
+          const idx = ++timedCallCount;
+          await new Promise(resolve => setTimeout(resolve, 10));
+          try {
+            if (idx === 3) throw Error('timed-decode-failure');
+            const shape = timedMediaStructure(bytes, budget);
+            return { duration: shape.duration, ...(shape.mediaKind === 'video' ? { width: 96, height: 64 } : {}) };
+          } finally { activeTimedDecode--; }
+        },
+      };
+      const timedContent = new ValidationContent(timedFs, timedStore, budget, decode, undefined, undefined, undefined, timedDecoders);
+      await timedContent.verify([videoRef, audioRef]);
+      expect(peakTimedDecode).toBe(1);
+      expect(activeTimedDecode).toBe(0);
+
+      // Even if spoofed image/png & image/jpeg bypass the MIME filter, the timed decoder boundary stays sequential and releases on error.
+      await expect(timedContent.verify([spoofedVideoRef, spoofedAudioRef])).rejects.toThrow('timed-decode-failure');
+      expect(peakTimedDecode).toBe(1);
+      expect(activeTimedDecode).toBe(0);
+
+      // Subsequent legitimate timed verification succeeds (queue lock was released after failure).
+      await timedContent.verify([videoRef, audioRef]);
+      expect(peakTimedDecode).toBe(1);
+      expect(activeTimedDecode).toBe(0);
+    });
   });
 });

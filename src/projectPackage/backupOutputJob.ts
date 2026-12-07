@@ -5,7 +5,7 @@ import type { OutputCleanupRead } from './outputCleanupRead';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import { checkRequiredCapabilities } from '../projectMetadata/requiredCapabilities';
 import { fail, type MetadataLimits } from '../projectMetadata/format';
-import { json, newId, readReceipt, technicalId, withMetadataRead, writeReceipt } from '../projectMetadata/persistence';
+import { json, newId, readReceipt, runBoundedWorkers, technicalId, withMetadataRead, writeReceipt } from '../projectMetadata/persistence';
 import { ProjectMetadataSource } from '../projectMetadata/source';
 import { PACKAGE_LIMITS as L, type EvidenceRef } from './contract';
 import { packageByteHash, readManifestControl, canonicalControl } from './manifest';
@@ -97,15 +97,24 @@ export class BackupOutputJob {
     cleanup?.assertOwner(fs);
     const prefix = `${workspacePackageRoot(fs)}backup-output/`, ix = `${workspacePackageRoot(fs)}backup-output-index/`;
     const paths = [...await fs.list(prefix), ...await fs.list(ix)]; if (paths.length > L.entryCount) return fail('output-job-budget');
-    const ids = new Set<string>(); let controls = 0;
+    const ids = new Set<string>(), toStat: { index: number; path: string }[] = [];
     for (const path of paths) {
       const indexed = path.startsWith(ix), tail = path.slice((indexed ? ix : prefix).length);
       if (!(indexed ? /^[0-9a-f]{32}\.json$/ : /^[0-9a-f]{32}\/(metadata\.am|manifest\.json|protected-inventory\.json|exchange-bases\.json|base-evidence\/sha256\/[0-9a-f]{64}|capture\.json|prepared\.json|start\.json|abandoned\.json|steps\/[0-9a-f]{64}\.json|artifacts\/[0-9a-f]{32}\.zip)$/).test(tail)) fail('output-path');
-      ids.add(tail.slice(0, 32)); if (cleanup?.skipAttemptSize(fs, path)) continue; const f = await fs.readStream(path);
-      if (!f || !Number.isSafeInteger(f.size) || f.size < 0) return fail('output-input-missing');
-      if (path.endsWith('.zip')) { if (f.size > L.archiveBytes) fail('output-space-budget'); }
-      else if (path.endsWith('.am') || path.includes('/base-evidence/')) { if (f.size > L.sourceBytes) fail('output-space-budget'); }
-      else if (f.size > L.controlBytes || (controls += f.size) > L.controlsBytes) fail('output-control-budget');
+      ids.add(tail.slice(0, 32)); if (!cleanup?.skipAttemptSize(fs, path)) toStat.push({ index: toStat.length, path });
+    }
+    const sizes = new Array<number | null>(toStat.length);
+    await runBoundedWorkers(toStat, 4, async item => {
+      const f = await fs.readStream(item.path);
+      sizes[item.index] = f && Number.isSafeInteger(f.size) && f.size >= 0 ? f.size : null;
+    });
+    let controls = 0;
+    for (const item of toStat) {
+      const size = sizes[item.index] ?? null, path = item.path;
+      if (size === null) return fail('output-input-missing');
+      if (path.endsWith('.zip')) { if (size > L.archiveBytes) fail('output-space-budget'); }
+      else if (path.endsWith('.am') || path.includes('/base-evidence/')) { if (size > L.sourceBytes) fail('output-space-budget'); }
+      else if (size > L.controlBytes || (controls += size) > L.controlsBytes) fail('output-control-budget');
     }
     return [...ids];
   }

@@ -1082,6 +1082,28 @@ describe('streamed bodies connected to metadata creation (memory FS/fake origin 
     await expect(readerStore.openReadOnly(ref)).rejects.toMatchObject({ code: 'unverified' });
   });
 
+  it('store.open observes receipt and object once while preserving corrupt/unverified/suspect handling', async () => {
+    const fs = new MemoryFS(), lock = locks(), store = new OriginBlobStore(fs, budget, lock.manager);
+    const ref = await store.put(chunks(new Uint8Array([1, 2, 3, 4])), 'application/octet-stream');
+    const opened = vi.spyOn(fs, 'readStream');
+    const file = await store.open(ref), reader = file.stream().getReader();
+    const out: number[] = [];
+    for (;;) { const next = await reader.read(); if (next.done) break; out.push(...next.value); }
+    reader.releaseLock();
+    expect(out).toEqual([1, 2, 3, 4]);
+    expect(opened.mock.calls.filter(([path]) => path.startsWith('v2/cas/sha256/'))).toHaveLength(1);
+    expect(opened.mock.calls.filter(([path]) => path.startsWith('v2/cas/objects/'))).toHaveLength(1);
+    opened.mockRestore();
+
+    const objectPath = (await fs.list('v2/cas/objects/'))[0]!;
+    await fs.writeBytes(objectPath, new Uint8Array([1, 2, 3, 9]));
+    const corruptReader = (await store.open(ref)).stream().getReader();
+    await expect((async () => { while (!(await corruptReader.read()).done) {} })()).rejects.toMatchObject({ code: 'mismatch' });
+    corruptReader.releaseLock();
+    await expect(store.open(ref)).rejects.toMatchObject({ code: 'unverified' });
+    expect(await store.inspect(ref)).toBe('suspect');
+  });
+
   it('verifies the same captured native Blob, not another stream or a second snapshot, without read-only mutation', async () => {
     class Views extends MemoryFS {
       bad=false; calls=0;

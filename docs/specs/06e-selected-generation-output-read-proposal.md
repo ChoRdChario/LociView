@@ -1043,6 +1043,27 @@ is present). Every outer `underWriteLease` entry/exit, public FS/IDB write entry
 of 3 redundant reads). No `outputReady`-crossing reuse, no `ordinary-selected`
 single-open mode on original root, and no storage/package/recovery/dependency changes.
 
+### 12.2. Cold reopen display discovery and bounded 4-worker readonly verification (2026-12-07)
+
+Ki-84 cold reopenの実測で判明した既存契約内の重複探索と単一直列ループのみを対象に、次の4点を整理する。
+
+1. `WorkspaceReceiver.jobs()`（[receiveWorkspace.ts](../../src/projectFiles/receiveWorkspace.ts)）の純粋な表示照会を `withMetadataRead` 1回で囲み、`ReviewEditJob.states()`・`WorkspaceSender.jobs()` と同様に開始・終了監査へ集約する。`fs`/Job 能力は外へ出さず、`session.read()` が必要な `stale` 判定は `withMetadataRead` 終了後に実行する。
+2. `validationHost` 初期化（[validationHost.ts](../../src/projectScene/validationHost.ts)）の `localInitial` 判定は、復元済みの ready selected generation（`generationId !== null && last.state === 'ready' && !!last.source && !options.initial && !connection.restorePending`）では変換・初回作成跡を持たない既存前提に沿って直接 `false` とし、それ以外の経路も単一の `withMetadataRead` 内で判定する（`conversionReportAvailable()` の既存の偽／0回読取仕様を維持）。
+3. `validateFrozenProtection` の blob 存在確認（[outputJobs.ts](../../src/projectPackage/outputJobs.ts)）に、`06e §5` と同一の上限 4 worker・失敗時新規ディスパッチ停止＋開始済み worker 完了待ち＋一次エラー保持（`runBoundedWorkers`）を適用する。一方 `BackupRestoreJob.verifyDestination` の `bodies` ストリーム検証（[backupRestoreJob.ts](../../src/projectPackage/backupRestoreJob.ts)）は通常構成で最大 16 MiB チャンクをコピー＋yield するため、共有 64 MiB I/O メモリ枠内で単一ストリームに保つよう従来の逐次実行を維持する。全 blob の都度 OPFS open、サイズ・SHA-256 検証、不正・欠損拒否は省略しない。
+4. `inspectProjectContent`（[projectContent.ts](../../src/domain/projectContent.ts)）で `withReadonlyContent` 配下かつ weak-media なし・`media.length > 1` の純読み取り経路に限り、確定済みの request 配列から最大 4 worker で `reader.verify(request)` を並行実行し、`checks`・`issues`・`workUsed` は元の決定順で確定する。書込可能 `allowNewEvidence: true` や弱メディア維持経路は従来どおり逐次実行する。
+
+非対象・禁止事項：探索・呼出を跨ぐ結果キャッシュ、起動時 `backupDisplayRead` 再利用、`06n` 等未承認仕様の混入、検査・復旧・ABA フェンスの短縮は行わない。受入れは `WorkspaceReceiver.jobs` のスキャン削減・closing refusal・`stale` 検出、ready 復元世代の `localInitial` 0 スキャンと原世代の検出、最大 4 worker 制限・失敗ドレイン・決定順保持をサービス試験・接続試験で確認し、効果有無の判断は固定成果物の PC/touch 比較（Ki-84＋500k SH4）で行う。
+
+### 12.3. Restore controls, archive range reads, CAS open and remaining inspect loops (2026-12-07, Wave 2)
+
+既存契約・保存形式・検証寿命・RAM 上限・失敗順を変更せずに、Chromium 実測の上位ボトルネックを次の 5 単位で改善する。実ブラウザ効果は固定入力の実測まで保証しない。
+
+1. `readRestoreControls`（[restoreControls.ts](../../src/projectPackage/restoreControls.ts)）の制御 JSON 読取を最大 4 worker（`runBoundedWorkers`）で並列化し、`v2/generations/` の `fs.list` を JSON 読取と並行実行して完了待ち後にエラー・サイズ・予算・ノード／作業上限を元の決定順で確定する（pre-Start の未署名 `prepared.json` スキップ維持）。
+2. `PackageArchive.inspect`（[zipArchive.ts](../../src/projectPackage/zipArchive.ts)）で EOCD・Central Directory・各 local/descriptor 境界およびすべての control エントリ（`manifest.json`・`manifest.sha256`・`protected-inventory.json`・`exchange-bases.json`・`base-evidence/*`）の物理読取はすべて `64 KiB`（`65,536` B）上限を厳守しつつ Central Directory を 64 KiB ブロックで読み、control 以外かつ `localHeader + payload + descriptor` 総量が `64 KiB`（`65,536` B）以下の小エントリだけを 1 回の native `Blob.slice` 読取へまとめる。`> 64 KiB` の非 control エントリは local header と descriptor を `<= 64 KiB` で分離して読み、payload 本体のみを承認済みの `1 MiB` block 上限で走査する。8ms `yieldTask`・block 間 timer 取消・予算・SHA-256／CRC32・nested-ZIP 検査は維持し、`archiveHash` には既読の Central Directory と EOCD を再利用する。
+3. `OriginBlobStore.readStored`（[blobStore.ts](../../src/projectMetadata/blobStore.ts)）は既存の `openReadOnly` と同様に `observe(ref)` の検証済み handle をそのまま使い、同一 `open` 内の重複する receipt／object open を解消する（`readReceiptSnapshot` 等 `§7.2` 非採用案は再接続しない）。
+4. `ValidationContent.verify`／`inventory`（[content.ts](../../src/projectFiles/content.ts)・[media.ts](../../src/projectFiles/media.ts)）で、`<= 4 MiB` の画像チェック（`projectImageMime` / `image/heic`）および `store.inspect` を最大 4 worker へ並列化する。3D モデル・`> 4 MiB` メディア・動画/音声 MIME は逐次検証に残し、さらに `inspectProjectMedia` 内の timed デコーダ呼び出しも直列キューで保護して偽装 MIME 入力時でも同時デコード数 `<= 1` と失敗時の解放を維持する。全 SHA-256／HEIC／動画音声／GLB／GS 検査を保持する。
+5. `BackupSourceCapture.prepareManualOutput`（[backupSource.ts](../../src/projectPackage/backupSource.ts)・preflight のみ）、`WorkspaceBaseStore.displayFacts`（[workspaceBases.ts](../../src/projectPackage/workspaceBases.ts)）、`BackupOutputJob.ids`（[backupOutputJob.ts](../../src/projectPackage/backupOutputJob.ts)）、`assertOutputSpace`（[outputSpace.ts](../../src/projectPackage/outputSpace.ts)）の metadata／存在確認ループを最大 4 worker で実行し、件数・容量・エラー順を保持する。
+
 ## 13. 新規タグの作成と記録1件への付与
 
 2026-11-26 PO評価承認。通常編集で検査済みの同じ保存先を所有している間、`createTag` と

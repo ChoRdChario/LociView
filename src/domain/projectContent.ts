@@ -37,18 +37,21 @@ export async function inspectProjectContent(input: unknown, limits: HistoryReadL
     for (let i = 0; i < queue.length; i++) for (const to of outgoing.get(queue[i]!) ?? []) {
       charge(); if (!required.has(to)) { required.add(to); queue.push(to); }
     }
-    const inspect = async (reader: Pick<ProjectContentVerifier, 'scope' | 'verify'>, live = () => {}) => {
+    const inspect = async (reader: Pick<ProjectContentVerifier, 'scope' | 'verify'>, live = () => {}, readonlyMediaBatch = false) => {
     const checks: ContentCheck[] = [], added: CandidateIssue[] = [];
     const report = (path: readonly string[], code: string, kind: CandidateIssue['kind'] = 'unverified', operationId?: string) => {
       added.push(Object.freeze({ path: Object.freeze([...path]), code, kind, ...(operationId ? { operationId } : {}) }));
     };
-    const query = async (fact: ContentFact, records: readonly JsonObject[], context: JsonObject, path: readonly string[]): Promise<ContentCheck> => {
+    const prepareRequest = (fact: ContentFact, records: readonly JsonObject[], context: JsonObject): ContentRequest => {
       const request = Object.freeze({ token: candidates.token, fact, records: Object.freeze([...records]), context: cloneCanonicalValue(context, limits) as JsonObject });
       charge(canonical(request as unknown as JsonValue).length);
+      return request;
+    };
+    const finishQuery = (request: ContentRequest, path: readonly string[], attempt: { ok: true; raw: unknown } | { ok: false; error: unknown }): ContentCheck => {
       let result: ContentCheck = { request, path, outcome: 'failed' };
       try {
-        live(); const raw = await reader.verify(request); live();
-        const response = object(cloneCanonicalValue(raw, limits));
+        if (!attempt.ok) throw attempt.error;
+        const response = object(cloneCanonicalValue(attempt.raw, limits));
         charge(canonical(response).length);
         if (!response || typeof response !== 'object' || Array.isArray(response)) reject('type', ['response']);
         if (Object.keys(response).sort().join(',') !== (response.outcome === 'verified' ? 'facts,outcome,request,scope' : 'outcome,request,scope')) reject('key', ['response']);
@@ -59,12 +62,24 @@ export async function inspectProjectContent(input: unknown, limits: HistoryReadL
         } else if (['missing', 'unsupported', 'failed'].includes(string(response.outcome))) result = { request, path, outcome: response.outcome as ContentCheck['outcome'] };
         else reject('value', ['outcome']);
       } catch (error) {
-        if (error instanceof DomainValidationError && error.issue.path[0] === 'contentWork') throw error;
+        if (error instanceof DomainValidationError && (error.issue.path[0] === 'contentWork' || error.issue.path[0] === 'contentInvocation')) throw error;
         result = { request, path, outcome: error instanceof DomainValidationError ? 'malformed' : 'failed' };
       }
       live(); const frozen = Object.freeze({ ...result, path: Object.freeze([...path]) }); checks.push(frozen);
-      if (result.outcome !== 'verified') report(path, `${fact}-${result.outcome}`);
+      if (result.outcome !== 'verified') report(path, `${request.fact}-${result.outcome}`);
       return frozen;
+    };
+    const query = async (fact: ContentFact, records: readonly JsonObject[], context: JsonObject, path: readonly string[]): Promise<ContentCheck> => {
+      const request = prepareRequest(fact, records, context);
+      let attempt: { ok: true; raw: unknown } | { ok: false; error: unknown };
+      try {
+        live(); const raw = await reader.verify(request); live();
+        attempt = { ok: true, raw };
+      } catch (error) {
+        if (error instanceof DomainValidationError && (error.issue.path[0] === 'contentWork' || error.issue.path[0] === 'contentInvocation')) throw error;
+        attempt = { ok: false, error };
+      }
+      return finishQuery(request, path, attempt);
     };
     const repEvidence = new Map<string, ContentCheck>();
     for (const r of reps.filter(r => required.has(string(r.id)))) {
@@ -72,11 +87,42 @@ export async function inspectProjectContent(input: unknown, limits: HistoryReadL
       repEvidence.set(canonical(r), result);
     }
     const checkedMedia = new Set<string>();
-    for (const r of media) {
-      charge();
-      if (!required.has(string(r.id)) && !(typeof options.verifyRetainedMedia === 'function' ?
-        await options.verifyRetainedMedia(r) : options.verifyRetainedMedia)) continue;
-      checkedMedia.add(string(r.id)); await query('media', [r], {}, [mediaMap, string(r.id), 'blob']);
+    if (readonlyMediaBatch && media.length > 1) {
+      const batch: { request: ContentRequest; path: readonly string[] }[] = [];
+      for (const r of media) {
+        charge();
+        checkedMedia.add(string(r.id));
+        batch.push({ request: prepareRequest('media', [r], {}), path: [mediaMap, string(r.id), 'blob'] });
+      }
+      let next = 0, hasFatal = false, fatal: unknown;
+      const outcomes = new Array<{ ok: true; raw: unknown } | { ok: false; error: unknown }>(batch.length);
+      await Promise.all(Array.from({ length: Math.min(4, batch.length) }, async () => {
+        while (!hasFatal) {
+          const index = next++;
+          if (index >= batch.length) return;
+          try {
+            live();
+            const raw = await reader.verify(batch[index]!.request);
+            live();
+            outcomes[index] = { ok: true, raw };
+          } catch (error) {
+            if (error instanceof DomainValidationError && (error.issue.path[0] === 'contentWork' || error.issue.path[0] === 'contentInvocation')) {
+              if (!hasFatal) { hasFatal = true; fatal = error; }
+              return;
+            }
+            outcomes[index] = { ok: false, error };
+          }
+        }
+      }));
+      if (hasFatal) throw fatal;
+      for (let i = 0; i < batch.length; i++) finishQuery(batch[i]!.request, batch[i]!.path, outcomes[i]!);
+    } else {
+      for (const r of media) {
+        charge();
+        if (!required.has(string(r.id)) && !(typeof options.verifyRetainedMedia === 'function' ?
+          await options.verifyRetainedMedia(r) : options.verifyRetainedMedia)) continue;
+        checkedMedia.add(string(r.id)); await query('media', [r], {}, [mediaMap, string(r.id), 'blob']);
+      }
     }
     const families = new Map<string, JsonObject[]>();
     for (const r of reps.filter(r => required.has(string(r.id)))) { const key = canonical([r.assetId!, r.variantFamilyId!]), family = families.get(key) ?? []; family.push(r); families.set(key, family); }
@@ -159,7 +205,7 @@ export async function inspectProjectContent(input: unknown, limits: HistoryReadL
         invoked = true;
         try {
           if (reader.scope !== scope) reject('value', ['contentInvocation']);
-          const owned = await inspect(reader, live); live(); result = owned; completed = true;
+          const owned = await inspect(reader, live, true); live(); result = owned; completed = true;
         } catch (error) { invalid = true; throw error; }
         })();
         // A faulty port may ignore the promise; its late failure is still observed.

@@ -39,7 +39,12 @@ import { glb, lockManager, TestFS } from './helpers/projectFileFixtures';
 import { prepareValidationProject } from '../src/projectFiles/initialProject';
 import { ValidationContent } from '../src/projectFiles/content';
 import { validationModelFacts, validationReceivedFacts } from '../src/projectFiles/modelFacts';
-import { underWriteLease } from '../src/projectMetadata/persistence';
+import { json, newId, underWriteLease } from '../src/projectMetadata/persistence';
+import { readRestoreControls } from '../src/projectPackage/restoreControls';
+import { BackupOutputJob } from '../src/projectPackage/backupOutputJob';
+import { assertOutputSpace } from '../src/projectPackage/outputSpace';
+import { WorkspaceBaseStore } from '../src/projectPackage/workspaceBases';
+import { WorkspaceOutputJob } from '../src/projectPackage/outputJob';
 import { ReviewArchive, writeReviewArchive } from '../src/projectPackage/reviewArchive';
 
 type Mutable<T> = { -readonly [K in keyof T]: Mutable<T[K]> };
@@ -1301,6 +1306,139 @@ describe('connected Workspace ZIP generation and integrity (not admission or ext
       await expect(PackageArchive.inspect(file)).rejects.toThrow();
   });
 
+  it('keeps header and control physical reads <= 64 KiB, coalesces non-control entries <= 64 KiB total, and separates > 64 KiB headers/controls cleanly', async () => {
+    const trackReads = async <T>(archiveBlob: Blob, run: () => Promise<T>) => {
+      const slices = new WeakMap<Blob, { root: Blob; start: number; end: number }>([[archiveBlob, { root: archiveBlob, start: 0, end: archiveBlob.size }]]);
+      const reads: { start: number; end: number; size: number }[] = [];
+      const originalSlice = Blob.prototype.slice;
+      const originalArrayBuffer = Blob.prototype.arrayBuffer;
+      const sliceSpy = vi.spyOn(Blob.prototype, 'slice').mockImplementation(function(this: Blob, start = 0, end = this.size, contentType?: string) {
+        const sliced = originalSlice.call(this, start, end, contentType);
+        const parent = slices.get(this);
+        if (parent) {
+          const len = parent.end - parent.start;
+          const norm = (n: number) => n < 0 ? Math.max(0, len + n) : Math.min(n, len);
+          const s = norm(start), e = Math.max(s, norm(end));
+          slices.set(sliced, { root: parent.root, start: parent.start + s, end: parent.start + e });
+        }
+        return sliced;
+      });
+      const arraySpy = vi.spyOn(Blob.prototype, 'arrayBuffer').mockImplementation(function(this: Blob) {
+        const range = slices.get(this);
+        if (range) reads.push({ start: range.start, end: range.end, size: range.end - range.start });
+        return originalArrayBuffer.call(this);
+      });
+      try { return { result: await run(), reads }; } finally { arraySpy.mockRestore(); sliceSpy.mockRestore(); }
+    };
+    const isControlPath = (path: string) => path === 'manifest.json' || path === 'manifest.sha256' ||
+      path === 'protected-inventory.json' || path === 'exchange-bases.json' || path.startsWith('base-evidence/');
+    const layoutFor = (entries: readonly { path: string; bytes: Uint8Array }[], fileSize: number) => {
+      let at = 0;
+      const ranges = entries.map(e => {
+        const localStart = at, localEnd = localStart + 30 + e.path.length;
+        const payloadStart = localEnd, payloadEnd = payloadStart + e.bytes.length;
+        const descStart = payloadEnd, descEnd = descStart + 16;
+        at = descEnd;
+        return { path: e.path, totalBytes: descEnd - localStart, localStart, localEnd, payloadStart, payloadEnd, descStart, descEnd };
+      });
+      return { ranges, centralStart: at, eocdStart: fileSize - 22, fileSize };
+    };
+    const overlaps = (aStart: number, aEnd: number, bStart: number, bEnd: number) => aStart < bEnd && bStart < aEnd;
+
+    const h = await workspaceFixture(), expectedSha = packageByteHash(new Uint8Array(await h.file.arrayBuffer()));
+    const unpacked = await unpackFixture(h.file), smallLayout = layoutFor(unpacked, h.file.size);
+    const { result: archive, reads: smallReads } = await trackReads(h.file, () => PackageArchive.inspect(h.file));
+    expect(smallReads).toHaveLength(2 + 6 + (unpacked.length - 2));
+    for (const r of smallReads) expect(r.size).toBeLessThanOrEqual(65_536);
+    expect(archive.sha256).toBe(expectedSha);
+    expect(archive.byteLength).toBe(h.file.size);
+    expect(archive.sourceSnapshot().size).toBe(h.file.size);
+    expect(await archive.entryBytes('metadata.am', L.sourceBytes)).toEqual(h.capture.metadataBytes());
+    expect(smallLayout.fileSize).toBe(h.file.size);
+
+    // Reject short read on central directory (2nd read) and on coalesced non-control entry (9th read).
+    const originalArrayBuffer = Blob.prototype.arrayBuffer;
+    for (const targetCall of [2, 9]) {
+      let call = 0;
+      const shortSpy = vi.spyOn(Blob.prototype, 'arrayBuffer').mockImplementation(async function(this: Blob) {
+        const buf = await originalArrayBuffer.call(this);
+        return ++call === targetCall ? buf.slice(0, -1) : buf;
+      });
+      try {
+        await expect(PackageArchive.inspect(h.file)).rejects.toThrow(/zip-short-read/);
+      } finally { shortSpy.mockRestore(); }
+    }
+
+    // Reject local-header and descriptor corruption on later small entries (>= 2).
+    const raw = new Uint8Array(await h.file.arrayBuffer());
+    const thirdStart = unpacked.slice(0, 2).reduce((sum, e) => sum + 30 + e.path.length + e.bytes.length + 16, 0);
+    const badLocal = raw.slice(); badLocal[thirdStart + 30] = badLocal[thirdStart + 30]! ^ 1;
+    await expect(PackageArchive.inspect(new Blob([badLocal]))).rejects.toThrow(/zip-local/);
+    const badDesc = raw.slice(), descAt = thirdStart + 30 + unpacked[2]!.path.length + unpacked[2]!.bytes.length + 4;
+    badDesc[descAt] = badDesc[descAt]! ^ 1;
+    await expect(PackageArchive.inspect(new Blob([badDesc]))).rejects.toThrow(/zip-descriptor/);
+
+    // Backup archive with > 64 KiB controls (protected-inventory.json, exchange-bases.json, base-evidence/*),
+    // > 64 KiB non-control payloads (metadata.am, blobs/sha256/*), and <= 64 KiB coalesced small blob.
+    const fill = (size: number, seed: number) => Uint8Array.from({ length: size }, (_, i) => (i * 29 + seed) % 251);
+    const invBytes = fill(70_000, 1), basesBytes = fill(70_000, 2), evidenceBytes = fill(70_000, 3);
+    const metaBytes = fill(80_000, 4), smallBlob = fill(512, 5), largeBlob = fill(80_000, 6);
+    const invSha = packageByteHash(invBytes), basesSha = packageByteHash(basesBytes), evidenceSha = packageByteHash(evidenceBytes);
+    const metaSha = packageByteHash(metaBytes), smallSha = packageByteHash(smallBlob), largeSha = packageByteHash(largeBlob);
+    const m = example('backup');
+    m.metadata = { path: 'metadata.am', sha256: metaSha, byteLength: metaBytes.length };
+    m.protectedInventory = { path: 'protected-inventory.json', sha256: invSha, byteLength: invBytes.length };
+    m.exchangeBases = { path: 'exchange-bases.json', sha256: basesSha, byteLength: basesBytes.length };
+    m.baseEvidence = [{ sha256: evidenceSha, byteLength: evidenceBytes.length }];
+    const blobEntries = [
+      { path: `blobs/sha256/${smallSha}`, bytes: smallBlob, sha256: smallSha },
+      { path: `blobs/sha256/${largeSha}`, bytes: largeBlob, sha256: largeSha },
+    ].sort((a, b) => a.path < b.path ? -1 : 1);
+    m.blobs = blobEntries.map(b => ({ path: b.path, sha256: b.sha256, byteLength: b.bytes.length }));
+    recount(m);
+    const manifestBytes = encode(serialized(m));
+    const largeEntries = [
+      { path: 'manifest.json', bytes: manifestBytes },
+      { path: 'manifest.sha256', bytes: encode(packageByteHash(manifestBytes)) },
+      { path: 'metadata.am', bytes: metaBytes },
+      { path: 'protected-inventory.json', bytes: invBytes },
+      { path: 'exchange-bases.json', bytes: basesBytes },
+      { path: `base-evidence/sha256/${evidenceSha}`, bytes: evidenceBytes },
+      ...blobEntries.map(b => ({ path: b.path, bytes: b.bytes })),
+    ];
+    const largeFile = fixedZip(largeEntries), expectedLargeSha = packageByteHash(new Uint8Array(await largeFile.arrayBuffer()));
+    const layout = layoutFor(largeEntries, largeFile.size);
+    const { result: largeArchive, reads: largeReads } = await trackReads(largeFile, () => PackageArchive.inspect(largeFile));
+    expect(largeArchive.sha256).toBe(expectedLargeSha);
+    for (const r of largeReads) {
+      if (overlaps(r.start, r.end, layout.centralStart, layout.fileSize)) expect(r.size).toBeLessThanOrEqual(65_536);
+      for (const e of layout.ranges) {
+        if (overlaps(r.start, r.end, e.localStart, e.localEnd)) expect(r.size).toBeLessThanOrEqual(65_536);
+        if (overlaps(r.start, r.end, e.descStart, e.descEnd)) expect(r.size).toBeLessThanOrEqual(65_536);
+        if (isControlPath(e.path) && overlaps(r.start, r.end, e.localStart, e.descEnd)) expect(r.size).toBeLessThanOrEqual(65_536);
+      }
+    }
+    for (const controlPath of ['protected-inventory.json', 'exchange-bases.json', `base-evidence/sha256/${evidenceSha}`]) {
+      const e = layout.ranges.find(x => x.path === controlPath)!;
+      const touching = largeReads.filter(r => overlaps(r.start, r.end, e.localStart, e.descEnd));
+      expect(touching.length).toBeGreaterThanOrEqual(4);
+      for (const r of touching) expect(r.size).toBeLessThanOrEqual(65_536);
+    }
+    for (const bigPayloadPath of ['metadata.am', `blobs/sha256/${largeSha}`]) {
+      const e = layout.ranges.find(x => x.path === bigPayloadPath)!;
+      const entryReads = largeReads.filter(r => overlaps(r.start, r.end, e.localStart, e.descEnd));
+      expect(entryReads).toEqual([
+        { start: e.localStart, end: e.localEnd, size: e.localEnd - e.localStart },
+        { start: e.payloadStart, end: e.payloadEnd, size: e.payloadEnd - e.payloadStart },
+        { start: e.descStart, end: e.descEnd, size: 16 },
+      ]);
+    }
+    const smallEntry = layout.ranges.find(x => x.path === `blobs/sha256/${smallSha}`)!;
+    expect(largeReads.filter(r => overlaps(r.start, r.end, smallEntry.localStart, smallEntry.descEnd))).toEqual([
+      { start: smallEntry.localStart, end: smallEntry.descEnd, size: smallEntry.totalBytes },
+    ]);
+  });
+
   it('rejects wrong entry paths/order, CRC/hash corruption and nested ZIP despite recomputed CRC', async () => {
     const h = await workspaceFixture(), entries = await unpackFixture(h.file);
     for (const altered of [entries.slice(1), [...entries].reverse(), [...entries, entries[0]!],
@@ -1570,5 +1708,202 @@ describe('package manifest structural preflight (not payload/DAG/ZIP admission)'
       expect(entries).toEqual(before);
     }
     expect(() => checkPackageEntryTable(control, control.entries, control.archiveByteLength + 1)).toThrow('entry-table');
+  });
+  it('bounds concurrent control JSON opens to 4, overlaps generations listing, drains failures, and skips torn pre-start prepared.json', async () => {
+    const fs = new TestFS(), jobIds = Array.from({ length: 6 }, () => newId());
+    for (const jid of jobIds) {
+      await fs.writeText(`v2/local-restore/jobs/${jid}/abandoned.json`, json({ schema: 'lociview-local-restore-abandoned-1', jobId: jid, stage: 'beforeStart' }));
+    }
+    const tornId = newId(), tornPath = `v2/local-restore/jobs/${tornId}/prepared.json`;
+    await fs.writeText(tornPath, '{torn-json');
+    const rawReadStream = fs.readStream.bind(fs), rawList = fs.list.bind(fs);
+    const statDone = new Set<string>();
+    let activeJson = 0, peakJson = 0, listGenWhileJsonActive = false, jsonWhileListGenActive = false, listGenInFlight = false;
+    const readStreamSpy = vi.spyOn(fs, 'readStream').mockImplementation(async path => {
+      const file = await rawReadStream(path);
+      if (!file) return null;
+      if (!statDone.has(path)) { statDone.add(path); return file; }
+      expect(path).not.toBe(tornPath);
+      if (listGenInFlight) jsonWhileListGenActive = true;
+      activeJson++; peakJson = Math.max(peakJson, activeJson);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      activeJson--;
+      return file;
+    });
+    const listSpy = vi.spyOn(fs, 'list').mockImplementation(async prefix => {
+      if (prefix.endsWith('v2/generations/')) {
+        listGenInFlight = true;
+        await new Promise(resolve => setTimeout(resolve, 5));
+        if (activeJson > 0) listGenWhileJsonActive = true;
+        listGenInFlight = false;
+      }
+      return rawList(prefix);
+    });
+    const state = await readRestoreControls(fs, metadataLimits, false);
+    expect(state.jobs.map(j => j.id)).toEqual([...jobIds, tornId].sort());
+    expect(state.jobs.find(j => j.id === tornId)).toMatchObject({ id: tornId, start: null, prepared: null, abandoned: false });
+    expect(peakJson).toBeGreaterThan(1);
+    expect(peakJson).toBeLessThanOrEqual(4);
+    expect(listGenWhileJsonActive && jsonWhileListGenActive).toBe(true);
+    expect(readStreamSpy.mock.calls.filter(([p]) => p === tornPath)).toHaveLength(1);
+
+    // Corruption in an earlier control rejects deterministically after draining overlapped v2/generations/ list.
+    await fs.writeText(`v2/local-restore/jobs/${jobIds[0]}/abandoned.json`, json({ schema: 'lociview-local-restore-abandoned-1', jobId: jobIds[0], stage: 'beforeStart' }) + ' ');
+    let genListSettled = false;
+    listSpy.mockImplementation(async prefix => {
+      if (prefix.endsWith('v2/generations/')) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+        genListSettled = true;
+      }
+      return rawList(prefix);
+    });
+    statDone.clear();
+    await expect(readRestoreControls(fs, metadataLimits, false)).rejects.toThrow('receipt-invalid');
+    expect(genListSettled).toBe(true);
+
+    // Rejection from v2/generations/ list propagates cleanly after draining all worker reads.
+    await fs.writeText(`v2/local-restore/jobs/${jobIds[0]}/abandoned.json`, json({ schema: 'lociview-local-restore-abandoned-1', jobId: jobIds[0], stage: 'beforeStart' }));
+    statDone.clear();
+    listSpy.mockImplementation(async prefix => {
+      if (prefix.endsWith('v2/generations/')) throw Error('generations-list-fault');
+      return rawList(prefix);
+    });
+    await expect(readRestoreControls(fs, metadataLimits, false)).rejects.toThrow('generations-list-fault');
+    expect(activeJson).toBe(0);
+    readStreamSpy.mockRestore(); listSpy.mockRestore();
+  });
+
+  it('bounds concurrent stats/inspects in assertOutputSpace, BackupOutputJob.ids, prepareManualOutput, and displayFacts while draining failures', async () => {
+    // 1. assertOutputSpace bounds stat concurrency to <= 4 and detects missing/oversize in path order.
+    const fs = new TestFS();
+    for (let i = 0; i < 6; i++) await fs.writeText(`v2/packages/item-${i}.json`, `{"n":${i}}`);
+    const rawReadStream = fs.readStream.bind(fs);
+    let activeSpace = 0, peakSpace = 0;
+    const spaceSpy = vi.spyOn(fs, 'readStream').mockImplementation(async path => {
+      activeSpace++; peakSpace = Math.max(peakSpace, activeSpace);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      try { return await rawReadStream(path); } finally { activeSpace--; }
+    });
+    await assertOutputSpace(fs, 'v2/packages/', 1024);
+    expect(peakSpace).toBeGreaterThan(1);
+    expect(peakSpace).toBeLessThanOrEqual(4);
+    expect(activeSpace).toBe(0);
+    spaceSpy.mockImplementation(async path => {
+      activeSpace++;
+      await new Promise(resolve => setTimeout(resolve, 10));
+      try { return path.endsWith('item-1.json') ? null : rawReadStream(path); } finally { activeSpace--; }
+    });
+    await expect(assertOutputSpace(fs, 'v2/packages/', 1024)).rejects.toThrow('output-space-read');
+    expect(activeSpace).toBe(0);
+    spaceSpy.mockRestore();
+
+    // 2. BackupOutputJob.ids rejects unknown path before statting, and bounds stats <= 4 with clean failure drain.
+    const backupFs = new TestFS(), bIds = Array.from({ length: 6 }, () => newId());
+    for (const jid of bIds) {
+      await backupFs.writeText(`v2/packages/backup-output/${jid}/abandoned.json`, json({ schema: 'lociview-backup-output-abandoned-1', jobId: jid, stage: 'beforeStart' }));
+    }
+    const rawBReadStream = backupFs.readStream.bind(backupFs);
+    let activeB = 0, peakB = 0;
+    const bSpy = vi.spyOn(backupFs, 'readStream').mockImplementation(async path => {
+      activeB++; peakB = Math.max(peakB, activeB);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      try { return await rawBReadStream(path); } finally { activeB--; }
+    });
+    expect((await BackupOutputJob.ids(backupFs)).sort()).toEqual([...bIds].sort());
+    expect(peakB).toBeGreaterThan(1);
+    expect(peakB).toBeLessThanOrEqual(4);
+    expect(activeB).toBe(0);
+
+    bSpy.mockClear();
+    await backupFs.writeText(`v2/packages/backup-output/${bIds[0]}/unknown.txt`, 'bad');
+    await expect(BackupOutputJob.ids(backupFs)).rejects.toThrow('output-path');
+    expect(bSpy).not.toHaveBeenCalled();
+    await backupFs.remove(`v2/packages/backup-output/${bIds[0]}/unknown.txt`);
+
+    bSpy.mockImplementation(async path => {
+      activeB++;
+      await new Promise(resolve => setTimeout(resolve, 10));
+      try { return path.includes(bIds[1]!) ? null : rawBReadStream(path); } finally { activeB--; }
+    });
+    await expect(BackupOutputJob.ids(backupFs)).rejects.toThrow('output-input-missing');
+    expect(activeB).toBe(0);
+    bSpy.mockRestore();
+
+    // 3. BackupSourceCapture.prepareManualOutput runs bounded preflight openReadOnly and drains errors.
+    const wf = await workspaceFixture(), repObj = fixture().representationsById[id('rep')];
+    const provider = await readProjectScene(wf.source.read(), metadataLimits, developmentContentVerifier([
+      { variantFamilyId: repObj.variantFamilyId, representationId: repObj.id, payloadDigest: repObj.payloadDigest },
+    ]));
+    const readyHost = { read: async () => ({ state: 'ready' as const, source: wf.source, provider, publication: 'pub-preflight' }) };
+    const bases = { snapshot: async () => ({ records: [] }), readEvidence: async () => new Uint8Array() };
+    let activePreflight = 0, peakPreflight = 0;
+    const rawOpenReadOnly = wf.store.openReadOnly.bind(wf.store);
+    const manualStore: Pick<OriginBlobStore, 'openReadOnly'> = {
+      openReadOnly: async (ref, limits) => {
+        activePreflight++; peakPreflight = Math.max(peakPreflight, activePreflight);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        try { return await rawOpenReadOnly(ref, limits); } finally { activePreflight--; }
+      },
+    };
+    const manual = await BackupSourceCapture.prepareManualOutput(readyHost, wf.source.token, bases, manualStore, metadataLimits);
+    expect(manual.blobs.length).toBeGreaterThanOrEqual(2);
+    expect(peakPreflight).toBeGreaterThan(1);
+    expect(peakPreflight).toBeLessThanOrEqual(4);
+    expect(activePreflight).toBe(0);
+
+    const failingManualStore: Pick<OriginBlobStore, 'openReadOnly'> = {
+      openReadOnly: async (ref, limits) => {
+        activePreflight++;
+        await new Promise(resolve => setTimeout(resolve, 10));
+        try {
+          if (ref.digest === manual.blobs[0]!.sha256) throw Error('preflight-open-fault');
+          return await rawOpenReadOnly(ref, limits);
+        } finally { activePreflight--; }
+      },
+    };
+    await expect(BackupSourceCapture.prepareManualOutput(readyHost, wf.source.token, bases, failingManualStore, metadataLimits)).rejects.toThrow('preflight-open-fault');
+    expect(activePreflight).toBe(0);
+
+    // 4. WorkspaceBaseStore.displayFacts inspects semanticRefs concurrently (<= 4) and drains failures.
+    const outFs = new TestFS();
+    const casStore = new OriginBlobStore(outFs, { maxBlobBytes: L.blobBytes, maxChunkBytes: 65_536, maxChunks: 4096, metadata: metadataLimits }, lockManager());
+    for (const bodyRef of wf.capture.bodyRefs) {
+      const data = wf.bodies.get(bodyRef.digest)!;
+      await casStore.put(new Blob([data.slice().buffer]).stream(), bodyRef.mediaType, bodyRef);
+    }
+    const baseStore = new WorkspaceBaseStore(outFs, metadataLimits, wf.source.proof);
+    const outJob = await underWriteLease(outFs, async () => {
+      const inv = protectedWorkspaceInventory((await wf.source.inspectOriginal({ maxNodes: L.inspectionNodes, maxWork: L.inspectionWork })).candidates, []);
+      const j = await WorkspaceOutputJob.prepare(outFs, wf.capture, inv, { records: [] }, metadataLimits, '0.0.1').persist();
+      await j.generate(casStore);
+      const record = await baseStore.recordGenerated(j);
+      await j.baseRecorded(record);
+      return j;
+    });
+    void outJob;
+    let activeFacts = 0, peakFacts = 0;
+    const factStore: Pick<OriginBlobStore, 'inspect'> = {
+      inspect: async ref => {
+        activeFacts++; peakFacts = Math.max(peakFacts, activeFacts);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        try { return await casStore.inspect(ref); } finally { activeFacts--; }
+      },
+    };
+    const facts = await baseStore.displayFacts(factStore, []);
+    expect(facts).toHaveLength(1);
+    expect(peakFacts).toBeGreaterThan(1);
+    expect(peakFacts).toBeLessThanOrEqual(4);
+    expect(activeFacts).toBe(0);
+
+    const brokenFactStore: Pick<OriginBlobStore, 'inspect'> = {
+      inspect: async ref => {
+        activeFacts++;
+        await new Promise(resolve => setTimeout(resolve, 10));
+        try { return (ref as JsonObject).digest === manual.blobs[0]!.sha256 ? 'missing' : await casStore.inspect(ref); }
+        finally { activeFacts--; }
+      },
+    };
+    await expect(baseStore.displayFacts(brokenFactStore, [])).rejects.toThrow('contribution-base-payload-unavailable');
+    expect(activeFacts).toBe(0);
   });
 });

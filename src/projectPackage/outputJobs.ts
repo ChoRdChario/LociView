@@ -7,7 +7,7 @@ import { CleanOutputJob } from './cleanOutputJob';
 import { ReviewOutputJob } from './reviewOutputJob';
 import { cleanProtectedInventory } from './cleanSource';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
-import { json, withMetadataRead } from '../projectMetadata/persistence';
+import { json, runBoundedWorkers, withMetadataRead } from '../projectMetadata/persistence';
 import { WorkspaceBaseStore } from './workspaceBases';
 import { protectedWorkspaceInventory } from './protectedInventory';
 import { PACKAGE_LIMITS as L } from './contract';
@@ -99,5 +99,7 @@ async function validateFrozenProtection(fs: ProjectWorkspaceFS, job: OutputJob, 
   current: Awaited<ReturnType<typeof readProtectionSnapshot>>, inventory: ReturnType<OutputJob['frozenInventory']>, bodies: readonly { sha256: string; byteLength: number }[]) {
   job.assertOwner(fs); validateFrozenBases(job, current);
   if (json(inventory) !== json(job.frozenInventory())) return fail('output-frozen-inventory');
-  for (const b of bodies) if (await store.inspect({ algorithm: 'sha256', digest: b.sha256, byteLength: b.byteLength, mediaType: 'application/octet-stream' }) !== 'verified-present') return fail('output-protected-body-missing');
+  await runBoundedWorkers(bodies, 4, async b => {
+    if (await store.inspect({ algorithm: 'sha256', digest: b.sha256, byteLength: b.byteLength, mediaType: 'application/octet-stream' }) !== 'verified-present') return fail('output-protected-body-missing');
+  });
 }
