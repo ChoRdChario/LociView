@@ -46,6 +46,7 @@ import { assertOutputSpace } from '../src/projectPackage/outputSpace';
 import { WorkspaceBaseStore } from '../src/projectPackage/workspaceBases';
 import { WorkspaceOutputJob } from '../src/projectPackage/outputJob';
 import { ReviewArchive, writeReviewArchive } from '../src/projectPackage/reviewArchive';
+import { MemoryFS } from '../src/platform/fs';
 
 type Mutable<T> = { -readonly [K in keyof T]: Mutable<T[K]> };
 type Fixture<P extends PackagePurpose> = Mutable<PackageManifest & { purpose: P }>;
@@ -1502,6 +1503,109 @@ describe('connected Workspace ZIP generation and integrity (not admission or ext
     const rejected = expect(result).rejects.toMatchObject({ name: 'AbortError' }); await reading; abort.abort(); await rejected;
     expect(cancelled).toBe(true); expect(closed).toBe(false);
     await expect(WorkspaceArchive.inspect(h.file, metadataLimits, abort.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('verifies CAS archive bodies in a single pass with OriginBlobStore and rejects corrupted CAS objects and nested ZIPs', async () => {
+    const h = await workspaceFixture(), casFs = new MemoryFS();
+    const casStore = new OriginBlobStore(casFs, { maxBlobBytes: L.blobBytes, maxChunkBytes: L.chunkBytes, maxChunks: L.streamChunks, metadata: metadataLimits }, lockManager());
+    for (const ref of h.capture.bodyRefs) {
+      await casStore.put(new Blob([h.bodies.get(ref.digest)!.slice().buffer]).stream(), ref.mediaType, ref);
+    }
+    const parts: BlobPart[] = [];
+    const generated = await writeWorkspaceArchive(h.capture, casStore, new WritableStream({ write(b) { parts.push(b.slice() as BlobPart); } }), h.options);
+    const archive = await WorkspaceArchive.inspect(new Blob(parts), metadataLimits);
+    expect(archive.archive.sha256).toBe(generated.sha256);
+
+    // Corrupt a real CAS object behind openReadOnly -> single-pass checkedBlobStream must reject with BlobStoreError mismatch.
+    const objectPaths = await casFs.list('v2/cas/objects/');
+    const firstObj = objectPaths[0]!;
+    const origBytes = new Uint8Array(await (await casFs.readBytes(firstObj))!);
+    const badBytes = origBytes.slice(); badBytes[0] = badBytes[0]! ^ 1;
+    await casFs.writeBytes(firstObj, badBytes);
+    await expect(writeWorkspaceArchive(h.capture, casStore, new WritableStream(), h.options)).rejects.toThrow();
+
+    // Nested ZIP payload inside OriginBlobStore must still fail with nested-zip.
+    const nestedFs = new MemoryFS();
+    const nestedStore = new OriginBlobStore(nestedFs, { maxBlobBytes: L.blobBytes, maxChunkBytes: L.chunkBytes, maxChunks: L.streamChunks, metadata: metadataLimits }, lockManager());
+    for (const ref of h.capture.bodyRefs) {
+      const bytes = h.bodies.get(ref.digest)!.slice();
+      await nestedStore.put(new Blob([bytes.buffer]).stream(), ref.mediaType, ref);
+    }
+    const firstRef = h.capture.bodyRefs[0]!;
+    const receipt = JSON.parse((await nestedFs.readText(`v2/cas/sha256/${firstRef.digest.slice(0, 2)}/${firstRef.digest.slice(2)}.json`))!);
+    const zipSig = h.bodies.get(firstRef.digest)!.slice(); zipSig.set([0x50, 0x4b, 3, 4], 0);
+    await nestedFs.writeBytes(`v2/cas/objects/${receipt.objectId}.bin`, zipSig);
+    await expect(writeWorkspaceArchive(h.capture, nestedStore, new WritableStream(), h.options)).rejects.toThrow(/nested-zip/);
+  });
+
+  it('retains narrower CAS effective raw chunk/count limits and intrinsic AlteredView byte ownership during single-pass archive writing', async () => {
+    const h = await workspaceFixture();
+    class AlteredView extends Uint8Array {
+      override slice() { return this; }
+      override subarray(start = 0, end = this.length) { return new Uint8Array(end - start).fill(255); }
+    }
+
+    // 1. Narrower CAS maxChunkBytes (4 B) must still reject an unsplit raw CAS chunk before downstream splitting.
+    const narrowFs = new MemoryFS();
+    const narrowStore = new OriginBlobStore(narrowFs, { maxBlobBytes: L.blobBytes, maxChunkBytes: 4, maxChunks: L.streamChunks, metadata: metadataLimits }, lockManager());
+    for (const ref of h.capture.bodyRefs) {
+      const body = h.bodies.get(ref.digest)!;
+      expect(body.length).toBeGreaterThan(4);
+      await narrowStore.put(new ReadableStream({ start(c) { for (let at = 0; at < body.length; at += 4) c.enqueue(body.subarray(at, Math.min(at + 4, body.length))); c.close(); } }), ref.mediaType, ref);
+    }
+    const origNarrowRead = narrowFs.readStream.bind(narrowFs);
+    narrowFs.readStream = async (path: string) => {
+      const f = await origNarrowRead(path);
+      if (!f || !path.startsWith('v2/cas/objects/')) return f;
+      const body = new Uint8Array(await new Response(f.stream()).arrayBuffer());
+      return { size: body.length, stream: () => new ReadableStream({ start(c) { c.enqueue(body); c.close(); } }) };
+    };
+    await expect(writeWorkspaceArchive(h.capture, narrowStore, new WritableStream(), h.options)).rejects.toMatchObject({ code: 'limit' });
+
+    // 2. Narrower CAS maxChunks (1) must count empty raw reads before splitting.
+    const tightFs = new MemoryFS();
+    const tightCountStore = new OriginBlobStore(tightFs, { maxBlobBytes: L.blobBytes, maxChunkBytes: L.chunkBytes, maxChunks: 1, metadata: metadataLimits }, lockManager());
+    for (const ref of h.capture.bodyRefs) {
+      const body = h.bodies.get(ref.digest)!.slice();
+      await tightCountStore.put(new ReadableStream({ start(c) { c.enqueue(body); c.close(); } }), ref.mediaType, ref);
+    }
+    const origTightRead = tightFs.readStream.bind(tightFs);
+    tightFs.readStream = async (path: string) => {
+      const f = await origTightRead(path);
+      if (!f || !path.startsWith('v2/cas/objects/')) return f;
+      const body = new Uint8Array(await new Response(f.stream()).arrayBuffer());
+      return { size: body.length, stream: () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array(0)); c.enqueue(body); c.close(); } }) };
+    };
+    await expect(writeWorkspaceArchive(h.capture, tightCountStore, new WritableStream(), h.options)).rejects.toMatchObject({ code: 'limit' });
+
+    // 3. AlteredView subclass chunks behind real OriginBlobStore must produce exact archive digest & owned bytes.
+    const alteredFs = new MemoryFS();
+    const alteredStore = new OriginBlobStore(alteredFs, { maxBlobBytes: L.blobBytes, maxChunkBytes: L.chunkBytes, maxChunks: L.streamChunks, metadata: metadataLimits }, lockManager());
+    for (const ref of h.capture.bodyRefs) {
+      await alteredStore.put(new Blob([h.bodies.get(ref.digest)!.slice().buffer]).stream(), ref.mediaType, ref);
+    }
+    const origAlteredRead = alteredFs.readStream.bind(alteredFs);
+    alteredFs.readStream = async (path: string) => {
+      const f = await origAlteredRead(path);
+      if (!f || !path.startsWith('v2/cas/objects/')) return f;
+      const bytes = new Uint8Array(await new Response(f.stream()).arrayBuffer());
+      return { size: bytes.length, stream: () => new ReadableStream({ start(c) { c.enqueue(new AlteredView(bytes)); c.close(); } }) };
+    };
+    const parts: BlobPart[] = [];
+    const generated = await writeWorkspaceArchive(h.capture, alteredStore, new WritableStream({ write(b) { parts.push(b.slice() as BlobPart); } }), h.options);
+    const inspected = await WorkspaceArchive.inspect(new Blob(parts), metadataLimits);
+    expect(inspected.archive.sha256).toBe(generated.sha256);
+
+    // 4. Fallback external/mock openReadOnly returning AlteredView with ZIP signature must fail nested-zip from intrinsic bytes.
+    const zipAlteredStore: Pick<OriginBlobStore, 'openReadOnly'> = {
+      openReadOnly: async ref => {
+        const digestHex = String(ref.digest);
+        const bytes = h.bodies.get(digestHex)!.slice();
+        if (digestHex === h.capture.bodyRefs[0]!.digest) bytes.set([0x50, 0x4b, 3, 4], 0);
+        return { size: bytes.length, stream: () => new ReadableStream({ start(c) { c.enqueue(new AlteredView(bytes)); c.close(); } }) };
+      },
+    };
+    await expect(writeWorkspaceArchive(h.capture, zipAlteredStore, new WritableStream(), h.options)).rejects.toThrow(/nested-zip/);
   });
 });
 function payloads(m: Mutable<PackageManifest>): Entry[] {

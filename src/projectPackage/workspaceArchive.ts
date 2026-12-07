@@ -3,6 +3,7 @@ import { canonical } from '../domain/projectGraphSupport';
 import { capabilityFields, checkRequiredCapabilities } from '../projectMetadata/requiredCapabilities';
 import type { JsonValue } from '../domain/values';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
+import { readOnlyArchiveRawStream } from '../projectMetadata/blobStore';
 import { checkedBlobStream } from '../projectMetadata/blobStream';
 import { ProjectMetadataSource, type MetadataLimits } from '../projectMetadata/source';
 import { NativeSha256 } from '../nativeGs/sha256';
@@ -47,7 +48,8 @@ const zipOptions = (signal: AbortSignal) => ({ level: 0, bufferedWrite: false, d
 
 // Pull-sized views precede the second digest clone and zip.js's eager ChunkStream.
 // Hold at most one checked raw chunk; do not enqueue a large chunk's slices at once.
-export function workspaceInputChunks(input: ReadableStream<Uint8Array>, signal: AbortSignal, charge: () => void): ReadableStream<Uint8Array> {
+export function workspaceInputChunks(input: ReadableStream<Uint8Array>, signal: AbortSignal, charge: () => void,
+  ownRaw = false): ReadableStream<Uint8Array> {
   const reader = input.getReader(); let pending: Uint8Array | undefined, at = 0, reads = 0, released = false;
   const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
   const release = () => { pending = undefined; if (!released) { released = true; signal.removeEventListener('abort', onAbort); reader.releaseLock(); } };
@@ -61,10 +63,11 @@ export function workspaceInputChunks(input: ReadableStream<Uint8Array>, signal: 
           const result = await reader.read(); checkAbort(signal);
           if (result.done) { release(); controller.close(); return; }
           if (!(result.value instanceof Uint8Array) || result.value.length > L.chunkBytes) fail('zip-input-budget');
-          pending = result.value; at = 0;
+          pending = ownRaw || Object.getPrototypeOf(result.value) !== Uint8Array.prototype ? new Uint8Array(result.value) : result.value;
+          at = 0;
         }
-        const end = Math.min(at + 65_536, pending!.length);
-        controller.enqueue(pending!.subarray(at, end)); at = end;
+        const end = Math.min(at + 65_536, pending!.length), piece = pending!.subarray(at, end); at = end;
+        controller.enqueue(piece);
         if (at === pending!.length) pending = undefined;
       } catch (error) {
         try { await reader.cancel(error); } catch { /* Preserve original failure. */ }
@@ -159,14 +162,16 @@ export async function writePackageArchive(capture: Pick<WorkspaceSourceCapture, 
       const file = await measureArchive(options.timing, 'archive-body-open', () => store.openReadOnly(ref!, limits)); checkAbort(cancel.signal);
       if (file.size !== entry.byteLength) fail('workspace-body-size');
       let verified = false, prefixAt = 0; const prefix = new Uint8Array(4);
-      const guard = new TransformStream<Uint8Array, Uint8Array>({ transform(bytes, controller) {
-        charge();
-        const size = Math.min(4 - prefixAt, bytes.length); prefix.set(bytes.subarray(0, size), prefixAt); prefixAt += size;
-        if (prefixAt === 4) rejectNestedZip(prefix); controller.enqueue(bytes);
-      } });
-      const divided = workspaceInputChunks(file.stream(), cancel.signal, charge);
+      const sourceStream = readOnlyArchiveRawStream(file, { digest: entry.sha256, byteLength: entry.byteLength }, cancel.signal);
+      const divided = workspaceInputChunks(sourceStream ?? file.stream(), cancel.signal, charge, !sourceStream);
       const stream = checkedBlobStream(divided, { ...limits, maxChunkBytes: 65_536 }, () => { verified = true; },
-        { digest: entry.sha256, byteLength: entry.byteLength }, cancel.signal).pipeThrough(guard);
+        { digest: entry.sha256, byteLength: entry.byteLength }, cancel.signal, undefined, bytes => {
+          charge();
+          if (prefixAt < 4) {
+            const size = Math.min(4 - prefixAt, bytes.length); prefix.set(bytes.subarray(0, size), prefixAt); prefixAt += size;
+            if (prefixAt === 4) rejectNestedZip(prefix);
+          }
+        });
       try { await measureArchive(options.timing, 'archive-body-add', () => writer.add(entry.path, { readable: stream, size: entry.byteLength } as ReadableReader & { size: number }, zipOptions(cancel.signal))); }
       finally { try { await stream.cancel(); } catch { /* Entry codec may still own the stream. */ } }
       if (!verified) fail('workspace-body-incomplete'); checkAbort(cancel.signal);

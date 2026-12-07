@@ -46,7 +46,7 @@ export function adjacentGsBound(value: number, up: boolean): number {
   const bits = d.getBigUint64(0,false); d.setBigUint64(0,bits + ((value > 0) === up ? 1n : -1n),false);
   const n = d.getFloat64(0,false); return Number.isFinite(n) ? n === 0 ? 0 : n : fail();
 }
-const GS_CHUNK_BYTES = 65536;
+const GS_CHUNK_BYTES = 65536, GS_PREFETCH_SLOTS = 4;
 const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const zero = (n: number) => n === 0 ? 0 : n;
 const ownContext = (context?: GsContext) => context &&
@@ -57,16 +57,45 @@ export function captureGsBlob(input: Blob): Blob {
   return Blob.prototype.slice.call(input,0,input.size,input.type);
 }
 /** Bound the producer itself, including platforms whose native stream chunks vary. */
-export function gsBlobStream(file: Blob): ReadableStream<Uint8Array> {
-  let offset=0,cancelled=false;
-  return new ReadableStream<Uint8Array>({async pull(controller){
-    if(offset===file.size){controller.close();return;}
-    const end=Math.min(file.size,offset+GS_CHUNK_BYTES);
-    const bytes=new Uint8Array(await Blob.prototype.slice.call(file,offset,end).arrayBuffer());
-    if(cancelled)return;
-    if(bytes.length!==end-offset)throw Error('GS source read changed');
-    offset=end;controller.enqueue(bytes);
-  },cancel(){cancelled=true;}},{highWaterMark:0});
+export function gsBlobStream(file: Blob, signal?: AbortSignal): ReadableStream<Uint8Array> {
+  let issued = 0, closed = false;
+  const queue: { expected: number; promise: Promise<ArrayBuffer> }[] = [];
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    queue.length = 0;
+    signal?.removeEventListener('abort', cleanup);
+  };
+  signal?.addEventListener('abort', cleanup, { once: true });
+  const fill = () => {
+    while (!closed && !signal?.aborted && queue.length < GS_PREFETCH_SLOTS && issued < file.size) {
+      const end = Math.min(file.size, issued + GS_CHUNK_BYTES);
+      const promise = Blob.prototype.slice.call(file, issued, end).arrayBuffer();
+      void promise.catch(() => {});
+      queue.push({ expected: end - issued, promise });
+      issued = end;
+    }
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (signal?.aborted) throw signal.reason ?? new DOMException('Operation aborted', 'AbortError');
+        if (closed) return;
+        fill();
+        const next = queue.shift();
+        if (!next) { cleanup(); controller.close(); return; }
+        const bytes = new Uint8Array(await next.promise);
+        if (signal?.aborted) throw signal.reason ?? new DOMException('Operation aborted', 'AbortError');
+        if (closed) return;
+        if (bytes.length !== next.expected) throw Error('GS source read changed');
+        controller.enqueue(bytes);
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+    },
+    cancel() { cleanup(); },
+  }, { highWaterMark: 0 });
 }
 
 /** Existing byte API owns input and context synchronously; original bits are returned. */
@@ -83,7 +112,7 @@ export async function inspectGsPly(input: Uint8Array, limits: FileValidationLimi
 }
 export async function inspectGsPlyFile(input: Blob, limits: FileValidationLimits, context?: GsContext, signal?: AbortSignal): Promise<ValidatedGsFile> {
   const file=captureGsBlob(input),captured=ownContext(context);
-  return {...await inspectGsPlyStream({size:file.size,stream:()=>gsBlobStream(file)},limits,captured,signal),file};
+  return {...await inspectGsPlyStream({size:file.size,stream:()=>gsBlobStream(file,signal)},limits,captured,signal),file};
 }
 
 function parseGsHeader(bytes: Uint8Array, byteLength: number, limits: FileValidationLimits) {
@@ -122,7 +151,7 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
   if(!Number.isSafeInteger(byteLength)||byteLength<=0||byteLength>limits.maxFileBytes)return fileError('GSがこの検証の上限を超えています。');
   context=ownContext(context);signal?.throwIfAborted();
   const reader=input.stream().getReader(),hash=new NativeSha256();
-  let pending=new Uint8Array(0),pendingView=new DataView(pending.buffer),pendingF32:Float32Array|null=null,at=0,observed=0,reads=0;
+  let pending=new Uint8Array(0),at=0,observed=0,reads=0;
   const abort=()=>signal?.throwIfAborted();
   const onAbort=()=>{void reader.cancel(signal?.reason).catch(()=>{});};
   signal?.addEventListener('abort',onAbort,{once:true});
@@ -132,8 +161,7 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
       if(++reads>byteLength+1)return fail(); // Includes empty chunks and final EOF.
       if(next.done){if(observed!==byteLength)return fail();return false;}
       if(!(next.value instanceof Uint8Array)||next.value.length>GS_CHUNK_BYTES||next.value.length>byteLength-observed)return fail();
-      pending=next.value.slice();pendingView=new DataView(pending.buffer,pending.byteOffset,pending.byteLength);
-      pendingF32=LITTLE_ENDIAN&&(pending.byteOffset&3)===0?new Float32Array(pending.buffer,pending.byteOffset,pending.byteLength>>>2):null;
+      pending=next.value.slice();
       at=0;observed+=pending.length;hash.update(pending);
     }
     return true;
@@ -151,16 +179,23 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
       }
     }
     const {offset,degree,count,stride,properties}=parseGsHeader(header.subarray(0,length),byteLength,limits);
-    const record=new Uint8Array(stride),recordView=new DataView(record.buffer);
-    const recordF32=LITTLE_ENDIAN?new Float32Array(record.buffer):null;
-    const readRecord=async(target:Uint8Array)=>{
-      let copied=0;
-      while(copied<target.length){
-        if(!await available())return fail();
-        const take=Math.min(target.length-copied,pending.length-at);
-        target.set(pending.subarray(at,at+take),copied);at+=take;copied+=take;
-      }
-    };
+  const aligned = new Uint8Array(GS_CHUNK_BYTES + stride), alignedView = new DataView(aligned.buffer);
+  const alignedF32 = LITTLE_ENDIAN ? new Float32Array(aligned.buffer) : null;
+  let alignedLen = pending.length - at, alignedAt = 0;
+  if (alignedLen) aligned.set(pending.subarray(at), 0);
+  const pullPayload = async (): Promise<boolean> => {
+    for (;;) {
+      abort(); const next = await reader.read(); abort();
+      if (++reads > byteLength + 1) return fail();
+      if (next.done) { if (observed !== byteLength) return fail(); return false; }
+      if (!(next.value instanceof Uint8Array) || next.value.length > GS_CHUNK_BYTES || next.value.length > byteLength - observed) return fail();
+      if (!next.value.length) continue;
+      aligned.set(next.value, alignedLen);
+      const added = aligned.subarray(alignedLen, alignedLen + next.value.length);
+      observed += added.length; alignedLen += added.length; hash.update(added);
+      return true;
+    }
+  };
   const transform=context?.representationToAsset ?? { translation:[0,0,0], rotationXYZW:[0,0,0,1], uniformScale:1, reflection:'none' };
   const fields=new ProjectRecordFields(); fields.transform(transform,[],true); if(fields.unknown) return fail();
   const q=transform.rotationXYZW as number[], rotation=gsRotation([q[3]!,q[0]!,q[1]!,q[2]!]), scale=transform.uniformScale as number;
@@ -171,28 +206,48 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
   const translation=transform.translation as number[], tx=translation[0]!, ty=translation[1]!, tz=translation[2]!;
   let min0=Infinity,min1=Infinity,min2=Infinity,max0=-Infinity,max1=-Infinity,max2=-Infinity,size0=1,size1=1,size2=1;
   const bands=(degree+1)**2,weights=Float64Array.from({length:bands},(_,k)=>Math.sqrt((2*Math.floor(Math.sqrt(k))+1)/(4*Math.PI)));
-  const propCount=properties.length, v=new Float64Array(propCount);
+  const propCount=properties.length, v=alignedF32 ? null : new Float64Array(propCount);
   let nonempty=false,displayIssue:string|null=null; const rest=3*(bands-1), end=9+rest;
   for(let row=0;row<count;row++) {
-    abort();let view:DataView,f32:Float32Array|null,base:number;
-    if(pending.length-at>=stride){view=pendingView;f32=pendingF32;base=at;at+=stride;}
-    else{await readRecord(record);abort();view=recordView;f32=recordF32;base=0;}
-    if(f32&&(base&3)===0){
-      const fBase=base>>>2;
-      for(let k=0;k<propCount;k++){const value=f32[fBase+k]!;if(!Number.isFinite(value))return fail();v[k]=value;}
+    abort();
+    if(alignedLen-alignedAt<stride) {
+      const rem=alignedLen-alignedAt;
+      if(rem)aligned.copyWithin(0,alignedAt,alignedLen);
+      alignedAt=0;alignedLen=rem;
+      while(alignedLen<stride){if(!await pullPayload())return fail();abort();}
+    }
+    const rowAt=alignedAt; alignedAt+=stride;
+    let px:number,py:number,pz:number,op:number,ls0:number,ls1:number,ls2:number,qw:number,qx:number,qy:number,qz:number;
+    if(alignedF32){
+      const fBase=rowAt>>>2;
+      for(let k=0;k<propCount;k++){if(!Number.isFinite(alignedF32[fBase+k]!))return fail();}
+      for(let channel=0;channel<3;channel++){
+        let bound=.5+Math.abs(alignedF32[fBase+6+channel]!)*weights[0]!;
+        const coeffBase=fBase+9+channel*(bands-1);
+        for(let k=1;k<bands;k++){const coefficient=alignedF32[coeffBase+k-1]!;
+          bound+=Math.abs(coefficient)*weights[k]!;if(Math.abs(coefficient)>65536)displayIssue='このGSの係数は表示できる範囲を超えています。原本は保持しています。';}
+        const linearBound=gsLinear(bound);
+        if(!Number.isFinite(linearBound)||linearBound>65504)displayIssue='このGSの色は表示できる範囲を超えています。原本は保持しています。';
+      }
+      px=alignedF32[fBase]!;py=alignedF32[fBase+1]!;pz=alignedF32[fBase+2]!;
+      op=alignedF32[fBase+end]!;
+      ls0=alignedF32[fBase+end+1]!;ls1=alignedF32[fBase+end+2]!;ls2=alignedF32[fBase+end+3]!;
+      qw=alignedF32[fBase+end+4]!;qx=alignedF32[fBase+end+5]!;qy=alignedF32[fBase+end+6]!;qz=alignedF32[fBase+end+7]!;
     }else{
-      for(let k=0;k<propCount;k++){const value=view.getFloat32(base+k*4,true);if(!Number.isFinite(value))return fail();v[k]=value;}
+      for(let k=0;k<propCount;k++){const value=alignedView.getFloat32(rowAt+k*4,true);if(!Number.isFinite(value))return fail();v![k]=value;}
+      for(let channel=0;channel<3;channel++){
+        let bound=.5;
+        const coeffBase=9+channel*(bands-1);
+        for(let k=0;k<bands;k++){const coefficient=v![k===0?6+channel:coeffBase+k-1]!;
+          bound+=Math.abs(coefficient)*weights[k]!;if(k>0&&Math.abs(coefficient)>65536)displayIssue='このGSの係数は表示できる範囲を超えています。原本は保持しています。';}
+        const linearBound=gsLinear(bound);
+        if(!Number.isFinite(linearBound)||linearBound>65504)displayIssue='このGSの色は表示できる範囲を超えています。原本は保持しています。';
+      }
+      px=v![0]!;py=v![1]!;pz=v![2]!;
+      op=v![end]!;
+      ls0=v![end+1]!;ls1=v![end+2]!;ls2=v![end+3]!;
+      qw=v![end+4]!;qx=v![end+5]!;qy=v![end+6]!;qz=v![end+7]!;
     }
-    for(let channel=0;channel<3;channel++){
-      let bound=.5;
-      const coeffBase=9+channel*(bands-1);
-      for(let k=0;k<bands;k++){const coefficient=v[k===0?6+channel:coeffBase+k-1]!;
-        bound+=Math.abs(coefficient)*weights[k]!;if(k>0&&Math.abs(coefficient)>65536)displayIssue='このGSの係数は表示できる範囲を超えています。原本は保持しています。';}
-      const linearBound=gsLinear(bound);
-      if(!Number.isFinite(linearBound)||linearBound>65504)displayIssue='このGSの色は表示できる範囲を超えています。原本は保持しています。';
-    }
-    const ls0=v[end+1]!,ls1=v[end+2]!,ls2=v[end+3]!;
-    const qw=v[end+4]!,qx=v[end+5]!,qy=v[end+6]!,qz=v[end+7]!;
     const qNorm=Math.sqrt(((qw*qw+qx*qx)+qy*qy)+qz*qz);
     if(!(qNorm>0)||!Number.isFinite(qNorm))return fail();
     let nw=qw/qNorm,nx=qx/qNorm,ny=qy/qNorm,nz=qz/qNorm;
@@ -218,7 +273,6 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
     if(!Number.isFinite(c12))return fail();
     const c22=zero(((r20*var0)*r20+(r21*var1)*r21)+(r22*var2)*r22);
     if(!Number.isFinite(c22)||c22<=0)return fail();
-    const px=v[0]!,py=v[1]!,pz=v[2]!;
     const m0=zero(((l00*px+l01*py)+l02*pz)+tx);
     const m1=zero(((l10*px+l11*py)+l12*pz)+ty);
     const m2=zero(((l20*px+l21*py)+l22*pz)+tz);
@@ -234,7 +288,7 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
     if(!Number.isFinite(m0)||!Number.isFinite(m1)||!Number.isFinite(m2)||
       !Number.isFinite(a00)||a00<=0||!Number.isFinite(a01)||!Number.isFinite(a02)||
       !Number.isFinite(a11)||a11<=0||!Number.isFinite(a12)||!Number.isFinite(a22)||a22<=0)return fail();
-    if(gsOpacity(v[end]!)<.5/255) continue; nonempty=true;
+    if(gsOpacity(op)<.5/255) continue; nonempty=true;
     const rad0=4*Math.sqrt(a00),rad1=4*Math.sqrt(a11),rad2=4*Math.sqrt(a22);
     min0=Math.min(min0,m0-rad0);max0=Math.max(max0,m0+rad0);size0=Math.max(size0,Math.abs(m0),rad0);
     min1=Math.min(min1,m1-rad1);max1=Math.max(max1,m1+rad1);size1=Math.max(size1,Math.abs(m1),rad1);
@@ -251,7 +305,7 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
       Math.abs(retained.min[k]!-bounds.min[k]!)>16*Number.EPSILON*sizes[k]! || Math.abs(retained.max[k]!-bounds.max[k]!)>16*Number.EPSILON*sizes[k]!) return fail();
     bounds={ min:[...retained.min], max:[...retained.max] };
   }
-    if(await available())return fail();abort();
+    if(alignedAt<alignedLen || await pullPayload())return fail();abort();
     return {kind:'gs',degree,count,headerBytes:offset,stride,displayIssue,bounds,materials:[],surfaceRanges:[{kind:'splatSample',count}],digest:hash.digestHex(),byteLength};
   } finally {
     signal?.removeEventListener('abort',onAbort);

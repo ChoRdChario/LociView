@@ -9,20 +9,23 @@ export class BlobStoreError extends Error {
   }
 }
 
+const throwIfAborted = (signal?: AbortSignal) => {
+  if (signal?.aborted) throw signal.reason ?? new DOMException('Operation aborted', 'AbortError');
+};
+
 /** One pull at a time; never buffer a whole body or tee an unbounded stream. */
 export function checkedBlobStream(input: ReadableStream<Uint8Array>, limits: BlobStreamLimits,
   complete: (digest: BlobDigest) => void, expected?: BlobDigest, signal?: AbortSignal,
-  failed?: (error: unknown) => Promise<void>): ReadableStream<Uint8Array> {
+  failed?: (error: unknown) => Promise<void>, onChunk?: (chunk: Uint8Array) => void): ReadableStream<Uint8Array> {
   const reader = input.getReader(), hash = new NativeSha256();
   let byteLength = 0, chunks = 0, released = false, cancelled = false;
-  const abort = () => { if (signal?.aborted) throw signal.reason ?? new DOMException('Operation aborted', 'AbortError'); };
   const onAbort = () => { void reader.cancel(signal?.reason).catch(() => {}); };
   const release = () => { if (!released) { released = true; signal?.removeEventListener('abort', onAbort); reader.releaseLock(); } };
   signal?.addEventListener('abort', onAbort, { once: true });
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        abort(); if (cancelled) return; const r = await reader.read(); abort(); if (cancelled) return;
+        throwIfAborted(signal); if (cancelled) return; const r = await reader.read(); throwIfAborted(signal); if (cancelled) return;
         if (r.done) {
           const digest = { digest: hash.digestHex(), byteLength };
           if (expected && (digest.digest !== expected.digest || byteLength !== expected.byteLength)) throw new BlobStoreError('mismatch');
@@ -38,12 +41,12 @@ export function checkedBlobStream(input: ReadableStream<Uint8Array>, limits: Blo
         for (let at = 0; at < chunk.length; at += 65_536) {
           hash.update(chunk.subarray(at, Math.min(at + 65_536, chunk.length)));
           if (at + 65_536 < chunk.length && performance.now() - started >= 8) {
-            abort(); if (cancelled) return;
+            throwIfAborted(signal); if (cancelled) return;
             await yieldTask();
-            abort(); if (cancelled) return; started = performance.now();
+            throwIfAborted(signal); if (cancelled) return; started = performance.now();
           }
         }
-        byteLength += chunk.byteLength; controller.enqueue(chunk);
+        byteLength += chunk.byteLength; onChunk?.(chunk); controller.enqueue(chunk);
       } catch (error) {
         try { await reader.cancel(error); } catch { /* Preserve original failure. */ }
         release(); try { await failed?.(error); } catch { /* Original failure still rejects the stream. */ }
@@ -52,6 +55,84 @@ export function checkedBlobStream(input: ReadableStream<Uint8Array>, limits: Blo
     },
     async cancel(reason) { cancelled = true; try { await reader.cancel(reason); } finally { release(); } },
   }, { highWaterMark: 0 });
+}
+
+/** Enforce raw read budgets/types and own/normalize raw chunks before downstream splitting. */
+export function ownedBoundedBlobStream(input: ReadableStream<Uint8Array>, limits: BlobStreamLimits,
+  expected: BlobDigest, signal?: AbortSignal): ReadableStream<Uint8Array> {
+  const reader = input.getReader();
+  let byteLength = 0, chunks = 0, released = false, cancelled = false;
+  const onAbort = () => { void reader.cancel(signal?.reason).catch(() => {}); };
+  const release = () => { if (!released) { released = true; signal?.removeEventListener('abort', onAbort); reader.releaseLock(); } };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        throwIfAborted(signal); if (cancelled) return;
+        if (expected.byteLength > limits.maxBlobBytes) throw new BlobStoreError('limit');
+        const r = await reader.read(); throwIfAborted(signal); if (cancelled) return;
+        if (r.done) {
+          if (byteLength !== expected.byteLength) throw new BlobStoreError('mismatch');
+          controller.close(); release(); return;
+        }
+        if (!(r.value instanceof Uint8Array)) throw new BlobStoreError('invalid');
+        if (r.value.byteLength > expected.byteLength - byteLength) throw new BlobStoreError('mismatch');
+        if (++chunks > limits.maxChunks || r.value.byteLength > limits.maxChunkBytes || r.value.byteLength > limits.maxBlobBytes - byteLength)
+          throw new BlobStoreError('limit');
+        const chunk = new Uint8Array(r.value);
+        if (chunk.byteLength !== r.value.byteLength) throw new BlobStoreError('invalid');
+        byteLength += chunk.byteLength;
+        controller.enqueue(chunk);
+      } catch (error) {
+        try { await reader.cancel(error); } catch { /* Preserve original failure. */ }
+        release(); controller.error(error);
+      }
+    },
+    async cancel(reason) { cancelled = true; try { await reader.cancel(reason); } finally { release(); } },
+  }, { highWaterMark: 0 });
+}
+
+/** Verify an already captured immutable Blob via its native stream without extra chunk copies. */
+export async function verifyStoredBlob(blob: Blob, limits: BlobStreamLimits, expected: BlobDigest,
+  signal?: AbortSignal, failed?: (error: unknown) => Promise<void>): Promise<void> {
+  const failMismatch = async (): Promise<never> => {
+    const error = new BlobStoreError('mismatch');
+    try { await failed?.(error); } catch { /* Original mismatch remains authoritative. */ }
+    throw error;
+  };
+  throwIfAborted(signal);
+  const nativeBlob = blob instanceof Blob ? Blob.prototype.slice.call(blob) : undefined;
+  if (!nativeBlob || nativeBlob.size !== expected.byteLength) return failMismatch();
+  if (nativeBlob.size > limits.maxBlobBytes) throw new BlobStoreError('limit');
+  const maxChunks = Math.max(limits.maxChunks, Math.min(Number.MAX_SAFE_INTEGER, expected.byteLength + 1));
+  const reader = Blob.prototype.stream.call(nativeBlob).getReader(), hash = new NativeSha256();
+  const onAbort = () => { void reader.cancel(signal?.reason).catch(() => {}); };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  let observed = 0, chunks = 0;
+  try {
+    for (;;) {
+      throwIfAborted(signal);
+      const r = await reader.read();
+      throwIfAborted(signal);
+      if (r.done) break;
+      if (!(r.value instanceof Uint8Array)) throw new BlobStoreError('invalid');
+      if (r.value.byteLength > expected.byteLength - observed) return failMismatch();
+      if (++chunks > maxChunks || r.value.byteLength > limits.maxBlobBytes - observed) throw new BlobStoreError('limit');
+      let started = performance.now();
+      for (let at = 0; at < r.value.byteLength; at += 65_536) {
+        hash.update(r.value.subarray(at, Math.min(at + 65_536, r.value.byteLength)));
+        if (at + 65_536 < r.value.byteLength && performance.now() - started >= 8) {
+          throwIfAborted(signal); await yieldTask(); throwIfAborted(signal); started = performance.now();
+        }
+      }
+      observed += r.value.byteLength;
+    }
+    if (observed !== expected.byteLength || hash.digestHex() !== expected.digest) return failMismatch();
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    try { await reader.cancel(); } catch { /* Preserve original verification failure. */ }
+    reader.releaseLock();
+  }
 }
 
 /** Stored files choose their own chunk partition. Split without copying a whole large chunk. */

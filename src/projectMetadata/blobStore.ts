@@ -4,7 +4,7 @@ import { ProjectRecordFields } from '../domain/projectRecordFields';
 import { cloneCanonicalValue, type JsonObject } from '../domain/values';
 import { checkLimits, type MetadataLimits } from './format';
 import { assertTextPreparation, newId, readReceipt, readReceiptSnapshot, underWriteLease, writeReceipt, type MetadataReadPorts } from './persistence';
-import { BlobStoreError, checkedBlobStream, storedBlobStream, type BlobDigest, type BlobStreamLimits } from './blobStream';
+import { BlobStoreError, checkedBlobStream, ownedBoundedBlobStream, storedBlobStream, verifyStoredBlob, type BlobDigest, type BlobStreamLimits } from './blobStream';
 
 export interface StoredBlobRef extends BlobDigest { readonly algorithm: 'sha256'; readonly mediaType: string }
 export type BlobPresence = 'verified-present' | 'missing' | 'suspect' | 'unverified';
@@ -16,6 +16,14 @@ const root = 'v2/cas', lockId = 'v2-cas';
 const receiptPath = (hash: string) => `${root}/sha256/${hash.slice(0, 2)}/${hash.slice(2)}.json`;
 const objectPath = (id: string) => `${root}/objects/${id}.bin`;
 const suspectPath = (hash: string) => `${root}/suspect/${hash}.json`;
+const readOnlyRawSources = new WeakMap<WorkspaceReadableFile, { file: WorkspaceReadableFile; ref: StoredBlobRef; limits: BlobStreamLimits }>();
+
+/** Internal archive builder handoff; verifies raw CAS bytes once instead of twice while retaining effective limits and ownership. */
+export function readOnlyArchiveRawStream(file: WorkspaceReadableFile, expected: BlobDigest, signal?: AbortSignal): ReadableStream<Uint8Array> | null {
+  const entry = readOnlyRawSources.get(file);
+  if (!entry || entry.ref.digest !== expected.digest || entry.ref.byteLength !== expected.byteLength || entry.file.size !== expected.byteLength) return null;
+  return ownedBoundedBlobStream(entry.file.stream(), entry.limits, expected, signal);
+}
 
 /** Origin-scoped body service. Fixed namespace/lock, never a Project's writer. */
 export class OriginBlobStore {
@@ -127,7 +135,7 @@ export class OriginBlobStore {
   /** Verified stream without diagnostic writes or lock acquisition, including on corruption. */
   private blobView(file: WorkspaceReadableFile, ref: StoredBlobRef,
     checked: (input: ReadableStream<Uint8Array>, complete: () => void) => ReadableStream<Uint8Array>,
-    failed?: (error: unknown) => Promise<void>): Pick<WorkspaceReadableFile, 'blob'> {
+    failed?: (error: unknown) => Promise<void>, direct = false): Pick<WorkspaceReadableFile, 'blob'> {
     if (!file.blob) return {};
     return { blob: async () => {
       // Verify the captured snapshot itself, never a different stream or later open.
@@ -137,6 +145,10 @@ export class OriginBlobStore {
         const error = new BlobStoreError('mismatch');
         try { await failed?.(error); } catch { /* Original mismatch remains authoritative. */ }
         throw error;
+      }
+      if (direct) {
+        await verifyStoredBlob(blob, this.limits, ref, undefined, failed);
+        return blob;
       }
       let complete = false;
       const reader = checked(blob.stream(), () => { complete = true; }).getReader();
@@ -153,14 +165,16 @@ export class OriginBlobStore {
   async openReadOnly(input: JsonObject | StoredBlobRef, ceiling: BlobStreamLimits = this.limits): Promise<WorkspaceReadableFile> {
     for (const n of [ceiling.maxBlobBytes, ceiling.maxChunkBytes, ceiling.maxChunks])
       if (!Number.isSafeInteger(n) || n <= 0) throw new BlobStoreError('invalid');
-    const limits = { maxBlobBytes: Math.min(ceiling.maxBlobBytes, this.limits.maxBlobBytes),
-      maxChunkBytes: Math.min(ceiling.maxChunkBytes, this.limits.maxChunkBytes), maxChunks: Math.min(ceiling.maxChunks, this.limits.maxChunks) };
+    const limits = Object.freeze({ maxBlobBytes: Math.min(ceiling.maxBlobBytes, this.limits.maxBlobBytes),
+      maxChunkBytes: Math.min(ceiling.maxChunkBytes, this.limits.maxChunkBytes), maxChunks: Math.min(ceiling.maxChunks, this.limits.maxChunks) });
     const ref = this.ref(input), observation = await this.observe(ref);
     if (observation.presence !== 'verified-present') throw new BlobStoreError('unverified');
     const { file } = observation;
     if (file.size > limits.maxBlobBytes) throw new BlobStoreError('limit');
     const checked = (input: ReadableStream<Uint8Array>, complete: () => void) => checkedBlobStream(input, limits, complete, ref);
-    return { size: file.size, stream: () => checked(file.stream(), () => {}), ...this.blobView(file, ref, checked) };
+    const view: WorkspaceReadableFile = { size: file.size, stream: () => checked(file.stream(), () => {}), ...this.blobView(file, ref, checked) };
+    readOnlyRawSources.set(view, { file, ref, limits });
+    return view;
   }
   async open(input: JsonObject | StoredBlobRef): Promise<WorkspaceReadableFile> {
     const { ref, file } = await this.readStored(input);
@@ -172,7 +186,7 @@ export class OriginBlobStore {
       }
     };
     const checked = (input: ReadableStream<Uint8Array>, complete: () => void) => storedBlobStream(input, this.limits, ref, complete, undefined, failed);
-    return { size: file.size, stream: () => checked(file.stream(), () => {}), ...this.blobView(file, ref, checked, failed) };
+    return { size: file.size, stream: () => checked(file.stream(), () => {}), ...this.blobView(file, ref, checked, failed, true) };
   }
   /** Export/suspected corruption requires a complete byte verification, unlike metadata-only inspection. */
   async verify(input: JsonObject | StoredBlobRef, signal?: AbortSignal): Promise<void> {

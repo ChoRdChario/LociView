@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { checkedBlobStream } from '../src/projectMetadata/blobStream';
+import { checkedBlobStream, ownedBoundedBlobStream } from '../src/projectMetadata/blobStream';
 import { NativeSha256 } from '../src/nativeGs/sha256';
 import { createHash } from 'node:crypto';
 import * as taskYield from '../src/core/taskYield';
@@ -102,5 +102,34 @@ describe('checksum reader ownership and cancelled EOF', () => {
       }
     } finally { finish(); await reader.cancel().catch(() => {}); reader.releaseLock(); }
     expect(input.locked).toBe(false);
+  });
+
+  it('ownedBoundedBlobStream rejects held EOF after cancel without closing as complete and enforces pre-split limits', async () => {
+    const bytes = new Uint8Array([1, 2, 3, 4]), expected = digest(bytes);
+    let finish!: () => void, entered!: () => void, sent = false;
+    const gate = new Promise<void>(r => { finish = r; }), pending = new Promise<void>(r => { entered = r; });
+    const cancel = vi.fn();
+    const input = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        if (!sent) { sent = true; c.enqueue(bytes); return; }
+        entered(); await gate; c.close();
+      },
+      cancel,
+    }, { highWaterMark: 0 });
+    const reader = ownedBoundedBlobStream(input, { maxBlobBytes: 1024, maxChunkBytes: 4, maxChunks: 4 }, expected).getReader();
+    try {
+      expect((await reader.read()).value).toEqual(bytes);
+      const ending = reader.read();
+      await pending;
+      await reader.cancel('stopped');
+      finish();
+      expect((await ending).done).toBe(true);
+      expect(cancel).toHaveBeenCalledWith('stopped');
+    } finally { finish(); await reader.cancel().catch(() => {}); reader.releaseLock(); }
+
+    const truncated = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array([1, 2])); c.close(); } });
+    const truncReader = ownedBoundedBlobStream(truncated, limits, expected).getReader();
+    await expect(async () => { while (!(await truncReader.read()).done) {} }).rejects.toMatchObject({ code: 'mismatch' });
+    truncReader.releaseLock();
   });
 });

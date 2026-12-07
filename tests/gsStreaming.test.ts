@@ -1,5 +1,5 @@
 import {describe,it,expect,vi} from 'vitest';
-import {inspectGsPly,inspectGsPlyFile,inspectGsPlyStream} from '../src/projectFiles/gsPly';
+import {inspectGsPly,inspectGsPlyFile,inspectGsPlyStream,gsBlobStream} from '../src/projectFiles/gsPly';
 import {validationModelFile,prepareValidationModel} from '../src/projectFiles/initialProject';
 import {digest} from '../src/projectMetadata/persistence';
 import {gsFixture} from './helpers/gsFixture';
@@ -117,5 +117,82 @@ describe('01d identical GS inspection over bounded source partitions',()=>{
     const aborted=inspectGsPlyStream({size:bytes.length,stream:()=>new ReadableStream({pull(c){if(first){first=false;c.enqueue(bytes.slice(0,source.headerBytes+2));}else controller.abort();}},{highWaterMark:0})},limits,undefined,controller.signal);
     await expect(aborted).rejects.toMatchObject({name:'AbortError'});
     await expect(inspectGsPlyStream({size:bytes.length,stream:()=>new ReadableStream({pull(c){c.enqueue(new Uint8Array([0,10]));},cancel(){throw Error('cleanup-fault');}},{highWaterMark:0})},limits)).rejects.toThrow('読み込めません');
+  });
+
+  it('matches aligned fast path identically on unaligned headers (mod 4 !== 0), large chunks and EOF faults',async()=>{
+    const sample=gsFixture(4),source=await inspectGsPly(sample,limits),template=new DataView(sample.buffer,sample.byteOffset+source.headerBytes,source.stride);
+    const base=Array.from({length:source.stride/4},(_,i)=>template.getFloat32(i*4,true));
+    const rows=Array.from({length:512},(_,i)=>{const row=[...base];row[0]=(i%9)/8;row[6]=i%3?-0.2:0.35;row[9+i%72]=i%2?0.12:-0.08;row[81]=i%7===0?-20:1;return row;});
+    const raw=gsFixture(4,rows),rawSource=await inspectGsPly(raw,limits),headerText=new TextDecoder().decode(raw.subarray(0,rawSource.headerBytes));
+    for(const pad of ['a','ab','abc']){
+      const patchedHeader=new TextEncoder().encode(headerText.replace('end_header',`comment ${pad}\nend_header`));
+      expect(patchedHeader.length%4).not.toBe(0);
+      const unaligned=new Uint8Array(patchedHeader.length+raw.length-rawSource.headerBytes);
+      unaligned.set(patchedHeader,0);unaligned.set(raw.subarray(rawSource.headerBytes),patchedHeader.length);
+      const {bytes:owned,...expected}=await inspectGsPly(unaligned,limits);
+      expect(expected.headerBytes).toBe(patchedHeader.length);
+      expect(expected.digest).toBe(await digest(owned));
+      for(const step of [1,17,356,65536])expect(await inspectGsPlyStream(partition(unaligned,step),limits)).toEqual(expected);
+      await expect(inspectGsPlyStream(partition(unaligned.subarray(0,-1),65536),limits)).rejects.toThrow('読み込めません');
+      await expect(inspectGsPlyStream(partition(new Uint8Array([...unaligned,0]),65536),limits)).rejects.toThrow('読み込めません');
+      const nan=unaligned.slice();new DataView(nan.buffer).setFloat32(patchedHeader.length+3*4,NaN,true);
+      await expect(inspectGsPlyStream(partition(nan,65536),limits)).rejects.toThrow('読み込めません');
+    }
+  });
+
+  it('bounds gsBlobStream prefetch to <= 4 slots of <= 65536 bytes, cleans up on abort, and rejects short reads',async()=>{
+    const raw=gsFixture(4,Array.from({length:1024},()=>[0,0,0,0,0,0,.2,0,0,...Array(72).fill(0),0,0,0,0,1,0,0,0])),blob=new Blob([raw.slice().buffer]);
+    expect(blob.size).toBeGreaterThan(4*65536);
+    let inFlight=0,peakInFlight=0;const reads:number[]=[],original=Blob.prototype.arrayBuffer;
+    const spy=vi.spyOn(Blob.prototype,'arrayBuffer').mockImplementation(async function(this:Blob){
+      inFlight++;peakInFlight=Math.max(peakInFlight,inFlight);reads.push(this.size);
+      try{await new Promise(r=>setTimeout(r,2));return await original.call(this);}finally{inFlight--;}
+    });
+    try{
+      const checked=await inspectGsPlyFile(blob,limits);
+      expect(checked.digest).toBe(await digest(raw));
+      expect(Math.max(...reads)).toBeLessThanOrEqual(65536);
+      expect(peakInFlight).toBeGreaterThan(1);
+      expect(peakInFlight).toBeLessThanOrEqual(4);
+      expect(inFlight).toBe(0);
+    }finally{spy.mockRestore();}
+
+    const controller=new AbortController(),heldSpy=vi.spyOn(Blob.prototype,'arrayBuffer').mockImplementation(function(){
+      controller.abort();return new Promise<ArrayBuffer>(()=>{});
+    });
+    try{
+      await expect(inspectGsPlyFile(blob,limits,undefined,controller.signal)).rejects.toMatchObject({name:'AbortError'});
+    }finally{heldSpy.mockRestore();}
+
+    let shortFirst=true;const shortSpy=vi.spyOn(Blob.prototype,'arrayBuffer').mockImplementation(async function(this:Blob){
+      const buf=await original.call(this);
+      if(shortFirst){shortFirst=false;return buf.slice(0,-1);}
+      return buf;
+    });
+    const shortAbort=new AbortController(),shortDetach=vi.spyOn(shortAbort.signal,'removeEventListener');
+    try{
+      const reader=gsBlobStream(blob,shortAbort.signal).getReader();
+      await expect(reader.read()).rejects.toThrow('GS source read changed');
+      expect(shortDetach).toHaveBeenCalled();
+      reader.releaseLock();
+    }finally{shortSpy.mockRestore();shortDetach.mockRestore();}
+
+    const errAbort=new AbortController(),errDetach=vi.spyOn(errAbort.signal,'removeEventListener');
+    const errSpy=vi.spyOn(Blob.prototype,'arrayBuffer').mockRejectedValue(new Error('disk-read-failed'));
+    try{
+      const reader=gsBlobStream(blob,errAbort.signal).getReader();
+      await expect(reader.read()).rejects.toThrow('disk-read-failed');
+      expect(errDetach).toHaveBeenCalled();
+      reader.releaseLock();
+    }finally{errSpy.mockRestore();errDetach.mockRestore();}
+
+    const preAborted=new AbortController(),preDetach=vi.spyOn(preAborted.signal,'removeEventListener');
+    preAborted.abort();
+    try{
+      const reader=gsBlobStream(blob,preAborted.signal).getReader();
+      await expect(reader.read()).rejects.toMatchObject({name:'AbortError'});
+      expect(preDetach).toHaveBeenCalled();
+      reader.releaseLock();
+    }finally{preDetach.mockRestore();}
   });
 });

@@ -1140,6 +1140,120 @@ describe('streamed bodies connected to metadata creation (memory FS/fake origin 
     expect(await store.inspect(ref)).toBe('suspect');
   });
 
+  it('verifies multi-chunk captured Blobs directly without copy streams and preserves put/open mismatch faults',async()=>{
+    const fs=new MemoryFS(),store=new OriginBlobStore(fs,{...budget,maxChunkBytes:65_536,maxBlobBytes:2_000_000,maxChunks:100},locks().manager);
+    const large=Uint8Array.from({length:160_000},(_,i)=>(i*41+7)%251);
+    const ref=await store.put(chunks(large,65_536),'application/octet-stream');
+    const opened=await store.open(ref),blob=await opened.blob!();
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(large);
+    await store.verify(ref);
+    const objectPath=(await fs.list('v2/cas/objects/'))[0]!;
+    const corrupt=large.slice();corrupt[140_000]=corrupt[140_000]!^1;
+    await fs.writeBytes(objectPath,corrupt);
+    await expect((await store.open(ref)).blob!()).rejects.toMatchObject({code:'mismatch'});
+    expect(await store.inspect(ref)).toBe('suspect');
+    await expect(store.open(ref)).rejects.toMatchObject({code:'unverified'});
+  });
+
+  it('normalizes generic consume streams so AlteredView subclass spoofing rejects post-write readback and verify without publishing receipts', async () => {
+    class AlteredView extends Uint8Array {
+      override slice() { return this; }
+      override subarray(start = 0, end = this.length) { return new Uint8Array([1, 2, 3]).subarray(start, end); }
+    }
+    class SpoofReadbackFS extends MemoryFS {
+      spoof = false;
+      override async readStream(path: string) {
+        const file = await super.readStream(path);
+        if (!file || !this.spoof || !path.startsWith('v2/cas/objects/')) return file;
+        return {
+          size: 3,
+          stream: () => new ReadableStream<Uint8Array>({
+            start(c) { c.enqueue(new AlteredView([1, 2, 9])); c.close(); },
+          }),
+        };
+      }
+    }
+    const spoofPutFs = new SpoofReadbackFS();
+    spoofPutFs.spoof = true;
+    const putStore = new OriginBlobStore(spoofPutFs, budget, locks().manager);
+    await expect(putStore.put(chunks(new Uint8Array([1, 2, 3])), 'application/octet-stream')).rejects.toMatchObject({ code: 'mismatch' });
+    expect(await spoofPutFs.list('v2/cas/sha256/')).toEqual([]);
+
+    const verifyFs = new SpoofReadbackFS();
+    const verifyStore = new OriginBlobStore(verifyFs, budget, locks().manager);
+    const ref = await verifyStore.put(chunks(new Uint8Array([1, 2, 3])), 'application/octet-stream');
+    verifyFs.spoof = true;
+    await expect(verifyStore.verify(ref)).rejects.toMatchObject({ code: 'corrupt' });
+    expect(await verifyStore.inspect(ref)).toBe('suspect');
+    expect(await verifyFs.list('v2/cas/suspect/')).toHaveLength(1);
+  });
+
+  it('keeps bounded <= maxChunkBytes piece copies on oversized generic consume streams with subclass normalization and abort', async () => {
+    const raw = new Uint8Array(new ArrayBuffer(100_000));
+    for (let i = 0; i < raw.length; i++) raw[i] = (i * 19 + 3) % 251;
+    class BoundedAlteredView extends Uint8Array {
+      constructor(source: Uint8Array | number, private readonly fake?: Uint8Array<ArrayBuffer>) { super(source as number); }
+      override slice() { return this; }
+      override subarray(start = 0, end = this.length) {
+        return (this.fake ?? new Uint8Array(new ArrayBuffer(this.length)).fill(255)).subarray(start, end);
+      }
+    }
+    class LargeSingleChunkFS extends MemoryFS {
+      mode: 'valid' | 'corrupt' | 'cancel' = 'valid';
+      override async readStream(path: string) {
+        const file = await super.readStream(path);
+        if (!file || !path.startsWith('v2/cas/objects/')) return file;
+        const stored = new Uint8Array(await new Response(file.stream()).arrayBuffer());
+        if (this.mode === 'cancel') {
+          let readCount = 0;
+          return {
+            size: stored.length,
+            stream: () => new ReadableStream<Uint8Array>({
+              pull(c) {
+                if (readCount++ === 0) c.enqueue(stored.slice(0, 32_768));
+                else return new Promise<void>(() => {});
+              },
+            }),
+          };
+        }
+        const payload = this.mode === 'corrupt' ? (() => { const bad = stored.slice(); bad[90_000] = bad[90_000]! ^ 1; return new BoundedAlteredView(bad, raw); })()
+          : new BoundedAlteredView(stored);
+        return {
+          size: payload.length,
+          stream: () => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(payload); c.close(); } }),
+        };
+      }
+    }
+
+    const fs = new LargeSingleChunkFS(), storeLimits = { ...budget, maxBlobBytes: 2_000_000, maxChunkBytes: 32_768, maxChunks: 20 };
+    const store = new OriginBlobStore(fs, storeLimits, locks().manager);
+    const sliceSizes: number[] = [], origSlice = Uint8Array.prototype.slice;
+    const sliceSpy = vi.spyOn(Uint8Array.prototype, 'slice').mockImplementation(function(this: Uint8Array, start?: number, end?: number) {
+      const out = origSlice.call(this, start, end);
+      if (this.length === raw.length && Object.getPrototypeOf(this) !== Uint8Array.prototype) sliceSizes.push(out.length);
+      return out;
+    });
+    let ref;
+    try {
+      ref = await store.put(chunks(raw, 32_768), 'application/octet-stream');
+      expect(sliceSizes.length).toBeGreaterThan(1);
+      expect(Math.max(...sliceSizes)).toBeLessThanOrEqual(32_768);
+      await store.verify(ref);
+    } finally { sliceSpy.mockRestore(); }
+
+    fs.mode = 'cancel';
+    const abort = new AbortController();
+    const verifying = store.verify(ref, abort.signal);
+    await new Promise(r => setTimeout(r, 10));
+    abort.abort();
+    await expect(verifying).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await store.inspect(ref)).toBe('verified-present');
+
+    fs.mode = 'corrupt';
+    await expect(store.verify(ref)).rejects.toMatchObject({ code: 'corrupt' });
+    expect(await store.inspect(ref)).toBe('suspect');
+  });
+
   it('captures exact history plus deduplicated strong bodies, excluding a distinct weak historical model', async () => {
     const records = fixture(), old = createFixtureModel({ asset: id('ast'), assetFrame: id('frm', 2), representationFrame: id('frm', 4),
       representation: id('rep', 2), revision: id('rev', 2), binding: id('bnd', 2), family: id('fam', 2), compatibility: id('cmp', 2),

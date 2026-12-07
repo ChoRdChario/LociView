@@ -1064,6 +1064,14 @@ Ki-84 cold reopenの実測で判明した既存契約内の重複探索と単一
 4. `ValidationContent.verify`／`inventory`（[content.ts](../../src/projectFiles/content.ts)・[media.ts](../../src/projectFiles/media.ts)）で、`<= 4 MiB` の画像チェック（`projectImageMime` / `image/heic`）および `store.inspect` を最大 4 worker へ並列化する。3D モデル・`> 4 MiB` メディア・動画/音声 MIME は逐次検証に残し、さらに `inspectProjectMedia` 内の timed デコーダ呼び出しも直列キューで保護して偽装 MIME 入力時でも同時デコード数 `<= 1` と失敗時の解放を維持する。全 SHA-256／HEIC／動画音声／GLB／GS 検査を保持する。
 5. `BackupSourceCapture.prepareManualOutput`（[backupSource.ts](../../src/projectPackage/backupSource.ts)・preflight のみ）、`WorkspaceBaseStore.displayFacts`（[workspaceBases.ts](../../src/projectPackage/workspaceBases.ts)）、`BackupOutputJob.ids`（[backupOutputJob.ts](../../src/projectPackage/backupOutputJob.ts)）、`assertOutputSpace`（[outputSpace.ts](../../src/projectPackage/outputSpace.ts)）の metadata／存在確認ループを最大 4 worker で実行し、件数・容量・エラー順を保持する。
 
+### 12.4. GS PLY aligned inspection, direct stream digest verification, and single-pass archive body check (2026-12-08, Issue 16 s2)
+
+Issue 16 session 2 向けに、保存形式・検証境界・暗号／容量／復旧契約を変えない次の 3 単位の内部処理を整理する。
+
+1. `gsBlobStream`（[gsPly.ts](../../src/projectFiles/gsPly.ts)）の `Blob.slice` 上限 `65,536` B を維持したまま最大 4 スロット（`<= 256 KiB`）の先行スライス読取を行い、同時に `inspectGsPlyStream` で `parseGsHeader` 後の payload を単一の 4 バイト境界 `aligned` バッファ（`<= 65,536 + stride` バイト）上で走査して `headerBytes % 4 !== 0` の実 500k SH4 入力でも全行を `Float32Array` 直接参照で計算する。先読みキューと `signal` listener は取消・EOF・read 拒否・短い read のすべてで解放し、全スカラー有限性・境界・opacity・SH 閾値・`65,536` チャンク／EOF 契約は 1 bit も変えない。
+2. `verifyStoredBlob`（[blobStream.ts](../../src/projectMetadata/blobStream.ts)）により `OriginBlobStore.open().blob()` が `Blob.prototype.slice.call` で捕捉した不変 native `Blob` の `Blob.prototype.stream` だけを中間 `ReadableStream` やチャンク複製なしの単一ループで SHA-256／長さ照合する（逐次 1 MiB `Blob.slice` 版は Chrome OPFS 先読み低下のため不採用・撤回）。汎用 `WorkspaceReadableFile.stream()` を受ける `OriginBlobStore.consume()` は従来どおり `storedBlobStream` を維持し、任意の生チャンク分割でも `maxChunkBytes` 以下へ分割した piece ごとに組込み所有コピー／正規化と SHA-256 照合を行って追加コピー幅を従来境界内へ抑えつつ、`suspect` 記録と失敗優先順位・`openReadOnly().blob()` の `maxChunkBytes` 契約を維持する。
+3. `writePackageArchive`（[workspaceArchive.ts](../../src/projectPackage/workspaceArchive.ts)・[blobStore.ts](../../src/projectMetadata/blobStore.ts)）で、`openReadOnly` 呼び出し契約と有効上限（`min(CAS, caller)` の `maxBlobBytes` / `maxChunkBytes` / `maxChunks`）を `readOnlyArchiveRawStream`（`ownedBoundedBlobStream`）へ保持し、生 chunk の型・サイズ・空 read を含む回数・所有コピー（組込み `Uint8Array` への正規化）と期待長検査を分割前に実行する。その上で `workspaceInputChunks` と 1 回の `checkedBlobStream`（SHA-256・`maxChunkBytes: 65,536`・同一所有 bytes 上の nested-ZIP prefix 検査・取消後 EOF 拒否）で検証・書出しする（二重 SHA-256 と余分な `TransformStream` を除却）。外部・モック `WorkspaceReadableFile` は所有コピー付きで `file.stream()` へフォールバックする。
+
 ## 13. 新規タグの作成と記録1件への付与
 
 2026-11-26 PO評価承認。通常編集で検査済みの同じ保存先を所有している間、`createTag` と
