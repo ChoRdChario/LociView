@@ -1093,6 +1093,16 @@ Issue 16 session 4 向けに、Ki-84 PC 初回復元および 500k SH4 GS タッ
 
 受入れ条件：`sha256`・`png`/`jpeg`/`glb`・`projectFiles`（非 GS 単一枠切替 `A→A→B→B→A`・失敗後再検証・終了後拒否）・`modelFacts`・`projectPackage`（`stage` 障害注入・ドレイン・再試行）・既存復旧/acknowledged evidence 拒否試験、`npm run typecheck`・`tests/sceneCore.test.ts`・関連 Vitest 群・`npm run build:desktop` を通過し、固定 `3f702d8`（`.artifacts/collab/issue-16/s3/final-candidate-dist`）と同一入力の専用 Chromium（PC・touch）で退行なき実時間改善を確認する。
 
+### 12.7. 検査内の同値計算・文字列解析の重複削減（2026-12-09 評価）
+
+12.5 の packed 検査については、同じ行の同じ RGB 値に対する純粋な `gsLinear` 計算を各1回へまとめて評価する。有限性と65504上限は同じ値に適用し、全係数・境界判定・8ms yield・進捗・取消・資源寿命は変えない。既存SH0〜4／異常値／取消試験と、同じ50万点入力のPC・touch実操作で効果を判断する。初回表示全体の改善は実測完了まで未確認とする。
+
+同じ評価で `inspectGsPlyStream` の組込みFloat32参照経路では、SH係数の有限性と色の境界を同じ係数読取で調べる。DC3値を含む残り全17値の有限性、全SH係数、演算の加算順、SHA-256、原本・境界・描画可否、取消と資源解放は維持する。不正入力は従来と同じ検査エラーで終了し、途中の描画可否を公開しない。DataView経路は維持し、既存の全scalar異常値・次数・unaligned・中断試験で確認する。
+
+Ki-84の履歴検査では、JSON文字列として始まるatomic scalarだけを標準`JSON.parse`で一度解釈する評価を行う。文字列にはobject memberがないため、この場合の重複キー走査を省く。object／arrayや他の入力は従来の重複キー拒否parserを通す。型・byte長の事前条件、deepfreeze、Unicode・node／depth／文字数、canonical全文一致、全操作の課金・履歴・live候補照合を維持する。末尾トークン、不正escape、unpaired surrogate、非canonical表記、重複キーは引き続き拒否する。検査結果のcache・I/O再利用・検査時点変更は加えず、保存・再開のPC／touch実測で採否を判断する。
+
+評価結果：Ki-84の文字列専用解析はtouch書き出しの安定した短縮を確認できず、撤回した。標準経路を分岐させる変更は残さない。GSはPC／touch各3組でファイル選択から「閲覧中」表示までの時間が短縮し、上記の係数読取・RGB純計算の整理だけを限定した内部変更として残した。この区間は純粋なGS検査時間ではない。実カメラ操作までの中央値は両環境とも約0.04〜0.05秒の差であり、大きな体感改善やばらつき解消とは扱わない。JSON案撤回は履歴を持たない初回Review表示経路に影響せず、撤回後のPC／touchで編集コピー・保存・再開を再確認した。最終ソースで全体回帰・必要な全build・中断復旧・完全終了後のオフライン・HEIC隔離の自動検証と独立レビューを完了。物理iPhoneのメモリ・性能、通常公開や新しい技術採用の合格とはしない。
+
 ## 13. 新規タグの作成と記録1件への付与
 
 2026-11-26 PO評価承認。通常編集で検査済みの同じ保存先を所有している間、`createTag` と

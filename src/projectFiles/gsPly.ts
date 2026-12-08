@@ -249,12 +249,16 @@ export async function inspectGsPlyStream(input: {readonly size:number;stream():R
     let px:number,py:number,pz:number,op:number,ls0:number,ls1:number,ls2:number,qw:number,qx:number,qy:number,qz:number;
     if(alignedF32){
       const fBase=rowAt>>>2;
-      for(let k=0;k<propCount;k++){if(!Number.isFinite(alignedF32[fBase+k]!))return fail();}
+      // SH coefficients are checked when computing their color bound below.
+      for(let k=0;k<9;k++){if(!Number.isFinite(alignedF32[fBase+k]!))return fail();}
+      for(let k=end;k<propCount;k++){if(!Number.isFinite(alignedF32[fBase+k]!))return fail();}
       for(let channel=0;channel<3;channel++){
         let bound=.5+Math.abs(alignedF32[fBase+6+channel]!)*weights[0]!;
         const coeffBase=fBase+9+channel*(bands-1);
         for(let k=1;k<bands;k++){const coefficient=alignedF32[coeffBase+k-1]!;
-          bound+=Math.abs(coefficient)*weights[k]!;if(Math.abs(coefficient)>65536)displayIssue='このGSの係数は表示できる範囲を超えています。原本は保持しています。';}
+          if(!Number.isFinite(coefficient))return fail();
+          const magnitude=Math.abs(coefficient);
+          bound+=magnitude*weights[k]!;if(magnitude>65536)displayIssue='このGSの係数は表示できる範囲を超えています。原本は保持しています。';}
         const linearBound=gsLinear(bound);
         if(!Number.isFinite(linearBound)||linearBound>65504)displayIssue='このGSの色は表示できる範囲を超えています。原本は保持しています。';
       }

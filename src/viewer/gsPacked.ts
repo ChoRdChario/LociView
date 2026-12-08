@@ -129,8 +129,9 @@ export async function checkGsPacked(mesh: PackedMesh, source: { count: number; d
         r += Math.abs(sh.r) * weights[k]!; g += Math.abs(sh.g) * weights[k]!; b += Math.abs(sh.b) * weights[k]!;
       }
     }
-    if (!Number.isFinite(gsLinear(r)) || gsLinear(r) > 65504 || !Number.isFinite(gsLinear(g)) || gsLinear(g) > 65504 ||
-        !Number.isFinite(gsLinear(b)) || gsLinear(b) > 65504) throw Error('GSの色を正しく合成できる範囲を超えています。');
+    const linearR = gsLinear(r), linearG = gsLinear(g), linearB = gsLinear(b);
+    if (!Number.isFinite(linearR) || linearR > 65504 || !Number.isFinite(linearG) || linearG > 65504 ||
+        !Number.isFinite(linearB) || linearB > 65504) throw Error('GSの色を正しく合成できる範囲を超えています。');
     if ((i + 1) % 256 === 0 && performance.now() >= deadline) {
       signal.throwIfAborted(); progress?.(i + 1); await yieldTask(); signal.throwIfAborted(); deadline = performance.now() + 8;
     }

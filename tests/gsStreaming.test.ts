@@ -87,6 +87,13 @@ describe('01d identical GS inspection over bounded source partitions',()=>{
       for(const step of [17,65536])expect((await inspectGsPlyStream(partition(changed,step),limits)).displayIssue).toBe(delta<0?null:'このGSの色は表示できる範囲を超えています。原本は保持しています。');
     }
   });
+  it.each([0,1,2,3,4])('rejects a nonfinite value in every SH%d scalar position',async degree=>{
+    const bytes=gsFixture(degree),source=await inspectGsPly(bytes,limits);
+    for(let index=0;index<source.stride/4;index++){
+      const invalid=bytes.slice();new DataView(invalid.buffer).setFloat32(source.headerBytes+index*4,NaN,true);
+      for(const step of [17,65536])await expect(inspectGsPlyStream(partition(invalid,step),limits)).rejects.toThrow('読み込めません');
+    }
+  });
   it('passes a captured native ZIP to existing inspectors without whole-body arrayBuffer or filename normalization',async()=>{
     const bytes=new Uint8Array(100000);bytes.set([0x50,0x4b,3,4]);for(let i=4;i<bytes.length;i++)bytes[i]=i%251;
     const expected=bytes.slice(),file=new Blob([bytes.slice().buffer]),original=Blob.prototype.arrayBuffer,reads:number[]=[];
