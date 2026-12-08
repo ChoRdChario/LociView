@@ -14311,5 +14311,62 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       expect(peakTimedDecode).toBe(1);
       expect(activeTimedDecode).toBe(0);
     });
+
+    it('ValidationContent.withImportedModelInspection bounds non-GS reuse to the single active entry (A->A->B->B->A), clears failures, and rejects stale handles after exit', async () => {
+      const fs = new TestFS(), store = new OriginBlobStore(fs, { maxBlobBytes: budget.maxFileBytes, maxChunkBytes: 65_536, maxChunks: 4096, metadata }, lockManager());
+      const content = new ValidationContent(fs, store, budget, decode);
+      const glbA = glb(j => { j.nodes[0].translation = [1, 0, 0]; });
+      const glbB = glb(j => { j.nodes[0].translation = [2, 0, 0]; });
+      const prep = await prepareValidationProject({
+        run: 'e'.repeat(32),
+        title: '非GS単一保持',
+        models: [{ label: 'モデルA', bytes: glbA }, { label: 'モデルB', bytes: glbB }],
+      }, budget, decode);
+      const reps = Object.values(prep.records.representationsById as Record<string, JsonObject>);
+      const repA = reps.find(r => (r.blob as JsonObject).digest === prep.blobs[0]!.ref.digest)!;
+      const repB = reps.find(r => (r.blob as JsonObject).digest === prep.blobs[1]!.ref.digest)!;
+      const fileA = new Blob([glbA.slice().buffer]), fileB = new Blob([glbB.slice().buffer]);
+      const req = (fact: 'representation' | 'family-envelope', rep: JsonObject): ContentRequest => ({
+        token: 'plan-tok',
+        fact,
+        records: [rep],
+        context: fact === 'family-envelope' ? { assetId: rep.assetId as string, variantFamilyId: rep.variantFamilyId as string } : {},
+      });
+
+      const inspectSpy = vi.spyOn(ValidationContent.prototype as unknown as { inspectModel: (...args: unknown[]) => Promise<unknown> }, 'inspectModel');
+      let leakedInspect!: (q: ContentRequest, f: Blob) => Promise<unknown>;
+      await content.withImportedModelInspection(async inspect => {
+        leakedInspect = inspect;
+        // A -> A reuses the single active non-GS entry (1 parse).
+        expect((await inspect(req('representation', repA), fileA) as { outcome: string }).outcome).toBe('verified');
+        expect((await inspect(req('family-envelope', repA), fileA) as { outcome: string }).outcome).toBe('verified');
+        expect(inspectSpy).toHaveBeenCalledTimes(1);
+        // Switching to B evicts A's entry immediately; B -> B parses B once (total 2).
+        expect((await inspect(req('representation', repB), fileB) as { outcome: string }).outcome).toBe('verified');
+        expect((await inspect(req('family-envelope', repB), fileB) as { outcome: string }).outcome).toBe('verified');
+        expect(inspectSpy).toHaveBeenCalledTimes(2);
+        // Returning to A must re-parse A cleanly rather than retaining multiple non-GS models (total 3).
+        expect((await inspect(req('representation', repA), fileA) as { outcome: string }).outcome).toBe('verified');
+        expect(inspectSpy).toHaveBeenCalledTimes(3);
+
+        // Corrupt bytes fail and do not poison or get reused on a retry.
+        const badFile = new Blob([Uint8Array.from(glbB, (b, i) => i === glbB.length - 1 ? b ^ 1 : b).buffer]);
+        await expect(inspect(req('representation', repB), badFile)).rejects.toThrow(/一致しません/);
+        await expect(inspect(req('representation', repB), badFile)).rejects.toThrow(/一致しません/);
+
+        // An injected non-GS parse failure clears latestNonGs so an immediate retry parses fresh.
+        inspectSpy.mockRejectedValueOnce(new Error('injected-non-gs-parse-error'));
+        await expect(inspect(req('representation', repB), fileB)).rejects.toThrow('injected-non-gs-parse-error');
+        expect((await inspect(req('representation', repB), fileB) as { outcome: string }).outcome).toBe('verified');
+        expect(inspectSpy).toHaveBeenCalledTimes(5);
+      });
+      await expect(leakedInspect(req('representation', repA), fileA)).rejects.toThrow(/終了しています/);
+
+      // Outside the planning scope, inspectReceived still parses fresh every time without reusing plan entries.
+      expect((await content.inspectReceived(req('representation', repA), fileA) as { outcome: string }).outcome).toBe('verified');
+      expect((await content.inspectReceived(req('family-envelope', repA), fileA) as { outcome: string }).outcome).toBe('verified');
+      expect(inspectSpy).toHaveBeenCalledTimes(7);
+      inspectSpy.mockRestore();
+    });
   });
 });

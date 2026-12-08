@@ -8,7 +8,7 @@ import type { Anchor, AssetProjection } from '../scene/types';
 import { readProjectScene, type ProjectProviderRead } from '../scene/projectProvider';
 import { metadataProviderReady, measureMetadata, type MetadataTiming, type MetadataModelFactPort, type MetadataModelFactPlan } from '../projectMetadata/session';
 import type { ProjectMetadataSource } from '../projectMetadata/source';
-import { json } from '../projectMetadata/persistence';
+import { json, runBoundedWorkers } from '../projectMetadata/persistence';
 import type { ContentRequest } from '../domain/projectContentChecks';
 import { cloneCanonicalValue, type JsonObject } from '../domain/values';
 import { validationMetadataLimits as limits, fileError } from './validation';
@@ -80,8 +80,9 @@ export function validationModelFacts(content: ValidationContent, timing?: Metada
       authoredAssetRevisionId: projection.revisionId, authoredAnchorCompatibilityId: anchor.authoredAnchorCompatibilityId,
       hitEvidence: { method: 'point-cloud', source: { representationId: record.id as string, surfaceRef: { kind: 'pointSample', nodeIndex: 0, primitiveIndex: 0, pointIndex: index.pointIndex } } } };
   }, planReceived: (base, next, bodyFor, hasIncoming) => validationReceivedFacts(content, base, next, bodyFor, hasIncoming),
-    planRestored: (next, bodyFor, refs) => restoredFacts(content, next, bodyFor, refs, timing),
-    planImported: (next, bodyFor, hasIncoming) => content.withImportedGsInspection(inspect =>
+    planRestored: (next, bodyFor, refs) => content.withImportedModelInspection(inspect =>
+      restoredFacts(content, next, bodyFor, refs, inspect, timing)),
+    planImported: (next, bodyFor, hasIncoming) => content.withImportedModelInspection(inspect =>
       receivedFacts(content, null, next, bodyFor, hasIncoming, inspect, timing)), async plan(base, next) {
     const used = new Set<string>(), introduced = new Set<string>(), revisions=new Set<string>(), newRevisions=new Set<string>(); let work = 0;
     const charge = () => { if (++work > limits.maxWork) fileError('モデルの検証範囲を超えています。'); };
@@ -148,7 +149,8 @@ export function validationModelFacts(content: ValidationContent, timing?: Metada
 
 /** Also retain bodies needed only by historical exchange bases; never repair an acknowledged CAS entry. */
 async function restoredFacts(content: ValidationContent, next: ProjectMetadataSource, bodyFor: (ref: JsonObject) => Blob,
-  input: readonly JsonObject[], timing?: MetadataTiming): Promise<MetadataModelFactPlan> {
+  input: readonly JsonObject[], inspectImported?: (request: ContentRequest, file: Blob, displayFile?: Blob) => Promise<unknown>,
+  timing?: MetadataTiming): Promise<MetadataModelFactPlan> {
   const refs = cloneCanonicalValue(input, limits) as JsonObject[];
   const sizes = new Map<string, number>(), bodies = new Map<string, { ref: JsonObject; file: Blob }>();
   let total = 0;
@@ -169,7 +171,7 @@ async function restoredFacts(content: ValidationContent, next: ProjectMetadataSo
     if (state === 'unverified') introduced.add(key);
     else if (state !== 'verified-present') return fileError('記録済みの本体に修復が必要です。');
   }
-  const facts = await measureMetadata(timing, 'metadata.restore.inspect-input', () => receivedFacts(content, null, next, bodyFor, ref => bodies.has(json(ref)), undefined, timing)), handled = new Set((facts.stagedBlobs ?? []).map(json));
+  const facts = await measureMetadata(timing, 'metadata.restore.inspect-input', () => receivedFacts(content, null, next, bodyFor, ref => bodies.has(json(ref)), inspectImported, timing)), handled = new Set((facts.stagedBlobs ?? []).map(json));
   if ([...handled].some(key => !bodies.has(key))) return fileError('復元する本体の一覧が一致しません。');
   const completed = new Set<string>();
   return { baseToken: null, finalToken: next.token, stagedBlobs: [...introduced].sort().map(key => bodies.get(key)!.ref), async stage() {
@@ -273,15 +275,27 @@ async function receivedFacts(content: ValidationContent, base: ProjectMetadataSo
       if (!completedBodies.has(key)) { await measureMetadata(timing, 'metadata.models.body-save', () => content.stageReceived(body.file, body.ref)); completedBodies.add(key); }
       else if (await content.store.inspect(body.ref) !== 'verified-present') return fileError('記録済みの本体を確認できません。');
     }
-    for (const [key, request] of requests) {
+    const verifyRequest = async ([key, request]: readonly [string, ContentRequest]) => {
       // Reused old bodies and old records must never be repaired from incoming bytes.
-      const record=validationGsEquivalenceSource(request) ?? request.records[0]!;
+      const record = validationGsEquivalenceSource(request) ?? request.records[0]!;
       for (const ref of recordBlobRefs(record)) if (oldDigests.has(ref.digest as string) &&
         await content.store.inspect(ref) !== 'verified-present') return fileError('既存の本体を確認できません。');
       const observe = timing && ((stage: string, milliseconds: number) => timing(`metadata.models.fact.${request.fact}.${stage}`, milliseconds));
       const result = await measureMetadata(timing, 'metadata.models.fact-save', () => content.verifier(!completedFacts.has(key), observe).verify(request)) as { outcome?: string };
       if (result.outcome !== 'verified') return fileError('受信した本体の検証情報を記録できません。');
       completedFacts.add(key);
+    };
+    const smallImageLimit = 4_194_304;
+    const isSmallMediaFact = (request: ContentRequest) => request.fact === 'media' && request.records.length === 1 &&
+      recordBlobRefs(request.records[0]!).every(ref =>
+        ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/heic'].includes(ref.mediaType as string) &&
+        typeof ref.byteLength === 'number' && ref.byteLength <= smallImageLimit);
+    const parallelMedia: [string, ContentRequest][] = [], serialRequests: [string, ContentRequest][] = [];
+    for (const entry of requests) {
+      if (isSmallMediaFact(entry[1])) parallelMedia.push(entry);
+      else serialRequests.push(entry);
     }
+    await runBoundedWorkers(parallelMedia, 4, verifyRequest);
+    for (const entry of serialRequests) await verifyRequest(entry);
   } };
 }

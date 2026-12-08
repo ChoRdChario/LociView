@@ -178,15 +178,21 @@ export function jpegStructure(bytes: Uint8Array, limits: FileValidationLimits, u
   return bad();
 }
 
-export async function inspectValidationJpeg(input: Uint8Array, limits: FileValidationLimits, use: JpegUse, decode: JpegDecoder = browserJpegDecoder, signal?: AbortSignal) {
-  checkFileLimits(limits); if (input.length > limits.maxFileBytes) return fileLimitError('JPEGの容量',input.length,limits.maxFileBytes,'B');
-  const bytes = input.slice(), structure = jpegStructure(bytes, limits, use), swapped = use === 'photo' && structure.orientation >= 5;
+/** Decode already structure-checked owned JPEG bytes and verify decoded dimensions. */
+export async function decodeCheckedValidationJpeg(bytes: Uint8Array, structure: { width: number; height: number; orientation: number }, use: JpegUse, decode: JpegDecoder = browserJpegDecoder, signal?: AbortSignal) {
+  const swapped = use === 'photo' && structure.orientation >= 5;
   const width = swapped ? structure.height : structure.width, height = swapped ? structure.width : structure.height;
   let image: DecodedJpeg | undefined;
   try { image = await (signal ? decode(bytes, use, signal) : decode(bytes, use)); if (image.width !== width || image.height !== height) return fileError('JPEGの表示サイズが一致しません。'); }
   catch (error) { if (error instanceof RasterResourceError || error instanceof Error && error.name === 'AbortError') throw error; return fileError('JPEGの画像を表示できません。','decode'); }
   finally { image?.close(); }
   return { width, height, orientation: structure.orientation };
+}
+
+export async function inspectValidationJpeg(input: Uint8Array, limits: FileValidationLimits, use: JpegUse, decode: JpegDecoder = browserJpegDecoder, signal?: AbortSignal) {
+  checkFileLimits(limits); if (input.length > limits.maxFileBytes) return fileLimitError('JPEGの容量',input.length,limits.maxFileBytes,'B');
+  const bytes = input.slice(), structure = jpegStructure(bytes, limits, use);
+  return decodeCheckedValidationJpeg(bytes, structure, use, decode, signal);
 }
 
 /** Fresh owned image selection; declarations on retained records are checked separately. */

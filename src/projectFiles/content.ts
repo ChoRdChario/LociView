@@ -211,36 +211,69 @@ export class ValidationContent implements MetadataMediaPort {
     }
     return this.execute(request, { model: await this.inspectModel(record, bytes) });
   }
-  /** One import-planning lifetime only. Persisted-body and recovery checks stay fresh. */
-  async withImportedGsInspection<T>(action: (inspect: (request: ContentRequest, file: Blob, displayFile?: Blob) => Promise<unknown>) => Promise<T>): Promise<T> {
+  /** One import/restore-planning lifetime only. Persisted-body and recovery checks stay fresh. */
+  async withImportedModelInspection<T>(action: (inspect: (request: ContentRequest, file: Blob, displayFile?: Blob) => Promise<unknown>) => Promise<T>): Promise<T> {
     const models = new Map<Blob, Map<string, Promise<ValidatedModel>>>(), policy = this.policy;
+    let latestNonGs: { file: Blob; key: string; model: Promise<ValidatedModel> } | undefined;
     let active = true;
     const assertActive = () => { if (!active) fileError('モデルの検証処理は終了しています。'); };
     const inspect = async (input: ContentRequest, file: Blob, displayFile?: Blob) => {
       assertActive();
       const request = cloneCanonicalValue(input, validationMetadataLimits) as unknown as ContentRequest;
       const record = validationGsEquivalenceSource(request) ?? (request.records.length === 1 ? request.records[0] : undefined);
-      if (!record || record.contentKind !== 'gaussianSplat') {
+      const kind = record?.contentKind;
+      if (request.fact === 'media' || !record || (kind !== 'gaussianSplat' && kind !== 'mesh' && kind !== 'pointCloud')) {
         const result = await this.inspectReceived(request, file, displayFile); assertActive(); return result;
       }
       if (!(file instanceof Blob)) return fileError('受信する本体を確認できません。');
       const check = new ProjectRecordFields(); check.blob(record.blob!, []);
       if (check.unknown) return fileError('受信する本体の情報が不正です。');
       const ref = await this.modelDeclaration(record); assertActive();
-      if (file.size !== ref.byteLength || file.size <= 0 || file.size > policy.gs.maxFileBytes)
+      const maxBytes = kind === 'gaussianSplat' ? policy.gs.maxFileBytes : this.limits.maxFileBytes;
+      if (file.size !== ref.byteLength || file.size <= 0 || file.size > maxBytes)
         return fileError('受信する本体の大きさが不正です。');
-      let records = models.get(file);
-      if (!records) { records = new Map(); models.set(file, records); }
       const key = canonical(record);
-      let decoded = records.get(key);
-      if (!decoded) { decoded = inspectDeclaredValidationBlob(record, file, policy); records.set(key, decoded); }
+      let decoded: Promise<ValidatedModel> | undefined;
+      if (kind === 'gaussianSplat') {
+        let records = models.get(file);
+        if (!records) { records = new Map(); models.set(file, records); }
+        decoded = records.get(key);
+        if (!decoded) { decoded = inspectDeclaredValidationBlob(record, file, policy); records.set(key, decoded); }
+      } else if (latestNonGs && latestNonGs.file === file && latestNonGs.key === key) {
+        decoded = latestNonGs.model;
+      } else {
+        // Bound non-GS retention to at most one active entry (releasing prior geometry/point arrays immediately).
+        const entry: { file: Blob; key: string; model: Promise<ValidatedModel> } = { file, key, model: undefined! };
+        const task = (async (): Promise<ValidatedModel> => {
+          const bytes = await readValidationBody({ size: file.size, stream: () => file.stream() }, this.limits.maxFileBytes);
+          if (await digest(bytes) !== ref.digest) return fileError('受信する本体が一致しません。');
+          const model = await this.inspectModel(record, bytes);
+          return isGsModel(model)
+            ? model
+            : isPointModel(model)
+              ? { ...model, bytes: new Uint8Array(), colors: new Float32Array() }
+              : { ...model, bytes: new Uint8Array() };
+        })();
+        entry.model = task.catch(error => {
+          if (latestNonGs === entry) latestNonGs = undefined;
+          throw error;
+        });
+        latestNonGs = entry;
+        decoded = entry.model;
+      }
       const model = await decoded; assertActive();
       const result = await this.execute(request, { model }); assertActive();
+      if ((result as { outcome?: string })?.outcome !== 'verified' && latestNonGs?.file === file && latestNonGs.key === key)
+        latestNonGs = undefined;
       // Facts leave this scope; their arrays must not mutate the retained model.
       return cloneCanonicalValue(result, validationMetadataLimits);
     };
     try { return await action(inspect); }
-    finally { active = false; models.clear(); }
+    finally { active = false; models.clear(); latestNonGs = undefined; }
+  }
+  /** One import-planning lifetime only. Persisted-body and recovery checks stay fresh. */
+  withImportedGsInspection<T>(action: (inspect: (request: ContentRequest, file: Blob, displayFile?: Blob) => Promise<unknown>) => Promise<T>): Promise<T> {
+    return this.withImportedModelInspection(action);
   }
   /** Fresh facts for a new record reusing an already verified body; no receipt creation here. */
   inspectStored(request: ContentRequest) { return this.execute(request, undefined, true); }

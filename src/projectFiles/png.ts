@@ -8,11 +8,24 @@ export const browserPngDecoder: PngDecoder = async bytes => {
   if (typeof createImageBitmap !== 'function') return fileError('このブラウザでは画像の内容を検証できません。');
   return createImageBitmap(new Blob([bytes.slice().buffer], { type: 'image/png' }));
 };
-const crcTable = Array.from({ length: 256 }, (_, n) => {
-  let c = n; for (let i = 0; i < 8; i++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0;
-});
+const crcTable = new Uint32Array(8 * 256);
+for (let i = 0; i < 256; i++) {
+  let c = i; for (let bit = 0; bit < 8; bit++) c = (c >>> 1) ^ ((c & 1) ? 0xedb88320 : 0);
+  crcTable[i] = c >>> 0;
+}
+for (let i = 256; i < crcTable.length; i++) {
+  const value = crcTable[i - 256]!;
+  crcTable[i] = (value >>> 8) ^ crcTable[value & 255]!;
+}
 function crc(bytes: Uint8Array): number {
-  let c = 0xffffffff; for (const b of bytes) c = crcTable[(c ^ b) & 255]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0;
+  let c = 0xffffffff, i = 0;
+  for (; i + 8 <= bytes.length; i += 8) {
+    const word = c ^ bytes[i]! ^ (bytes[i + 1]! << 8) ^ (bytes[i + 2]! << 16) ^ (bytes[i + 3]! << 24);
+    c = crcTable[7 * 256 + (word & 255)]! ^ crcTable[6 * 256 + ((word >>> 8) & 255)]! ^ crcTable[5 * 256 + ((word >>> 16) & 255)]! ^ crcTable[4 * 256 + (word >>> 24)]! ^
+      crcTable[3 * 256 + bytes[i + 4]!]! ^ crcTable[2 * 256 + bytes[i + 5]!]! ^ crcTable[256 + bytes[i + 6]!]! ^ crcTable[bytes[i + 7]!]!;
+  }
+  for (; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]!) & 255]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
 }
 /** No header-only success: all chunk bytes plus actual decoder success are required. */
 export function pngStructure(input: Uint8Array, limits: FileValidationLimits) {
@@ -42,8 +55,8 @@ export function pngStructure(input: Uint8Array, limits: FileValidationLimits) {
   if (!ended) return fileError('PNGの画像データが不足しています。');
   return dimensions;
 }
-export async function inspectValidationPng(input: Uint8Array, limits: FileValidationLimits, decode: PngDecoder = browserPngDecoder, signal?: AbortSignal) {
-  const bytes = input.slice(), dimensions = pngStructure(bytes, limits);
+/** Decode already structure-checked owned PNG bytes and verify decoded dimensions. */
+export async function decodeCheckedValidationPng(bytes: Uint8Array, dimensions: { width: number; height: number }, decode: PngDecoder = browserPngDecoder, signal?: AbortSignal) {
   let image: DecodedPng | undefined;
   try {
     image = await (signal ? decode(bytes, signal) : decode(bytes));
@@ -51,4 +64,8 @@ export async function inspectValidationPng(input: Uint8Array, limits: FileValida
   } catch (error) { if (error instanceof RasterResourceError || error instanceof Error && error.name === 'AbortError') throw error; return fileError('PNGの画像を表示できません。','decode'); }
   finally { image?.close(); }
   return dimensions;
+}
+export async function inspectValidationPng(input: Uint8Array, limits: FileValidationLimits, decode: PngDecoder = browserPngDecoder, signal?: AbortSignal) {
+  const bytes = input.slice(), dimensions = pngStructure(bytes, limits);
+  return decodeCheckedValidationPng(bytes, dimensions, decode, signal);
 }

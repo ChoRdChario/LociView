@@ -8,6 +8,9 @@ import '@automerge/automerge'; // Node-only Wasm initialization.
 import * as A from '@automerge/automerge/slim';
 import { ZipReader, BlobReader, Uint8ArrayWriter, configure } from '@zip.js/zip.js';
 import { fixture, limits as valueLimits } from './helpers/projectRecordsFixture';
+import { portablePng, fixturePngDecoder } from './helpers/portableHeicFixtures';
+import { inspectValidationPng } from '../src/projectFiles/png';
+import { inspectFreshValidationGlb } from '../src/projectFiles/glb';
 import { ProjectMetadataSource, type MetadataLimits } from '../src/projectMetadata/source';
 import { readProjectScene } from '../src/scene/projectProvider';
 import { developmentContentVerifier, developmentContentBytes } from '../poc/scene-history/content-verifier';
@@ -2087,5 +2090,85 @@ describe('package manifest structural preflight (not payload/DAG/ZIP admission)'
 
     await recFs.writeText(`v2/packages/clean-output/${jobId}/start.json`, '{}');
     await expect(ReviewCopyInputJob.ids(recFs, metadataLimits)).rejects.toThrow('review-copy-kind-collision');
+  });
+
+  it('keeps PNG slice-by-8 CRC, single-pass GLB validation, and single-plan planRestored model decode intact with failure drain on stage retry', async () => {
+    const budget = { maxFileBytes: 1_000_000, maxJsonBytes: 100_000, maxItems: 10_000, maxValues: 100_000, maxPixels: 100_000 };
+    const pngBytes = portablePng(32, 24);
+    const padded = new Uint8Array(pngBytes.length + 5); padded.set(pngBytes, 3);
+    expect(await inspectValidationPng(padded.subarray(3, 3 + pngBytes.length), budget, fixturePngDecoder)).toEqual({ width: 32, height: 24 });
+    for (const badAt of [24, pngBytes.length - 18, pngBytes.length - 1]) {
+      const corrupted = pngBytes.slice(); corrupted[badAt] = corrupted[badAt]! ^ 1;
+      await expect(inspectValidationPng(corrupted, budget, fixturePngDecoder)).rejects.toThrow(/壊れています/);
+    }
+
+    const modelBytes = glb();
+    expect((await inspectFreshValidationGlb(modelBytes, budget, fixturePngDecoder)).surfaceRanges.length).toBeGreaterThan(0);
+
+    const blob = new Blob([modelBytes.slice().buffer as ArrayBuffer]);
+    const mediaInputs = [0, 1, 2, 3, 4].map(n => ({ label: `写真${n}`, bytes: portablePng(16, 16, 100 + n * 20) }));
+    const project = await prepareValidationProject({ run: 'd'.repeat(32), title: '単一計画復元', models: [{ label: '三角', bytes: modelBytes }], media: mediaInputs }, budget, fixturePngDecoder, undefined, fixturePngDecoder);
+    const records = structuredClone(project.records) as any;
+    const scnId = Object.keys(records.scenesById)[0]!, astId = Object.keys(records.assetsById)[0]!, capId = id('cap', 1), evtId = id('evt', 1);
+    const frmId = records.assetsById[astId].assetFrameId, revId = Object.keys(records.assetRevisionsById)[0]!;
+    const cmpId = records.assetRevisionsById[revId].anchorCompatibilityClasses[0].id;
+    records.captionsById[capId] = { id: capId, title: '記録', body: '本文', colorSrgb: [0.1, 0.2, 0.3], lifecycle: { state: 'active', eventId: evtId, reason: 'initial' },
+      anchor: { kind: 'asset', assetId: astId, assetFrameId: frmId, positionAsset: [0, 0, 0], authoredAssetRevisionId: revId, authoredAnchorCompatibilityId: cmpId, hitEvidence: { method: 'manual' } } };
+    records.sceneCaptionMembershipsById[id('scm', 1)] = { id: id('scm', 1), sceneId: scnId, captionId: capId, orderKey: 'A', lifecycle: { state: 'active', eventId: evtId, reason: 'initial' } };
+    const mediaIds = Object.keys(records.mediaResourcesById);
+    for (let i = 0; i < mediaIds.length; i++) {
+      const aId = id('att', i + 10);
+      records.captionAttachmentsById[aId] = { id: aId, captionId: capId, mediaResourceId: mediaIds[i]!, altText: `写真${i}`, orderKey: String(i).padStart(4, '0'), lifecycle: { state: 'active', eventId: evtId, reason: 'initial' } };
+    }
+    const source = ProjectMetadataSource.bootstrap(records.schema as JsonObject, records.identity, metadataLimits)
+      .initialize(records);
+    const fs = new TestFS(), store = new OriginBlobStore(fs, { maxBlobBytes: budget.maxFileBytes, maxChunkBytes: 1_000_000, maxChunks: 1000, metadata: metadataLimits }, lockManager());
+    const content = new ValidationContent(fs, store, budget, fixturePngDecoder, undefined, fixturePngDecoder);
+    const inspectModelSpy = vi.spyOn(ValidationContent.prototype as unknown as { inspectModel: (...args: unknown[]) => Promise<unknown> }, 'inspectModel');
+    let capturedInspect: ((q: any, f: Blob) => Promise<unknown>) | undefined;
+    const origWith = content.withImportedModelInspection.bind(content);
+    vi.spyOn(content, 'withImportedModelInspection').mockImplementation(action => origWith(async fn => { capturedInspect = fn; return action(fn); }));
+    const modelFacts = validationModelFacts(content);
+    const allRefs = project.blobs.map(b => b.ref as unknown as JsonObject);
+    const byDigest = new Map<string, Blob>(project.blobs.map(b => [b.ref.digest, new Blob([b.bytes!.slice().buffer as ArrayBuffer])] as const));
+    const plan = await modelFacts.planRestored!(source, ref => byDigest.get(ref.digest as string)!, allRefs);
+    expect(inspectModelSpy).toHaveBeenCalledTimes(1); // representation + family-envelope share single parse
+    await expect(capturedInspect!({} as any, blob)).rejects.toThrow(/終了しています/);
+    inspectModelSpy.mockRestore();
+
+    // Unit D fault injection: fail one media fact-save during stage(), drain workers, then retry and complete.
+    const failDigest = project.blobs.find(b => b.ref.mediaType === 'image/png')!.ref.digest;
+    let activeMediaFacts = 0, maxConcurrentMediaFacts = 0, failOne = true;
+    const origVerifier = content.verifier.bind(content);
+    const vSpy = vi.spyOn(content, 'verifier').mockImplementation((allowNew, timing, prep) => {
+      const base = origVerifier(allowNew, timing, prep);
+      if (!allowNew) return base;
+      const origVerify = base.verify.bind(base);
+      return Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+        verify: async (q: any) => {
+          if (q.fact === 'media') {
+            activeMediaFacts++;
+            maxConcurrentMediaFacts = Math.max(maxConcurrentMediaFacts, activeMediaFacts);
+            try {
+              await new Promise(resolve => setTimeout(resolve, 10));
+              if (failOne && q.records[0]?.blob?.digest === failDigest) {
+                failOne = false;
+                throw Error('injected-media-fact-failure');
+              }
+              return await origVerify(q);
+            } finally { activeMediaFacts--; }
+          }
+          return origVerify(q);
+        },
+      });
+    });
+    await expect(underWriteLease(fs, () => plan.stage())).rejects.toThrow('injected-media-fact-failure');
+    expect(activeMediaFacts).toBe(0); // All in-flight workers drained before rejection.
+    expect(maxConcurrentMediaFacts).toBeGreaterThan(1);
+    expect(maxConcurrentMediaFacts).toBeLessThanOrEqual(4);
+    vSpy.mockRestore();
+    await underWriteLease(fs, () => plan.stage());
+    const ready = await readProjectScene(source.read(), metadataLimits, content.verifier(false));
+    expect(ready.kind).toBe('scene-provider');
   });
 });

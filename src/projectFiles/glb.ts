@@ -1,7 +1,7 @@
 import * as THREE from 'three-compat-180';
 import type { JsonObject } from '../domain/values';
-import { inspectValidationPng, pngStructure, type PngDecoder } from './png';
-import { inspectValidationJpeg, jpegStructure, type JpegDecoder } from './jpeg';
+import { decodeCheckedValidationPng, inspectValidationPng, pngStructure, type PngDecoder } from './png';
+import { decodeCheckedValidationJpeg, inspectValidationJpeg, jpegStructure, type JpegDecoder } from './jpeg';
 import { rasterBytes, type ModelRasterFacts } from '../viewer/rasterResources';
 import { inspectGlbMaterials } from './glbMaterials';
 import { checkFileLimits, fileError, fileLimitError, fileFields, fileInteger, fileList, fileObject, fileVector, limitedJson, type FileValidationLimits } from './validation';
@@ -46,8 +46,12 @@ export function validationGlbUsesJpeg(input: Uint8Array, limits: FileValidationL
   const { json } = validationGlbParts(input, limits);
   return fileList(json.images ?? [], limits.maxItems).some(raw => fileObject(raw).mimeType === 'image/jpeg');
 }
-export function inspectFreshValidationGlb(input: Uint8Array, limits: FileValidationLimits, png?: PngDecoder, jpeg?: JpegDecoder) {
-  return validationGlbUsesJpeg(input, limits) ? inspectValidationJpegGlb(input, limits, png, jpeg) : inspectValidationGlb(input, limits, png);
+export function inspectFreshValidationGlb(input: Uint8Array, limits: FileValidationLimits, png?: PngDecoder, jpeg?: JpegDecoder): Promise<ValidatedGlb> {
+  checkFileLimits(limits);
+  if (input.length > limits.maxFileBytes) return fileError('GLBがこの検証の上限を超えています。');
+  const bytes = input.slice(), { json: j, bin } = validationGlbParts(bytes, limits);
+  const usesJpeg = fileList(j.images ?? [], limits.maxItems).some(raw => fileObject(raw).mimeType === 'image/jpeg');
+  return inspectStaticMeshDocument(j, bin, limits, png, jpeg, usesJpeg).then(doc => ({ bytes, ...doc, ...(usesJpeg ? { jpeg: true as const } : {}) }));
 }
 async function inspectGlb(input: Uint8Array, limits: FileValidationLimits, decodePng?: PngDecoder, decodeJpeg?: JpegDecoder, jpeg = false, signal?: AbortSignal): Promise<ValidatedGlb> {
   checkFileLimits(limits);
@@ -149,13 +153,16 @@ export async function inspectStaticMeshDocument(j:Record<string,unknown>,bin:Uin
     return { body: bin.subarray(view.offset, view.offset + view.length), jpeg: image.mimeType === 'image/jpeg' };
   });
   let raster: ModelRasterFacts | undefined;
+  let structures: ({ jpeg: true; structure: ReturnType<typeof jpegStructure> } | { jpeg: false; structure: ReturnType<typeof pngStructure> })[] | undefined;
   if (limits.maxModelImagePixels !== undefined) {
     let pixels = 0;
-    const shapes = imageBodies.map(image => {
-      const dimensions = image.jpeg ? jpegStructure(image.body, limits, 'glb-texture') : pngStructure(image.body, limits);
-      pixels += dimensions.width * dimensions.height;
+    structures = imageBodies.map(image => image.jpeg
+      ? { jpeg: true as const, structure: jpegStructure(image.body, limits, 'glb-texture') }
+      : { jpeg: false as const, structure: pngStructure(image.body, limits) });
+    const shapes = structures.map(({ structure }) => {
+      pixels += structure.width * structure.height;
       if (!Number.isSafeInteger(pixels) || pixels > limits.maxModelImagePixels!) fileLimitError('モデル内画像の合計画素数', pixels, limits.maxModelImagePixels!, '画素');
-      return { width: dimensions.width, height: dimensions.height };
+      return { width: structure.width, height: structure.height };
     });
     const multiplicity = shapes.map(() => 0); let gpuBytes = 0;
     for (const raw of fileList(j.textures ?? [], max)) {
@@ -168,9 +175,14 @@ export async function inspectStaticMeshDocument(j:Record<string,unknown>,bin:Uin
     if (!Number.isSafeInteger(cpuBytes)) return fileError('画像の大きさが不正です。');
     raster = { images: shapes, maximumEdge: shapes.reduce((n, i) => Math.max(n, i.width, i.height), 0), cpuBytes, gpuBytes };
   }
-  for (const image of imageBodies) {
+  for (let i = 0; i < imageBodies.length; i++) {
     signal?.throwIfAborted();
-    const dimensions = image.jpeg ? await inspectValidationJpeg(image.body, limits, 'glb-texture', decodeJpeg, signal) : await inspectValidationPng(image.body, limits, decodePng, signal);
+    const image = imageBodies[i]!, checked = structures?.[i];
+    const dimensions = checked
+      ? (checked.jpeg ? await decodeCheckedValidationJpeg(image.body, checked.structure, 'glb-texture', decodeJpeg, signal)
+        : await decodeCheckedValidationPng(image.body, checked.structure, decodePng, signal))
+      : (image.jpeg ? await inspectValidationJpeg(image.body, limits, 'glb-texture', decodeJpeg, signal)
+        : await inspectValidationPng(image.body, limits, decodePng, signal));
     if (limits.maxModelImagePixels === undefined) charge(dimensions.width * dimensions.height);
   }
   let implicitMaterial = false;
