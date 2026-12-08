@@ -90,13 +90,13 @@ export class BackupOutputJob {
     return new BackupOutputJob(fs, newId(), limits, { manifest, originals: capture.originals().map(e => ({ path: e.path, bytes: e.read() })),
       description: capture.description }, label);
   }
-  static async ids(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead) {
-    return withMetadataRead(fs, undefined, ({ fs }) => this.idsDirect(fs, cleanup));
+  static async ids(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead, packagePaths?: readonly string[]) {
+    return withMetadataRead(fs, undefined, ({ fs }) => this.idsDirect(fs, cleanup, packagePaths));
   }
-  private static async idsDirect(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead) {
+  private static async idsDirect(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead, packagePaths?: readonly string[]) {
     cleanup?.assertOwner(fs);
     const prefix = `${workspacePackageRoot(fs)}backup-output/`, ix = `${workspacePackageRoot(fs)}backup-output-index/`;
-    const paths = [...await fs.list(prefix), ...await fs.list(ix)]; if (paths.length > L.entryCount) return fail('output-job-budget');
+    const paths = [...await fs.list(prefix), ...(packagePaths ? packagePaths.filter(p => p.startsWith(ix)) : await fs.list(ix))]; if (paths.length > L.entryCount) return fail('output-job-budget');
     const ids = new Set<string>(), toStat: { index: number; path: string }[] = [];
     for (const path of paths) {
       const indexed = path.startsWith(ix), tail = path.slice((indexed ? ix : prefix).length);
@@ -142,9 +142,9 @@ export class BackupOutputJob {
     return 'unstarted' as const;
   }
   /** Same owned observation only; standalone state/open remain fresh. */
-  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<BackupOutputJob>>) => Promise<Result>) {
+  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<BackupOutputJob>>) => Promise<Result>, packagePaths?: readonly string[]) {
     const owned = { ...limits };
-    return withJobDiscovery<OutputJobRead<BackupOutputJob>, Result>(() => this.ids(fs), async id => {
+    return withJobDiscovery<OutputJobRead<BackupOutputJob>, Result>(() => this.ids(fs, undefined, packagePaths), async id => {
       const state = await this.stateKnown(fs, id, owned);
       if (state !== 'started') return { state };
       const { job, steps } = await this.openStarted(fs, id, owned);

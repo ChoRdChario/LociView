@@ -60,9 +60,11 @@ export class ContributionReceiveJob {
     const inspection = await ContributionArchive.fromSelectedArchive(archive, base, store, limits);
     return new ContributionReceiveJob(fs, newId(), store, limits, inspection, inspection.archive.sourceSnapshot(), null);
   }
-  static async ids(fs: ProjectWorkspaceFS): Promise<string[]> {
+  static async ids(fs: ProjectWorkspaceFS, packagePaths?: readonly string[]): Promise<string[]> {
     const prefix = `${workspacePackageRoot(fs)}contribution-receive/`, ix = `${workspacePackageRoot(fs)}contribution-index/`;
-    const paths = [...await fs.list(prefix), ...await fs.list(ix)];
+    const paths = packagePaths
+      ? [...packagePaths.filter(p => p.startsWith(prefix)), ...packagePaths.filter(p => p.startsWith(ix))]
+      : [...await fs.list(prefix), ...await fs.list(ix)];
     if (paths.length > L.entryCount) fail('contribution-job-count');
     const ids = new Set<string>(); let controls = 0, sourceBytes = 0;
     for (const path of paths) {
@@ -119,11 +121,11 @@ export class ContributionReceiveJob {
       await read('base-metadata.am', p.base.evidence.metadata), limits);
     return { base, derived: await read('derived-target-metadata.am', p.reconstruction.targetMetadata) };
   }
-  static withDiscovery<Result>(fs: ProjectWorkspaceFS, store: Store, limits: MetadataLimits, action: (scope: JobDiscovery<ReceiveJobRead<ContributionReceiveJob>>) => Promise<Result>) {
+  static withDiscovery<Result>(fs: ProjectWorkspaceFS, store: Store, limits: MetadataLimits, action: (scope: JobDiscovery<ReceiveJobRead<ContributionReceiveJob>>) => Promise<Result>, packagePaths?: readonly string[]) {
     const owned = { ...limits };
     let entries: ReturnType<TransactionJournal['entries']> | undefined;
     const readEntries = () => entries ??= new TransactionJournal(fs, owned).entries();
-    return withJobDiscovery(() => this.ids(fs), async id => {
+    return withJobDiscovery(() => this.ids(fs, packagePaths), async id => {
       const state = await this.inputStateKnown(fs, id, owned);
       if (state !== 'started') return { state };
       const { job, steps } = await this.openStarted(fs, id, store, owned);

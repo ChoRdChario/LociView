@@ -110,9 +110,38 @@ export async function inspectGsPly(input: Uint8Array, limits: FileValidationLimi
   }},{highWaterMark:0});
   return {...await inspectGsPlyStream({size:bytes.length,stream:()=>stream},limits,captured),bytes};
 }
-export async function inspectGsPlyFile(input: Blob, limits: FileValidationLimits, context?: GsContext, signal?: AbortSignal): Promise<ValidatedGsFile> {
+function sliceGsChunks(input: ReadableStream<Uint8Array>, signal?: AbortSignal): ReadableStream<Uint8Array> {
+  const reader = input.getReader();
+  let current: Uint8Array | undefined, at = 0, released = false;
+  const onAbort = () => { void reader.cancel(signal?.reason).catch(() => {}); };
+  const release = () => { current = undefined; if (!released) { released = true; signal?.removeEventListener('abort', onAbort); reader.releaseLock(); } };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (!current) {
+          signal?.throwIfAborted();
+          const r = await reader.read();
+          signal?.throwIfAborted();
+          if (r.done) { release(); controller.close(); return; }
+          if (r.value.length) { current = r.value; at = 0; }
+        }
+        const end = Math.min(at + GS_CHUNK_BYTES, current.length), view = current.subarray(at, end); at = end;
+        if (at === current.length) current = undefined;
+        controller.enqueue(view);
+      } catch (error) {
+        try { await reader.cancel(error); } catch { /* Preserve stream failure. */ }
+        release(); controller.error(error);
+      }
+    },
+    async cancel(reason) { try { await reader.cancel(reason); } finally { release(); } },
+  }, { highWaterMark: 0 });
+}
+export async function inspectGsPlyFile(input: Blob, limits: FileValidationLimits, context?: GsContext, signal?: AbortSignal,
+  boundedStream?: ReadableStream<Uint8Array>): Promise<ValidatedGsFile> {
   const file=captureGsBlob(input),captured=ownContext(context);
-  return {...await inspectGsPlyStream({size:file.size,stream:()=>gsBlobStream(file,signal)},limits,captured,signal),file};
+  const stream = boundedStream ? () => sliceGsChunks(boundedStream, signal) : () => gsBlobStream(file, signal);
+  return {...await inspectGsPlyStream({size:file.size,stream},limits,captured,signal),file};
 }
 
 function parseGsHeader(bytes: Uint8Array, byteLength: number, limits: FileValidationLimits) {

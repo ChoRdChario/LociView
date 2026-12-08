@@ -1254,6 +1254,85 @@ describe('streamed bodies connected to metadata creation (memory FS/fake origin 
     expect(await store.inspect(ref)).toBe('suspect');
   });
 
+  it('verifies immutable Blobs in a single openVerifiedBlob pass and enforces same-size corruption and readonly ceilings', async () => {
+    class CountingFS extends MemoryFS {
+      blobCalls = 0; streamCalls = 0; badBody?: Uint8Array;
+      override async readStream(path: string) {
+        const f = await super.readStream(path);
+        if (!f || !path.startsWith('v2/cas/objects/')) return f;
+        const origBlob = f.blob!.bind(f), origStream = f.stream.bind(f);
+        return {
+          size: f.size,
+          blob: async () => { this.blobCalls++; return this.badBody ? new Blob([this.badBody.slice().buffer]) : origBlob(); },
+          stream: () => { this.streamCalls++; return origStream(); },
+        };
+      }
+    }
+    const drain = async (stream: ReadableStream<Uint8Array>) => {
+      const reader = stream.getReader();
+      try { while (!(await reader.read()).done) { /* drain */ } }
+      finally { reader.releaseLock(); }
+    };
+    const fs = new CountingFS(), store = new OriginBlobStore(fs, budget, locks().manager);
+    const data = new Uint8Array([1, 2, 3, 4]), ref = await store.put(chunks(data), 'application/octet-stream');
+    fs.blobCalls = 0; fs.streamCalls = 0;
+    const ok = await store.openVerifiedBlob(ref, async blob => {
+      const got = new Uint8Array(await blob.arrayBuffer());
+      expect(got).toEqual(data);
+      return { digest: ref.digest, byteLength: ref.byteLength };
+    });
+    expect(ok).toEqual({ kind: 'verified', result: { digest: ref.digest, byteLength: ref.byteLength } });
+    expect(fs.blobCalls).toBe(1); expect(fs.streamCalls).toBe(0);
+
+    // readOnly openVerifiedBlob verifies in a single bounded pass via stream, enforces chunk ceilings, and never writes suspect.
+    const roFs = new CountingFS(), roStore = new OriginBlobStore(roFs, budget, locks().manager);
+    const roRef = await roStore.put(chunks(data), 'application/octet-stream');
+    roFs.blobCalls = 0; roFs.streamCalls = 0;
+    const roOk = await roStore.openVerifiedBlob(roRef, async (blob, stream) => {
+      expect(stream).toBeDefined();
+      await drain(stream!);
+      const got = new Uint8Array(await blob.arrayBuffer());
+      expect(got).toEqual(data);
+      return { digest: roRef.digest, byteLength: roRef.byteLength };
+    }, undefined, { readOnly: true, ceiling: { maxBlobBytes: 100, maxChunkBytes: 4, maxChunks: 1 } });
+    expect(roOk).toEqual({ kind: 'verified', result: { digest: roRef.digest, byteLength: roRef.byteLength } });
+    expect(roFs.blobCalls).toBe(1); expect(roFs.streamCalls).toBe(0);
+
+    // Valid 4-byte Blob with ceiling.maxChunkBytes = 2 must reject (both when draining bounded stream and when ignoring stream param).
+    roFs.blobCalls = 0;
+    await expect(roStore.openVerifiedBlob(roRef, async (_blob, stream) => {
+      await drain(stream!);
+      return { digest: roRef.digest, byteLength: roRef.byteLength };
+    }, undefined, { readOnly: true, ceiling: { maxBlobBytes: 100, maxChunkBytes: 2, maxChunks: 8 } })).rejects.toMatchObject({ code: 'limit' });
+    expect(roFs.blobCalls).toBe(1);
+
+    await expect(roStore.openVerifiedBlob(roRef, async blob => {
+      await blob.arrayBuffer();
+      return { digest: roRef.digest, byteLength: roRef.byteLength };
+    }, undefined, { readOnly: true, ceiling: { maxBlobBytes: 100, maxChunkBytes: 2, maxChunks: 8 } })).rejects.toMatchObject({ code: 'limit' });
+
+    // Same-size corrupt body enters callback and rejects on full verification without marking suspect in readOnly mode.
+    roFs.badBody = new Uint8Array([9, 9, 9, 9]);
+    let roInspectEntered = false;
+    await expect(roStore.openVerifiedBlob(roRef, async () => {
+      roInspectEntered = true;
+      throw Error('invalid-ply-header');
+    }, undefined, { readOnly: true })).rejects.toMatchObject({ code: 'mismatch' });
+    expect(roInspectEntered).toBe(true);
+    expect(await roStore.inspect(roRef)).toBe('verified-present');
+
+    // Same-size corrupt body on writable path enters callback, runs verifyStoredBlob, rejects with mismatch, and marks suspect.
+    fs.badBody = new Uint8Array([9, 9, 9, 9]);
+    let rwInspectEntered = false;
+    await expect(store.openVerifiedBlob(ref, async blob => {
+      rwInspectEntered = true;
+      expect(blob.size).toBe(4);
+      throw Error('invalid-ply-header');
+    })).rejects.toMatchObject({ code: 'mismatch' });
+    expect(rwInspectEntered).toBe(true);
+    expect(await store.inspect(ref)).toBe('suspect');
+  });
+
   it('captures exact history plus deduplicated strong bodies, excluding a distinct weak historical model', async () => {
     const records = fixture(), old = createFixtureModel({ asset: id('ast'), assetFrame: id('frm', 2), representationFrame: id('frm', 4),
       representation: id('rep', 2), revision: id('rev', 2), binding: id('bnd', 2), family: id('fam', 2), compatibility: id('cmp', 2),

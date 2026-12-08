@@ -178,15 +178,87 @@ export class OriginBlobStore {
   }
   async open(input: JsonObject | StoredBlobRef): Promise<WorkspaceReadableFile> {
     const { ref, file } = await this.readStored(input);
-    const failed = async (error: unknown) => {
+    const failed = this.suspectRecorder(ref);
+    const checked = (input: ReadableStream<Uint8Array>, complete: () => void) => storedBlobStream(input, this.limits, ref, complete, undefined, failed);
+    return { size: file.size, stream: () => checked(file.stream(), () => {}), ...this.blobView(file, ref, checked, failed, true) };
+  }
+  private suspectRecorder(ref: StoredBlobRef) {
+    return async (error: unknown) => {
       if (error instanceof BlobStoreError && error.code === 'mismatch') {
         this.suspect.add(ref.digest);
         // Readers never gain a per-Project CAS writer. Busy/quota still rejects the original read.
         await this.writer(fs => writeReceipt(fs, suspectPath(ref.digest), { version: 'cas-suspect-1' }, this.limits.metadata));
       }
     };
-    const checked = (input: ReadableStream<Uint8Array>, complete: () => void) => storedBlobStream(input, this.limits, ref, complete, undefined, failed);
-    return { size: file.size, stream: () => checked(file.stream(), () => {}), ...this.blobView(file, ref, checked, failed, true) };
+  }
+  /** Single-pass native Blob inspection + digest verification; writable reads mark suspect on corruption, readOnly enforces ceiling without writing. */
+  async openVerifiedBlob<T extends { readonly digest: string; readonly byteLength: number }>(
+    input: JsonObject | StoredBlobRef, inspect: (blob: Blob, stream?: ReadableStream<Uint8Array>) => Promise<T>, signal?: AbortSignal,
+    options?: { readonly readOnly?: boolean; readonly ceiling?: BlobStreamLimits }): Promise<{ kind: 'verified'; result: T } | { kind: 'stream'; file: WorkspaceReadableFile }> {
+    signal?.throwIfAborted();
+    const readOnly = options?.readOnly === true;
+    const ceiling = options?.ceiling ?? this.limits;
+    if (readOnly) {
+      for (const n of [ceiling.maxBlobBytes, ceiling.maxChunkBytes, ceiling.maxChunks])
+        if (!Number.isSafeInteger(n) || n <= 0) throw new BlobStoreError('invalid');
+    }
+    const limits: BlobStreamLimits = readOnly ? Object.freeze({
+      maxBlobBytes: Math.min(ceiling.maxBlobBytes, this.limits.maxBlobBytes),
+      maxChunkBytes: Math.min(ceiling.maxChunkBytes, this.limits.maxChunkBytes),
+      maxChunks: Math.min(ceiling.maxChunks, this.limits.maxChunks),
+    }) : this.limits;
+    const { ref, file } = await this.readStored(input);
+    if (file.size > limits.maxBlobBytes) throw new BlobStoreError('limit');
+    const failed = readOnly ? undefined : this.suspectRecorder(ref);
+    if (!file.blob) {
+      const checked = readOnly
+        ? (stream: ReadableStream<Uint8Array>, complete: () => void) => checkedBlobStream(stream, limits, complete, ref, signal)
+        : (stream: ReadableStream<Uint8Array>, complete: () => void) => storedBlobStream(stream, this.limits, ref, complete, signal, failed);
+      return { kind: 'stream', file: { size: file.size, stream: () => checked(file.stream(), () => {}) } };
+    }
+    const provided = await file.blob();
+    const nativeBlob = provided instanceof Blob ? Blob.prototype.slice.call(provided) : undefined;
+    if (!nativeBlob || nativeBlob.size !== ref.byteLength) {
+      const error = new BlobStoreError('mismatch');
+      if (failed) { try { await failed(error); } catch { /* Original mismatch remains authoritative. */ } }
+      throw error;
+    }
+    if (nativeBlob.size > limits.maxBlobBytes) throw new BlobStoreError('limit');
+    const verifyReadOnlyChecked = async () => {
+      let complete = false;
+      const reader = checkedBlobStream(Blob.prototype.stream.call(nativeBlob), limits, () => { complete = true; }, ref, signal).getReader();
+      try {
+        while (!(await reader.read()).done) { /* bounded verification */ }
+        if (!complete) throw new BlobStoreError('incomplete');
+      } finally {
+        try { await reader.cancel(); } catch { /* Preserve original verification failure. */ }
+        reader.releaseLock();
+      }
+    };
+    let boundedCompleted = false;
+    const boundedStream = readOnly
+      ? ownedBoundedBlobStream(Blob.prototype.stream.call(nativeBlob), limits, ref, signal, () => { boundedCompleted = true; })
+      : undefined;
+    try {
+      const result = await inspect(nativeBlob, boundedStream);
+      if (boundedStream && !boundedCompleted) {
+        if (boundedStream.locked) throw new BlobStoreError('incomplete');
+        await boundedStream.cancel().catch(() => {});
+        await verifyReadOnlyChecked();
+      }
+      if (result.digest !== ref.digest || result.byteLength !== ref.byteLength) {
+        const error = new BlobStoreError('mismatch');
+        if (failed) { try { await failed(error); } catch { /* Original mismatch remains authoritative. */ } }
+        throw error;
+      }
+      return { kind: 'verified', result };
+    } catch (error) {
+      if (boundedStream && !boundedCompleted && !boundedStream.locked) await boundedStream.cancel().catch(() => {});
+      if (error instanceof BlobStoreError || signal?.aborted) throw error;
+      if (readOnly) await verifyReadOnlyChecked();
+      else await verifyStoredBlob(nativeBlob, this.limits, ref, signal, failed);
+      throw error;
+    }
   }
   /** Export/suspected corruption requires a complete byte verification, unlike metadata-only inspection. */
   async verify(input: JsonObject | StoredBlobRef, signal?: AbortSignal): Promise<void> {

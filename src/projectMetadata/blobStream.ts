@@ -59,7 +59,7 @@ export function checkedBlobStream(input: ReadableStream<Uint8Array>, limits: Blo
 
 /** Enforce raw read budgets/types and own/normalize raw chunks before downstream splitting. */
 export function ownedBoundedBlobStream(input: ReadableStream<Uint8Array>, limits: BlobStreamLimits,
-  expected: BlobDigest, signal?: AbortSignal): ReadableStream<Uint8Array> {
+  expected: BlobDigest, signal?: AbortSignal, onComplete?: () => void): ReadableStream<Uint8Array> {
   const reader = input.getReader();
   let byteLength = 0, chunks = 0, released = false, cancelled = false;
   const onAbort = () => { void reader.cancel(signal?.reason).catch(() => {}); };
@@ -73,7 +73,7 @@ export function ownedBoundedBlobStream(input: ReadableStream<Uint8Array>, limits
         const r = await reader.read(); throwIfAborted(signal); if (cancelled) return;
         if (r.done) {
           if (byteLength !== expected.byteLength) throw new BlobStoreError('mismatch');
-          controller.close(); release(); return;
+          onComplete?.(); controller.close(); release(); return;
         }
         if (!(r.value instanceof Uint8Array)) throw new BlobStoreError('invalid');
         if (r.value.byteLength > expected.byteLength - byteLength) throw new BlobStoreError('mismatch');

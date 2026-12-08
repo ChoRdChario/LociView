@@ -67,9 +67,9 @@ export class WorkspaceOutputJob {
     return new WorkspaceOutputJob(fs, newId(), limits, { metadata: capture.metadataBytes(), manifest,
       inventory: structuredClone(inventory), bases: structuredClone(bases) });
   }
-  static async ids(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead) {
+  static async ids(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead, packagePaths?: readonly string[]) {
     cleanup?.assertOwner(fs);
-    const prefix = `${root(fs)}output/`, paths = await fs.list(prefix);
+    const prefix = `${root(fs)}output/`, paths = packagePaths ? packagePaths.filter(p => p.startsWith(prefix)) : await fs.list(prefix);
     if (paths.length > L.entryCount) return fail('output-job-budget');
     let controls = 0;
     for (const path of paths) {
@@ -95,9 +95,9 @@ export class WorkspaceOutputJob {
     return 'unstarted' as const;
   }
   /** Same owned observation only; standalone state/open remain fresh. */
-  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<WorkspaceOutputJob>>) => Promise<Result>) {
+  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<WorkspaceOutputJob>>) => Promise<Result>, packagePaths?: readonly string[]) {
     const owned = { ...limits };
-    return withJobDiscovery<OutputJobRead<WorkspaceOutputJob>, Result>(() => this.ids(fs), async id => {
+    return withJobDiscovery<OutputJobRead<WorkspaceOutputJob>, Result>(() => this.ids(fs, undefined, packagePaths), async id => {
       const state = await this.stateKnown(fs, id, owned);
       if (state !== 'started') return { state };
       const { job, steps } = await this.openStarted(fs, id, owned);

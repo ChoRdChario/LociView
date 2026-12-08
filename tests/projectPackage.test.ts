@@ -39,8 +39,11 @@ import { glb, lockManager, TestFS } from './helpers/projectFileFixtures';
 import { prepareValidationProject } from '../src/projectFiles/initialProject';
 import { ValidationContent } from '../src/projectFiles/content';
 import { validationModelFacts, validationReceivedFacts } from '../src/projectFiles/modelFacts';
-import { json, newId, underWriteLease } from '../src/projectMetadata/persistence';
+import { json, newId, registerReadOperation, underWriteLease } from '../src/projectMetadata/persistence';
+import { outputJobKeys, validateOutputProtection, withOutputJobDiscovery } from '../src/projectPackage/outputJobs';
 import { readRestoreControls } from '../src/projectPackage/restoreControls';
+import { receiveJobKeys, withReceiveJobDiscovery } from '../src/projectPackage/receiveJobs';
+import { ReviewCopyInputJob } from '../src/projectPackage/reviewCopyInput';
 import { BackupOutputJob } from '../src/projectPackage/backupOutputJob';
 import { assertOutputSpace } from '../src/projectPackage/outputSpace';
 import { WorkspaceBaseStore } from '../src/projectPackage/workspaceBases';
@@ -2009,5 +2012,80 @@ describe('package manifest structural preflight (not payload/DAG/ZIP admission)'
     };
     await expect(baseStore.displayFacts(brokenFactStore, [])).rejects.toThrow('contribution-base-payload-unavailable');
     expect(activeFacts).toBe(0);
+  });
+
+  it('scopes validateOutputProtection under one read audit and collapses package discovery directory walks', async () => {
+    // 1. validateOutputProtection uses readFs inside withMetadataRead, keeps outer fs on returned bases, and rejects on closing audit failure.
+    const wf = await workspaceFixture(), rawFs = new TestFS();
+    const cas = new OriginBlobStore(rawFs, { maxBlobBytes: L.blobBytes, maxChunkBytes: 65_536, maxChunks: 4096, metadata: metadataLimits }, lockManager());
+    for (const bodyRef of wf.capture.bodyRefs) {
+      const data = wf.bodies.get(bodyRef.digest)!;
+      await cas.put(new Blob([data.slice().buffer]).stream(), bodyRef.mediaType, bodyRef);
+    }
+    const baseStore = new WorkspaceBaseStore(rawFs, metadataLimits, wf.source.proof);
+    const outJob = await underWriteLease(rawFs, async () => {
+      const inv = protectedWorkspaceInventory((await wf.source.inspectOriginal({ maxNodes: L.inspectionNodes, maxWork: L.inspectionWork })).candidates, []);
+      const j = await WorkspaceOutputJob.prepare(rawFs, wf.capture, inv, { records: [] }, metadataLimits, '0.0.1').persist();
+      return j;
+    });
+    let closeShouldFail = false, readRuns = 0, readFsCalls = 0;
+    const readerFs = new Proxy(rawFs, {
+      get: (target, prop) => {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== 'function') return value;
+        if (prop === 'readText' || prop === 'readStream' || prop === 'exists' || prop === 'list') {
+          return (...args: unknown[]) => { readFsCalls++; return (value as (...a: unknown[]) => unknown).apply(target, args); };
+        }
+        return (value as (...a: unknown[]) => unknown).bind(target);
+      },
+    });
+    const dummyFactory = (() => ({})) as unknown as Parameters<typeof registerReadOperation>[1];
+    registerReadOperation(rawFs, dummyFactory, async action => {
+      readRuns++;
+      const res = await action({ fs: readerFs, factory: dummyFactory });
+      if (closeShouldFail) throw Error('closing-audit-refused');
+      return res;
+    });
+    const ok = await validateOutputProtection(rawFs, outJob, cas, metadataLimits);
+    expect(readRuns).toBe(1);
+    expect(readFsCalls).toBeGreaterThan(0);
+    expect(ok.bases).toBeInstanceOf(WorkspaceBaseStore);
+    closeShouldFail = true;
+    await expect(validateOutputProtection(rawFs, outJob, cas, metadataLimits)).rejects.toThrow('closing-audit-refused');
+
+    // 2. withOutputJobDiscovery and outputJobKeys share one v2/packages/ listing (+ backup-output/) and still reject invalid paths and ID collisions.
+    const pkgFs = new TestFS(), jobId = 'a'.repeat(32);
+    const pkgList = vi.spyOn(pkgFs, 'list');
+    expect(await outputJobKeys(pkgFs)).toEqual([]);
+    expect(pkgList.mock.calls.map(([p]) => p).filter(p => p.startsWith('v2/packages/'))).toEqual(['v2/packages/', 'v2/packages/backup-output/']);
+    pkgList.mockClear();
+    expect(await withOutputJobDiscovery(pkgFs, metadataLimits, async rows => rows.length)).toBe(0);
+    expect(pkgList.mock.calls.map(([p]) => p).filter(p => p.startsWith('v2/packages/'))).toEqual(['v2/packages/', 'v2/packages/backup-output/']);
+
+    await pkgFs.writeText('v2/packages/clean-output/bad.txt', '{}');
+    await expect(outputJobKeys(pkgFs)).rejects.toThrow('output-path');
+    await pkgFs.remove('v2/packages/clean-output/bad.txt');
+
+    await pkgFs.writeText(`v2/packages/output/${jobId}/start.json`, '{}');
+    await pkgFs.writeText(`v2/packages/contribution-output/${jobId}/start.json`, '{}');
+    await expect(outputJobKeys(pkgFs)).rejects.toThrow('output-job-kind-collision');
+
+    // 3. withReceiveJobDiscovery, receiveJobKeys, and ReviewCopyInputJob.ids list v2/packages/ once and still catch collisions across all 17 namespaces.
+    const recFs = new TestFS(), recCas = new OriginBlobStore(recFs, { maxBlobBytes: L.blobBytes, maxChunkBytes: 65_536, maxChunks: 4096, metadata: metadataLimits }, lockManager());
+    await recFs.writeText(`v2/packages/review-copy-index/${jobId}.json`, '{}');
+    const recList = vi.spyOn(recFs, 'list');
+    expect(await receiveJobKeys(recFs, metadataLimits)).toEqual([]);
+    expect(recList.mock.calls.map(([p]) => p).filter(p => p.startsWith('v2/packages/'))).toEqual(['v2/packages/']);
+    recList.mockClear();
+    expect(await withReceiveJobDiscovery(recFs, recCas, metadataLimits, async rows => rows.length)).toBe(0);
+    expect(recList.mock.calls.map(([p]) => p).filter(p => p.startsWith('v2/packages/'))).toEqual(['v2/packages/']);
+    recList.mockClear();
+    expect(await ReviewCopyInputJob.ids(recFs, metadataLimits)).toEqual([jobId]);
+    expect(recList.mock.calls.map(([p]) => p).filter(p => p.startsWith('v2/packages/'))).toEqual([
+      'v2/packages/review-copy/', 'v2/packages/review-copy-index/', 'v2/packages/',
+    ]);
+
+    await recFs.writeText(`v2/packages/clean-output/${jobId}/start.json`, '{}');
+    await expect(ReviewCopyInputJob.ids(recFs, metadataLimits)).rejects.toThrow('review-copy-kind-collision');
   });
 });

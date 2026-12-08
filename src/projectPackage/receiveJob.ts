@@ -64,7 +64,7 @@ export class WorkspaceReceiveJob {
     const inspection = await WorkspaceArchive.fromSelectedArchive(selected, limits);
     return new WorkspaceReceiveJob(fs, newId(), limits, inspection, inspection.archive.sourceSnapshot(), null);
   }
-  static ids(fs: ProjectWorkspaceFS) { return receiveJobIds(fs); }
+  static ids(fs: ProjectWorkspaceFS, packagePaths?: readonly string[]) { return receiveJobIds(fs, packagePaths); }
   /** Absence is checked separately from parsing: torn acknowledged starts are never unstarted. */
   static async inputState(fs: ProjectWorkspaceFS, id: string, limits: MetadataLimits): Promise<InputState> {
     technicalId(id); if (!(await this.ids(fs)).includes(id)) return fail('receive-job-missing');
@@ -120,12 +120,12 @@ export class WorkspaceReceiveJob {
     await writeReceipt(fs, `${root(fs)}receive/${id}/abandoned.json`, this.abandonment(id), limits);
     if (await this.inputState(fs, id, limits) !== 'abandoned') fail('receive-input-state');
   }
-  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (scope: JobDiscovery<ReceiveJobRead<WorkspaceReceiveJob>>) => Promise<Result>) {
+  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (scope: JobDiscovery<ReceiveJobRead<WorkspaceReceiveJob>>) => Promise<Result>, packagePaths?: readonly string[]) {
     const owned = { ...limits };
     let entries: ReturnType<TransactionJournal['entries']> | undefined;
     const readEntries = () => entries ??= new TransactionJournal(fs, owned).entries();
     const bases = new Map<string, ReturnType<WorkspaceReceiveJob['readBases']>>();
-    return withJobDiscovery(() => this.ids(fs), async id => {
+    return withJobDiscovery(() => this.ids(fs, packagePaths), async id => {
       const state = await this.inputStateKnown(fs, id, owned);
       if (state !== 'started') return { state };
       const { job, steps } = await this.openStarted(fs, id, owned);

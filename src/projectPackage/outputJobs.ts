@@ -8,7 +8,7 @@ import { ReviewOutputJob } from './reviewOutputJob';
 import { cleanProtectedInventory } from './cleanSource';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import { json, runBoundedWorkers, withMetadataRead } from '../projectMetadata/persistence';
-import { WorkspaceBaseStore } from './workspaceBases';
+import { WorkspaceBaseStore, workspacePackageRoot } from './workspaceBases';
 import { protectedWorkspaceInventory } from './protectedInventory';
 import { PACKAGE_LIMITS as L } from './contract';
 import { withJobDiscovery, type JobDiscovery, type OutputJobRead } from './jobDiscovery';
@@ -17,8 +17,9 @@ export type OutputJobKey = { id: string; kind: 'workspace' | 'contribution' | 'b
 export type OutputJob = WorkspaceOutputJob | ContributionOutputJob | BackupOutputJob | CleanOutputJob | ReviewOutputJob;
 export interface OutputJobDiscoveryRow { readonly key: OutputJobKey; read(): Promise<OutputJobRead<OutputJob>> }
 /** Admit every namespace/collision before any per-row consumer runs. No Job escapes the owning read. */
-export function withOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits,
+export async function withOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits,
   action: (rows: readonly OutputJobDiscoveryRow[]) => Promise<Result>): Promise<Result> {
+  const packagePaths = Object.freeze(await fs.list(workspacePackageRoot(fs)));
   return WorkspaceOutputJob.withDiscovery(fs, limits, workspace => ContributionOutputJob.withDiscovery(fs, limits, contribution =>
     BackupOutputJob.withDiscovery(fs, limits, backup => CleanOutputJob.withDiscovery(fs, limits, clean =>
       ReviewOutputJob.withDiscovery(fs, limits, review => {
@@ -31,7 +32,7 @@ export function withOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, limits: M
         };
         add('workspace', workspace); add('contribution', contribution); add('backup', backup); add('clean', clean); add('review', review);
         return action(rows);
-      })))));
+      }, packagePaths), packagePaths), packagePaths), packagePaths), packagePaths);
 }
 /** Display only: every loaded Backup has already checked its private original inventory. */
 export function withProtectedOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, store: Pick<OriginBlobStore, 'inspect'>,
@@ -60,8 +61,9 @@ export async function outputJobKeys(fs: ProjectWorkspaceFS): Promise<OutputJobKe
   return withMetadataRead(fs, undefined, ({ fs }) => readOutputJobKeys(fs));
 }
 async function readOutputJobKeys(fs: ProjectWorkspaceFS): Promise<OutputJobKey[]> {
-  const workspace = await WorkspaceOutputJob.ids(fs), contribution = await ContributionOutputJob.ids(fs);
-  const backup = await BackupOutputJob.ids(fs), clean = await CleanOutputJob.ids(fs), review = await ReviewOutputJob.ids(fs), ids = [...workspace, ...contribution, ...backup, ...clean, ...review];
+  const packagePaths = Object.freeze(await fs.list(workspacePackageRoot(fs)));
+  const workspace = await WorkspaceOutputJob.ids(fs, undefined, packagePaths), contribution = await ContributionOutputJob.ids(fs, undefined, packagePaths);
+  const backup = await BackupOutputJob.ids(fs, undefined, packagePaths), clean = await CleanOutputJob.ids(fs, undefined, packagePaths), review = await ReviewOutputJob.ids(fs, undefined, packagePaths), ids = [...workspace, ...contribution, ...backup, ...clean, ...review];
   if (new Set(ids).size !== ids.length) fail('output-job-kind-collision');
   return [...workspace.map(id => ({ id, kind: 'workspace' as const })), ...contribution.map(id => ({ id, kind: 'contribution' as const })), ...backup.map(id => ({ id, kind: 'backup' as const })), ...clean.map(id => ({ id, kind: 'clean' as const })), ...review.map(id => ({ id, kind: 'review' as const }))];
 }
@@ -74,14 +76,16 @@ export async function outputTerminal(job: OutputJob) {
 /** Later observations may be added; none of the capture's protected evidence may disappear. */
 export async function validateOutputProtection(fs: ProjectWorkspaceFS, job: OutputJob, store: Pick<OriginBlobStore, 'inspect'>, limits: MetadataLimits) {
   job.assertOwner(fs);
-  const proof = structuredClone(job.source.proof);
-  const current = await readProtectionSnapshot(fs, limits, proof), { bases } = current, frozen = job.frozenBases();
-  validateFrozenBases(job, current);
-  const payloads = await bases.payloads(frozen.records);
-  const inventory = job instanceof CleanOutputJob || job instanceof ReviewOutputJob ? await cleanProtectedInventory(job.source, payloads, limits) :
-    protectedWorkspaceInventory((await job.source.inspectOriginal({ maxWork: L.inspectionWork, maxNodes: L.inspectionNodes })).candidates, payloads);
-  await validateFrozenProtection(fs, job, store, current, inventory, inventory.blobs);
-  return current;
+  const proof = structuredClone(job.source.proof), ownedLimits = { ...limits };
+  return withMetadataRead(fs, undefined, async ({ fs: readFs }) => {
+    const current = await readProtectionSnapshot(readFs, ownedLimits, proof), { bases } = current, frozen = job.frozenBases();
+    validateFrozenBases(job, current);
+    const payloads = await bases.payloads(frozen.records);
+    const inventory = job instanceof CleanOutputJob || job instanceof ReviewOutputJob ? await cleanProtectedInventory(job.source, payloads, ownedLimits) :
+      protectedWorkspaceInventory((await job.source.inspectOriginal({ maxWork: L.inspectionWork, maxNodes: L.inspectionNodes })).candidates, payloads);
+    await validateFrozenProtection(fs, job, store, current, inventory, inventory.blobs);
+    return { bases: new WorkspaceBaseStore(fs, ownedLimits, proof), snapshot: current.snapshot, proof: current.proof };
+  });
 }
 async function readProtectionSnapshot(fs: ProjectWorkspaceFS, limits: MetadataLimits, proof: OutputJob['source']['proof']) {
   const bases = new WorkspaceBaseStore(fs, limits, proof), snapshot = await bases.snapshot(); return { bases, snapshot, proof };

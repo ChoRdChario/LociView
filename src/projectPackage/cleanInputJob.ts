@@ -49,9 +49,10 @@ export class CleanInputJob {
     // A torn descriptor/index is evidence loss; an absent unacknowledged ZIP alone can be resumed.
     if (exists) await job.checkBinding(); return job;
   }
-  static async ids(fs: ProjectWorkspaceFS) {
+  static async ids(fs: ProjectWorkspaceFS, packagePaths?: readonly string[]) {
     const prefix = `${workspacePackageRoot(fs)}clean-input/`, ix = `${workspacePackageRoot(fs)}clean-input-index/`;
-    const paths = await fs.list(prefix), indices = await fs.list(ix); let controls = 0;
+    const paths = packagePaths ? packagePaths.filter(p => p.startsWith(prefix)) : await fs.list(prefix);
+    const indices = packagePaths ? packagePaths.filter(p => p.startsWith(ix)) : await fs.list(ix); let controls = 0;
     if (paths.length + indices.length > L.entryCount) fail('clean-input-budget');
     for (const path of [...paths, ...indices]) {
       if (!(path.startsWith(prefix) ? /^[0-9a-f]{32}\/(input\.zip|input\.json|start\.json|published\.json|abandoned\.json)$/.test(path.slice(prefix.length)) : /^[0-9a-f]{32}\.json$/.test(path.slice(ix.length)))) fail('clean-input-path');
@@ -83,10 +84,10 @@ export class CleanInputJob {
       json(await readReceipt(this.fs, index(this.fs, this.id), this.limits)) !== json(this.marker('index'))) fail('clean-input-binding');
     if (this.reviewEdit) return validateReviewEditChild(this.fs, this.id, this.descriptor(), this.reviewEdit, this.limits, this.integrity);
   }
-  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (scope: JobDiscovery<ReceiveJobRead<CleanInputJob>>) => Promise<Result>, integrity?: OutputIntegrityRead) {
+  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (scope: JobDiscovery<ReceiveJobRead<CleanInputJob>>) => Promise<Result>, integrity?: OutputIntegrityRead, packagePaths?: readonly string[]) {
     const owned = { ...limits };
     let entries: ReturnType<TransactionJournal['entries']> | undefined;
-    return withJobDiscovery(() => this.ids(fs), async id => {
+    return withJobDiscovery(() => this.ids(fs, packagePaths), async id => {
       const state = await this.inputStateKnown(fs, id, owned);
       if (state !== 'started') return { state };
       const { job } = await this.openStarted(fs, id, owned, integrity);

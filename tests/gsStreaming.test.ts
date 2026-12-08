@@ -195,4 +195,24 @@ describe('01d identical GS inspection over bounded source partitions',()=>{
       reader.releaseLock();
     }finally{preDetach.mockRestore();}
   });
+
+  it('slices boundedStream chunks exceeding 65,536 bytes inside inspectGsPlyFile without losing parity', async () => {
+    const row = [0.25, -0.5, 1.25, 0, 0, 0, 0.2, -0.1, 0.05, ...Array(72).fill(0.01), 0.4, -1.0, -0.5, 0.0, 1, 0, 0, 0];
+    const bytes = gsFixture(4, Array.from({ length: 300 }, () => row)); // > 100 KiB
+    const expected = await inspectGsPly(bytes, limits);
+    const blob = new Blob([bytes.slice().buffer]);
+    let sentLarge = false;
+    const boundedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.slice()); // Single > 65,536-byte chunk
+        sentLarge = true;
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    const actual = await inspectGsPlyFile(blob, limits, undefined, undefined, boundedStream);
+    expect(sentLarge).toBe(true);
+    expect(actual.digest).toBe(expected.digest);
+    expect(actual.byteLength).toBe(expected.byteLength);
+    expect(actual.bounds).toEqual(expected.bounds);
+  });
 });

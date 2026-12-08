@@ -116,6 +116,12 @@ describe('01c same-GS Proxy commands and durable facts',()=>{
     const r=await setup(true),first=await r.target(),p=await r.read(),record=p.details.immutable.representationsById[first.gsRepresentationId];if(record?.kind!=='value')throw Error('GS');
     const original=r.fs.readStream.bind(r.fs),spy=vi.spyOn(r.fs,'readStream').mockImplementation(async path=>{const f=await original(path);return f&&path.startsWith('v2/cas/objects/')?{...f,stream(){throw Error('content must inspect checked Blob snapshot');}}:f;});
     try{const source=await r.content.modelContent(record.value,true);expect(source.kind).toBe('gs');if(source.kind!=='gs')throw Error('GS');expect(source.file).toBeInstanceOf(Blob);expect(source.bytes).toBeUndefined();expect(source.digest).toBe((record.value.blob as any).digest);await r.content.verify([record.value.blob as any]);}finally{spy.mockRestore();}
+    // Writable and readOnly modelContent both use openVerifiedBlob single-pass inspection (1 Blob.stream pass on readOnly instead of 2, 0 Blob.stream passes on writable).
+    const origStream=Blob.prototype.stream,streamSpy=vi.spyOn(Blob.prototype,'stream').mockImplementation(function(this:Blob){return origStream.call(this);});
+    try{
+      const opened=await r.content.modelContent(record.value,false);expect(opened.kind==='gs'&&opened.digest).toBe((record.value.blob as any).digest);expect(streamSpy).not.toHaveBeenCalled();
+      const ro=await r.content.modelContent(record.value,true);expect(ro.kind==='gs'&&ro.digest).toBe((record.value.blob as any).digest);expect(streamSpy).toHaveBeenCalledTimes(1);
+    }finally{streamSpy.mockRestore();}
     const cold=validationProjectService(r.fs,r.storage,r.store,limits),ready=await cold.session.read();expect(ready.state).toBe('ready');expect(ready.source?.token).toBe((await r.session.read()).source?.token);const source=await cold.content.modelContent(record.value,true);expect(source.kind==='gs'&&source.file).toBeInstanceOf(Blob);
   });
   it('rejects an invalid File without writes and recovers prepared GS addition without its ephemeral source',async()=>{

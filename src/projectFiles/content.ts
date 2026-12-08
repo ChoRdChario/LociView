@@ -136,10 +136,22 @@ export class ValidationContent implements MetadataMediaPort {
     signal?.throwIfAborted();
     await this.checkRead?.(); const blob = await this.modelDeclaration(record);
     signal?.throwIfAborted();
-    const file=await (readOnly ? this.store.openReadOnly(blob) : this.store.open(blob));
-    const model = record.contentKind==='gaussianSplat' && file.blob ? await inspectDeclaredValidationBlob(record,await file.blob(),this.policy) :
-      await inspectDeclaredValidationModel(record, await readValidationBody(file, this.limits.maxFileBytes, signal),
-        this.policy, this.decode, this.jpeg, 'saved', signal, readOnly ? undefined : photoReturnJpeg);
+    let model: ValidatedModel;
+    if (record.contentKind === 'gaussianSplat' && typeof this.store.openVerifiedBlob === 'function') {
+      const opened = await this.store.openVerifiedBlob(blob, async (nativeBlob, boundedStream) => {
+        const checked = await inspectDeclaredValidationBlob(record, nativeBlob, this.policy, undefined, undefined, 'saved', signal, boundedStream);
+        if (!('digest' in checked)) return fileError('保存したモデルの本体の検証結果を確認できません。');
+        return checked;
+      }, signal, { readOnly });
+      model = opened.kind === 'verified' ? opened.result :
+        await inspectDeclaredValidationModel(record, await readValidationBody(opened.file, this.limits.maxFileBytes, signal),
+          this.policy, this.decode, this.jpeg, 'saved', signal);
+    } else {
+      const file = await (readOnly ? this.store.openReadOnly(blob) : this.store.open(blob));
+      model = record.contentKind === 'gaussianSplat' && file.blob ? await inspectDeclaredValidationBlob(record, await file.blob(), this.policy) :
+        await inspectDeclaredValidationModel(record, await readValidationBody(file, this.limits.maxFileBytes, signal),
+          this.policy, this.decode, this.jpeg, 'saved', signal, readOnly ? undefined : photoReturnJpeg);
+    }
     signal?.throwIfAborted();
     await this.checkRead?.();
     signal?.throwIfAborted();
@@ -415,12 +427,12 @@ export async function inspectDeclaredValidationModel(record: JsonObject, bytes: 
 
 /** Exact checked immutable snapshot for GS; other formats retain their byte path. */
 export async function inspectDeclaredValidationBlob(input: JsonObject, inputFile: Blob, budget: ProjectFilePolicyInput,
-  png?: PngDecoder, jpeg?: JpegDecoder, use: 'saved' | 'review' = 'saved'): Promise<ValidatedModel> {
+  png?: PngDecoder, jpeg?: JpegDecoder, use: 'saved' | 'review' = 'saved', signal?: AbortSignal, boundedStream?: ReadableStream<Uint8Array>): Promise<ValidatedModel> {
   const policy=projectFilePolicy(budget), limits=policy.nonGs;
   const record=cloneCanonicalValue(input,validationMetadataLimits) as JsonObject,file=captureGsBlob(inputFile);
   const ref=await validationModelDeclaration(record,use);
-  if(record.contentKind!=='gaussianSplat')return inspectDeclaredValidationModel(record,await readValidationBody(file,limits.maxFileBytes),limits,png,jpeg,use);
-  const model=await inspectGsPlyFile(file,policy.gs,{representationToAsset:record.representationToAsset as JsonObject,logicalBoundsAsset:record.logicalBoundsAsset as JsonObject});
+  if(record.contentKind!=='gaussianSplat')return inspectDeclaredValidationModel(record,await readValidationBody(file,limits.maxFileBytes,signal),limits,png,jpeg,use,signal);
+  const model=await inspectGsPlyFile(file,policy.gs,{representationToAsset:record.representationToAsset as JsonObject,logicalBoundsAsset:record.logicalBoundsAsset as JsonObject},signal,boundedStream);
   if(model.digest!==ref.digest||model.byteLength!==ref.byteLength)return fileError('GSの原本が一致しません。');
   return model;
 }

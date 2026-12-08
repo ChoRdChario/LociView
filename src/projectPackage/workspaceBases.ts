@@ -57,8 +57,8 @@ function validCompletion(value: unknown): boolean {
   return v.observation === 'generated' ? Object.keys(v).join(',') === 'observation' :
     v.observation === 'imported' && Object.keys(v).sort().join(',') === 'observation,publishedReceiverHeads';
 }
-export async function receiveJobIds(fs: ProjectWorkspaceFS): Promise<string[]> {
-    const prefix = `${workspacePackageRoot(fs)}receive/`, paths = await fs.list(prefix);
+export async function receiveJobIds(fs: ProjectWorkspaceFS, packagePaths?: readonly string[]): Promise<string[]> {
+    const prefix = `${workspacePackageRoot(fs)}receive/`, paths = packagePaths ? packagePaths.filter(p => p.startsWith(prefix)) : await fs.list(prefix);
     if (paths.length > L.entryCount) fail('receive-job-count');
     let controls = 0;
     for (const path of paths) {

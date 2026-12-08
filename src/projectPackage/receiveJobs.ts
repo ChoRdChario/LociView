@@ -9,14 +9,16 @@ import { CleanInputJob } from './cleanInputJob';
 import { ReviewCopyInputJob } from './reviewCopyInput';
 import type { OutputIntegrityRead } from './outputIntegrityRead';
 import type { ReceiveJobRead } from './jobDiscovery';
+const packageRoot = (fs: ProjectWorkspaceFS) => `${fs.projectRoot ? `${fs.projectRoot}/` : ''}v2/packages/`;
 
 /** All namespace and journal collisions are checked before a row can be observed. */
-export function withReceiveJobDiscovery<Result>(fs: ProjectWorkspaceFS, store: Pick<OriginBlobStore, 'inspect'>, limits: MetadataLimits,
-  action: (rows: readonly { key: ReceiveJobKey; read(): Promise<ReceiveJobRead<ReceiveJob>> }[], entries: Awaited<ReturnType<TransactionJournal['entries']>>) => Promise<Result>, integrity?: OutputIntegrityRead) {
+export async function withReceiveJobDiscovery<Result>(fs: ProjectWorkspaceFS, store: Pick<OriginBlobStore, 'inspect'>, limits: MetadataLimits,
+  action: (rows: readonly { key: ReceiveJobKey; read(): Promise<ReceiveJobRead<ReceiveJob>> }[], entries: Awaited<ReturnType<TransactionJournal['entries']>>) => Promise<Result>, integrity?: OutputIntegrityRead): Promise<Result> {
+  const packagePaths = Object.freeze(await fs.list(packageRoot(fs)));
   return WorkspaceReceiveJob.withDiscovery(fs, limits, workspace => ContributionReceiveJob.withDiscovery(fs, store, limits, contribution =>
     CleanInputJob.withDiscovery(fs, limits, async clean => {
       const entries = await new TransactionJournal(fs, limits).entries();
-      await ReviewCopyInputJob.ids(fs, limits, entries);
+      await ReviewCopyInputJob.ids(fs, limits, entries, packagePaths);
       const physical = { workspace: new Set(workspace.ids), contribution: new Set(contribution.ids), clean: new Set(clean.ids) };
       const ids = { workspace: new Set(physical.workspace), contribution: new Set(physical.contribution), clean: new Set(physical.clean) };
       for (const e of entries) {
@@ -37,17 +39,18 @@ export function withReceiveJobDiscovery<Result>(fs: ProjectWorkspaceFS, store: P
         },
       })));
       return action(rows, entries);
-    }, integrity)));
+    }, integrity, packagePaths), packagePaths), packagePaths);
 }
 
 export type ReceiveJob = WorkspaceReceiveJob | ContributionReceiveJob | CleanInputJob;
 export type ReceiveJobKey = { id: string; kind: 'workspace' | 'contribution' | 'clean' };
 /** Shared discovery; an absent folder cannot erase an indexed or journal-backed job. */
 export async function receiveJobKeys(fs: ProjectWorkspaceFS, limits: MetadataLimits): Promise<ReceiveJobKey[]> {
-  const workspace = new Set(await WorkspaceReceiveJob.ids(fs)), contribution = new Set(await ContributionReceiveJob.ids(fs));
-  const clean = new Set(await CleanInputJob.ids(fs));
+  const packagePaths = Object.freeze(await fs.list(packageRoot(fs)));
+  const workspace = new Set(await WorkspaceReceiveJob.ids(fs, packagePaths)), contribution = new Set(await ContributionReceiveJob.ids(fs, packagePaths));
+  const clean = new Set(await CleanInputJob.ids(fs, packagePaths));
   const entries = await new TransactionJournal(fs, limits).entries();
-  await ReviewCopyInputJob.ids(fs, limits, entries);
+  await ReviewCopyInputJob.ids(fs, limits, entries, packagePaths);
   for (const e of entries) {
     if (e.prepared?.remote && isContributionRemote(e.prepared.remote)) contribution.add(e.start.transactionId);
     else if (e.start.purpose === 'importWorkspace') workspace.add(e.start.transactionId);

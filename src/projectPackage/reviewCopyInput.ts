@@ -130,8 +130,11 @@ export class ReviewCopyInputJob {
   static prepare(fs: ProjectWorkspaceFS, prepared: PreparedReviewCopy, limits: MetadataLimits) {
     return new ReviewCopyInputJob(fs, prepared.id, checkLimits(limits), prepared, false);
   }
-  private static async physicalIds(fs: ProjectWorkspaceFS) {
-    const base = workspacePackageRoot(fs), prefix = `${base}review-copy/`, ix = `${base}review-copy-index/`, paths = [...await fs.list(prefix), ...await fs.list(ix)];
+  private static async physicalIds(fs: ProjectWorkspaceFS, packagePaths?: readonly string[]) {
+    const base = workspacePackageRoot(fs), prefix = `${base}review-copy/`, ix = `${base}review-copy-index/`;
+    const paths = packagePaths
+      ? [...packagePaths.filter(p => p.startsWith(prefix)), ...packagePaths.filter(p => p.startsWith(ix))]
+      : [...await fs.list(prefix), ...await fs.list(ix)];
     if (paths.length > L.entryCount) fail('review-copy-budget');
     const ids = new Set<string>(); let controls = 0;
     for (const path of paths) {
@@ -145,20 +148,21 @@ export class ReviewCopyInputJob {
     }
     return ids;
   }
-  static async ids(fs: ProjectWorkspaceFS, limits: MetadataLimits, entries?: readonly JournalEntry[]) {
-    const ids = await this.physicalIds(fs), observed = entries ?? await new TransactionJournal(fs, limits).entries();
+  static async ids(fs: ProjectWorkspaceFS, limits: MetadataLimits, entries?: readonly JournalEntry[], packagePaths?: readonly string[]) {
+    const ids = await this.physicalIds(fs, packagePaths), observed = entries ?? await new TransactionJournal(fs, limits).entries();
     for (const entry of observed) if (entry.start.purpose === 'copyReview') ids.add(entry.start.transactionId);
-    await this.checkKinds(fs, ids, observed);
+    await this.checkKinds(fs, ids, observed, packagePaths);
     return [...ids];
   }
-  private static async checkKinds(fs: ProjectWorkspaceFS, ids: ReadonlySet<string>, observed: readonly JournalEntry[]) {
+  private static async checkKinds(fs: ProjectWorkspaceFS, ids: ReadonlySet<string>, observed: readonly JournalEntry[], packagePaths?: readonly string[]) {
     for (const entry of observed) if (ids.has(entry.start.transactionId) && entry.start.purpose !== 'copyReview') fail('review-copy-kind-collision');
     if (ids.size) {
-      const base = workspacePackageRoot(fs);
-      for (const namespace of ['review-edit', 'review-edit-index', 'receive', 'contribution-receive', 'contribution-index', 'clean-input', 'clean-input-index',
-        'scene-append', 'output', 'backup-output', 'backup-output-index', 'contribution-output', 'contribution-output-index', 'clean-output', 'clean-output-index', 'review-output', 'review-output-index']) {
-        const prefix = `${base}${namespace}/`;
-        for (const path of await fs.list(prefix)) if (ids.has(path.slice(prefix.length, prefix.length + 32))) fail('review-copy-kind-collision');
+      const base = workspacePackageRoot(fs), allPaths = packagePaths ?? await fs.list(base);
+      const prefixes = ['review-edit', 'review-edit-index', 'receive', 'contribution-receive', 'contribution-index', 'clean-input', 'clean-input-index',
+        'scene-append', 'output', 'backup-output', 'backup-output-index', 'contribution-output', 'contribution-output-index', 'clean-output', 'clean-output-index', 'review-output', 'review-output-index'].map(ns => `${base}${ns}/`);
+      for (const path of allPaths) {
+        const prefix = prefixes.find(p => path.startsWith(p));
+        if (prefix && ids.has(path.slice(prefix.length, prefix.length + 32))) fail('review-copy-kind-collision');
       }
     }
   }

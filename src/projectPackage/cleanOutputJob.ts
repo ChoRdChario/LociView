@@ -71,10 +71,12 @@ export class CleanOutputJob {
     return new CleanOutputJob(fs, newId(), limits, { original: capture.sourceBytes(), sourceProof: capture.source.proof, metadata: capture.metadataBytes(), manifest,
       reconstruction: structuredClone(capture.reconstruction), inventory: structuredClone(inventory), bases: structuredClone(bases) });
   }
-  static async ids(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead) {
+  static async ids(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead, packagePaths?: readonly string[]) {
     cleanup?.assertOwner(fs);
     const prefix = `${workspacePackageRoot(fs)}clean-output/`, ix = `${workspacePackageRoot(fs)}clean-output-index/`;
-    const paths = [...await fs.list(prefix), ...await fs.list(ix)], ids = new Set<string>(); let controls = 0;
+    const paths = packagePaths
+      ? [...packagePaths.filter(p => p.startsWith(prefix)), ...packagePaths.filter(p => p.startsWith(ix))]
+      : [...await fs.list(prefix), ...await fs.list(ix)], ids = new Set<string>(); let controls = 0;
     if (paths.length > L.entryCount) fail('output-job-budget');
     for (const path of paths) {
       const indexed = path.startsWith(ix), tail = path.slice((indexed ? ix : prefix).length);
@@ -104,9 +106,9 @@ export class CleanOutputJob {
     return 'unstarted' as const;
   }
   /** Same owned observation only; standalone state/open remain fresh. */
-  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<CleanOutputJob>>) => Promise<Result>) {
+  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<CleanOutputJob>>) => Promise<Result>, packagePaths?: readonly string[]) {
     const owned = { ...limits };
-    return withJobDiscovery<OutputJobRead<CleanOutputJob>, Result>(() => this.ids(fs), async id => {
+    return withJobDiscovery<OutputJobRead<CleanOutputJob>, Result>(() => this.ids(fs, undefined, packagePaths), async id => {
       const state = await this.stateKnown(fs, id, owned);
       if (state !== 'started') return { state };
       const { job, steps } = await this.openStarted(fs, id, owned);
