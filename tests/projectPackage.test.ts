@@ -1094,6 +1094,233 @@ describe('complete backup originals and ZIP (not durable checkpoint or restore)'
       const rejected = expect(pending).rejects.toThrow(); await started; abort.abort(); await rejected; expect(cancelled).toBe(true);
     }
   });
+
+  it('bounds backup archive-body-open to <= 4-entry groups, releases between groups, keeps non-backup serial, and drains failures/aborts in deterministic order', async () => {
+    const f = await backupFixture(true);
+    const capture = await BackupSourceCapture.prepareManualOutput(await session(f.source), f.source.token, f.bases, f.store, metadataLimits);
+    const opts = { packageId: id('pkg', 10), createdByVersion: '0.0.1' };
+    const baseManifest = JSON.parse(new TextDecoder().decode(prepareBackupManifest(capture, opts).manifest)) as Mutable<PackageManifest>;
+    const originals = capture.originals();
+    const extraBlobs = Array.from({ length: 9 }, (_, i) => {
+      const data = Uint8Array.from({ length: 24 + i }, (__, j) => (i * 29 + j + 5) % 251);
+      const sha256 = packageByteHash(data);
+      return { data, entry: { path: `blobs/sha256/${sha256}`, sha256, byteLength: data.length },
+        ref: { ...capture.bodyRefs[0]!, digest: sha256, byteLength: data.length } };
+    }).sort((a, b) => a.entry.path < b.entry.path ? -1 : 1);
+    const makeControls = (blobs: readonly Entry[]) => {
+      const m = structuredClone(baseManifest);
+      m.blobs = [...blobs];
+      recount(m);
+      const manifest = backupEncode(m);
+      return { manifest, checksum: encode(packageByteHash(manifest)), capture: { blobs: m.blobs, bodyRefs: extraBlobs.filter(b => blobs.some(e => e.sha256 === b.entry.sha256)).map(b => b.ref) } };
+    };
+    const many = makeControls(extraBlobs.map(b => b.entry));
+    const bytesBySha = new Map(extraBlobs.map(b => [b.entry.sha256, b.data]));
+    const indexOfSha = new Map(extraBlobs.map((b, idx) => [b.entry.sha256, idx]));
+
+    // 1. 9 backup blobs (4 + 4 + 1): <= 4 concurrent opens, all entries in group G stream completely before group G+1 opens.
+    let activeOpens = 0, peakOpens = 0;
+    const streamedDone = new Set<string>();
+    const doneAtOpen = new Map<string, number>();
+    const groupStore: Pick<OriginBlobStore, 'openReadOnly'> = {
+      openReadOnly: async ref => {
+        const digestHex = String(ref.digest);
+        doneAtOpen.set(digestHex, streamedDone.size);
+        activeOpens++; peakOpens = Math.max(peakOpens, activeOpens);
+        try {
+          await new Promise(resolve => setTimeout(resolve, 10));
+          const bytes = bytesBySha.get(digestHex)!;
+          return {
+            size: bytes.length,
+            stream: () => {
+              let sent = false;
+              return new ReadableStream<Uint8Array>({
+                pull(c) {
+                  if (!sent) { sent = true; c.enqueue(bytes); return; }
+                  streamedDone.add(digestHex);
+                  c.close();
+                },
+              }, { highWaterMark: 0 });
+            },
+          };
+        } finally { activeOpens--; }
+      },
+    };
+    const parts9: BlobPart[] = [];
+    const gen9 = await writeCausalArchive(many.capture, many, originals, groupStore,
+      new WritableStream({ write(b) { parts9.push(b.slice() as BlobPart); } }), opts);
+    expect(peakOpens).toBeGreaterThan(1);
+    expect(peakOpens).toBeLessThanOrEqual(4);
+    expect(activeOpens).toBe(0);
+    for (let i = 4; i < 8; i++) expect(doneAtOpen.get(extraBlobs[i]!.entry.sha256)).toBe(4);
+    expect(doneAtOpen.get(extraBlobs[8]!.entry.sha256)).toBe(8);
+    expect((await PackageArchive.inspect(new Blob(parts9))).sha256).toBe(gen9.sha256);
+
+    // 2. Non-backup (teamWorkspace) stays strictly sequential (peakOpens === 1).
+    const wsTemplate = (await PackageArchive.inspect(f.file)).control.manifest;
+    const wsM = structuredClone(wsTemplate) as Mutable<PackageManifest>;
+    wsM.blobs = extraBlobs.slice(0, 6).map(b => b.entry);
+    recount(wsM);
+    const wsManifest = encode(canonical(wsM as unknown as JsonValue));
+    let wsActive = 0, wsPeak = 0;
+    const wsParts: BlobPart[] = [];
+    const wsGen = await writeCausalArchive(
+      { blobs: wsM.blobs, bodyRefs: extraBlobs.slice(0, 6).map(b => b.ref) },
+      { manifest: wsManifest, checksum: encode(packageByteHash(wsManifest)) },
+      [{ path: 'metadata.am', bytes: f.capture.metadataBytes() }],
+      {
+        openReadOnly: async ref => {
+          wsActive++; wsPeak = Math.max(wsPeak, wsActive);
+          try {
+            await new Promise(resolve => setTimeout(resolve, 8));
+            const bytes = bytesBySha.get(String(ref.digest))!;
+            return { size: bytes.length, stream: () => new Blob([bytes as BlobPart]).stream() };
+          } finally { wsActive--; }
+        },
+      },
+      new WritableStream({ write(b) { wsParts.push(b.slice() as BlobPart); } }),
+      f.options,
+    );
+    expect(wsPeak).toBe(1);
+    expect(wsActive).toBe(0);
+    expect((await PackageArchive.inspect(new Blob(wsParts))).sha256).toBe(wsGen.sha256);
+
+    // 3a. Case A: entry 0 open error waits for drain and wins over earlier entry 1 open failure; zero streams called; group 1 not started.
+    let firstEntered!: () => void, releaseFirst!: () => void, firstReleased = false, streamCalls = 0, dispatched = 0, settled = false;
+    const entered0 = new Promise<void>(resolve => { firstEntered = resolve; });
+    const hold0 = new Promise<void>(resolve => { releaseFirst = resolve; });
+    activeOpens = 0;
+    const failOrderStore: Pick<OriginBlobStore, 'openReadOnly'> = {
+      openReadOnly: async ref => {
+        const idx = indexOfSha.get(String(ref.digest))!;
+        dispatched++; activeOpens++;
+        try {
+          if (idx === 0) { firstEntered(); await hold0; firstReleased = true; throw Error('open-err-0'); }
+          if (idx === 1) { await entered0; throw Error('open-err-1'); }
+          await new Promise(resolve => setTimeout(resolve, 5));
+          const bytes = bytesBySha.get(String(ref.digest))!;
+          return { size: bytes.length, stream: () => { streamCalls++; return new Blob([bytes as BlobPart]).stream(); } };
+        } finally { activeOpens--; }
+      },
+    };
+    const failRun = writeCausalArchive(many.capture, many, originals, failOrderStore, new WritableStream(), opts).finally(() => { settled = true; });
+    void failRun.catch(() => {});
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(settled).toBe(false);
+    expect(firstReleased).toBe(false);
+    expect(dispatched).toBeLessThanOrEqual(4);
+    expect(streamCalls).toBe(0);
+    releaseFirst();
+    await expect(failRun).rejects.toThrow('open-err-0');
+    expect(firstReleased).toBe(true);
+    expect(activeOpens).toBe(0);
+    expect(streamCalls).toBe(0);
+    expect(dispatched).toBeLessThanOrEqual(4);
+
+    // 3b. Case B: entry 0 stream failure (nested-zip) wins over entry 1 open failure inside same group; entry 2/3 never streamed.
+    const streamedOrder: number[] = [];
+    dispatched = 0; activeOpens = 0;
+    const streamVsOpenStore: Pick<OriginBlobStore, 'openReadOnly'> = {
+      openReadOnly: async ref => {
+        const idx = indexOfSha.get(String(ref.digest))!;
+        dispatched++; activeOpens++;
+        try {
+          if (idx === 1) throw Error('open-err-1');
+          const orig = bytesBySha.get(String(ref.digest))!.slice();
+          if (idx === 0) orig.set([0x50, 0x4b, 3, 4], 0);
+          return {
+            size: orig.length,
+            stream: () => { streamedOrder.push(idx); return new Blob([orig as BlobPart]).stream(); },
+          };
+        } finally { activeOpens--; }
+      },
+    };
+    await expect(writeCausalArchive(many.capture, many, originals, streamVsOpenStore, new WritableStream(), opts)).rejects.toThrow(/nested-zip/);
+    expect(streamedOrder).toEqual([0]);
+    expect(dispatched).toBeLessThanOrEqual(4);
+    expect(activeOpens).toBe(0);
+
+    // 3c. Case C: size mismatch at entry 2 rejects workspace-body-size without calling entry 2/3 streams or starting group 1.
+    const streamedC: number[] = [];
+    dispatched = 0; activeOpens = 0;
+    await expect(writeCausalArchive(many.capture, many, originals, {
+      openReadOnly: async ref => {
+        const idx = indexOfSha.get(String(ref.digest))!;
+        dispatched++; activeOpens++;
+        try {
+          const bytes = bytesBySha.get(String(ref.digest))!;
+          return {
+            size: idx === 2 ? bytes.length + 1 : bytes.length,
+            stream: () => { streamedC.push(idx); return new Blob([bytes as BlobPart]).stream(); },
+          };
+        } finally { activeOpens--; }
+      },
+    }, new WritableStream(), opts)).rejects.toThrow('workspace-body-size');
+    expect(streamedC).toEqual([0, 1]);
+    expect(dispatched).toBeLessThanOrEqual(4);
+    expect(activeOpens).toBe(0);
+
+    // 3d. Case D: missing bodyRef at entry 1 rejects workspace-body-ref without dispatching entries 2..8.
+    dispatched = 0; activeOpens = 0;
+    const streamedD: number[] = [];
+    const missingRefCapture = {
+      blobs: many.capture.blobs,
+      bodyRefs: many.capture.bodyRefs.filter(r => r.digest !== extraBlobs[1]!.entry.sha256),
+    };
+    await expect(writeCausalArchive(missingRefCapture, many, originals, {
+      openReadOnly: async ref => {
+        const idx = indexOfSha.get(String(ref.digest))!;
+        dispatched++; activeOpens++;
+        try {
+          const bytes = bytesBySha.get(String(ref.digest))!;
+          return { size: bytes.length, stream: () => { streamedD.push(idx); return new Blob([bytes as BlobPart]).stream(); } };
+        } finally { activeOpens--; }
+      },
+    }, new WritableStream(), opts)).rejects.toThrow('workspace-body-ref');
+    expect(dispatched).toBe(1);
+    expect(streamedD).toEqual([0]);
+    expect(activeOpens).toBe(0);
+
+    // 3e. Case E: abort during group 0 open drains in-flight open, leaves zero streams, and throws AbortError.
+    const abortCtrl = new AbortController();
+    let abortEntered!: () => void, releaseAbort!: () => void, abortReleased = false, abortSettled = false;
+    const abortEnteredP = new Promise<void>(resolve => { abortEntered = resolve; });
+    const abortHold = new Promise<void>(resolve => { releaseAbort = resolve; });
+    dispatched = 0; activeOpens = 0; streamCalls = 0;
+    const abortRun = writeCausalArchive(many.capture, many, originals, {
+      openReadOnly: async ref => {
+        const idx = indexOfSha.get(String(ref.digest))!;
+        dispatched++; activeOpens++;
+        try {
+          if (idx === 0) { abortEntered(); await abortHold; abortReleased = true; }
+          const bytes = bytesBySha.get(String(ref.digest))!;
+          return { size: bytes.length, stream: () => { streamCalls++; return new Blob([bytes as BlobPart]).stream(); } };
+        } finally { activeOpens--; }
+      },
+    }, new WritableStream(), { ...opts, signal: abortCtrl.signal }).finally(() => { abortSettled = true; });
+    void abortRun.catch(() => {});
+    await abortEnteredP;
+    abortCtrl.abort();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(abortSettled).toBe(false);
+    expect(abortReleased).toBe(false);
+    releaseAbort();
+    await expect(abortRun).rejects.toMatchObject({ name: 'AbortError' });
+    expect(abortReleased).toBe(true);
+    expect(streamCalls).toBe(0);
+    expect(activeOpens).toBe(0);
+    expect(dispatched).toBeLessThanOrEqual(4);
+
+    // 3f. Case F: 0-blob backup emits no archive-body-open and passes PackageArchive.inspect.
+    const zero = makeControls([]);
+    const zeroStages: string[] = [];
+    const zeroParts: BlobPart[] = [];
+    await writeCausalArchive(zero.capture, zero, originals, f.store,
+      new WritableStream({ write(b) { zeroParts.push(b.slice() as BlobPart); } }),
+      { ...opts, timing: stage => { zeroStages.push(stage); } });
+    expect(zeroStages).not.toContain('archive-body-open');
+    await expect(PackageArchive.inspect(new Blob(zeroParts))).resolves.toMatchObject({ kind: 'package-archive-integrity' });
+  });
 });
 
 describe('connected Workspace ZIP generation and integrity (not admission or external saving)', () => {

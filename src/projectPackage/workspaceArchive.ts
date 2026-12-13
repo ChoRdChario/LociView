@@ -157,24 +157,70 @@ export async function writePackageArchive(capture: Pick<WorkspaceSourceCapture, 
     const refs = new Map(capture.bodyRefs.map(ref => [ref.digest, ref]));
     const limits = { maxBlobBytes: L.blobBytes, maxChunkBytes: L.chunkBytes, maxChunks: L.streamChunks };
     const charge = () => { if (++bodyReads + chunks > L.packageChunks) fail('zip-read-budget'); };
-    for (const entry of capture.blobs) {
-      checkAbort(cancel.signal); const ref = refs.get(entry.sha256); if (!ref) fail('workspace-body-ref');
-      const file = await measureArchive(options.timing, 'archive-body-open', () => store.openReadOnly(ref!, limits)); checkAbort(cancel.signal);
-      if (file.size !== entry.byteLength) fail('workspace-body-size');
-      let verified = false, prefixAt = 0; const prefix = new Uint8Array(4);
-      const sourceStream = readOnlyArchiveRawStream(file, { digest: entry.sha256, byteLength: entry.byteLength }, cancel.signal);
-      const divided = workspaceInputChunks(sourceStream ?? file.stream(), cancel.signal, charge, !sourceStream);
-      const stream = checkedBlobStream(divided, { ...limits, maxChunkBytes: 65_536 }, () => { verified = true; },
-        { digest: entry.sha256, byteLength: entry.byteLength }, cancel.signal, undefined, bytes => {
-          charge();
-          if (prefixAt < 4) {
-            const size = Math.min(4 - prefixAt, bytes.length); prefix.set(bytes.subarray(0, size), prefixAt); prefixAt += size;
-            if (prefixAt === 4) rejectNestedZip(prefix);
-          }
-        });
-      try { await measureArchive(options.timing, 'archive-body-add', () => writer.add(entry.path, { readable: stream, size: entry.byteLength } as ReadableReader & { size: number }, zipOptions(cancel.signal))); }
-      finally { try { await stream.cancel(); } catch { /* Entry codec may still own the stream. */ } }
-      if (!verified) fail('workspace-body-incomplete'); checkAbort(cancel.signal);
+    const groupSize = control.manifest.purpose === 'backup' ? 4 : 1;
+    for (let groupStart = 0; groupStart < capture.blobs.length; groupStart += groupSize) {
+      checkAbort(cancel.signal);
+      const group = capture.blobs.slice(groupStart, groupStart + groupSize);
+      type OpenSlot = { ok: true; file: Awaited<ReturnType<typeof store.openReadOnly>> } | { ok: false; error: unknown };
+      const opened: (OpenSlot | undefined)[] = new Array(group.length);
+      try {
+        if (group.length === 1) {
+          const entry = group[0]!, ref = refs.get(entry.sha256);
+          if (!ref) fail('workspace-body-ref');
+          const file = await measureArchive(options.timing, 'archive-body-open', () => store.openReadOnly(ref!, limits));
+          checkAbort(cancel.signal);
+          if (file.size !== entry.byteLength) fail('workspace-body-size');
+          opened[0] = { ok: true, file };
+        } else {
+          await measureArchive(options.timing, 'archive-body-open', async () => {
+            const tasks: Promise<void>[] = [];
+            for (let k = 0; k < group.length; k++) {
+              const entry = group[k]!, ref = refs.get(entry.sha256);
+              if (!ref) {
+                opened[k] = { ok: false, error: new PackageControlError('workspace-body-ref') };
+                break;
+              }
+              tasks.push((async () => {
+                try {
+                  checkAbort(cancel.signal);
+                  const file = await store.openReadOnly(ref, limits);
+                  checkAbort(cancel.signal);
+                  if (file.size !== entry.byteLength) fail('workspace-body-size');
+                  opened[k] = { ok: true, file };
+                } catch (error) {
+                  opened[k] = { ok: false, error };
+                }
+              })());
+            }
+            await Promise.all(tasks);
+          });
+          checkAbort(cancel.signal);
+        }
+        for (let k = 0; k < group.length; k++) {
+          checkAbort(cancel.signal);
+          const entry = group[k]!, slot = opened[k];
+          opened[k] = undefined;
+          if (!slot) throw new PackageControlError('workspace-body-ref');
+          if (!slot.ok) throw slot.error;
+          const file = slot.file;
+          let verified = false, prefixAt = 0; const prefix = new Uint8Array(4);
+          const sourceStream = readOnlyArchiveRawStream(file, { digest: entry.sha256, byteLength: entry.byteLength }, cancel.signal);
+          const divided = workspaceInputChunks(sourceStream ?? file.stream(), cancel.signal, charge, !sourceStream);
+          const stream = checkedBlobStream(divided, { ...limits, maxChunkBytes: 65_536 }, () => { verified = true; },
+            { digest: entry.sha256, byteLength: entry.byteLength }, cancel.signal, undefined, bytes => {
+              charge();
+              if (prefixAt < 4) {
+                const size = Math.min(4 - prefixAt, bytes.length); prefix.set(bytes.subarray(0, size), prefixAt); prefixAt += size;
+                if (prefixAt === 4) rejectNestedZip(prefix);
+              }
+            });
+          try { await measureArchive(options.timing, 'archive-body-add', () => writer.add(entry.path, { readable: stream, size: entry.byteLength } as ReadableReader & { size: number }, zipOptions(cancel.signal))); }
+          finally { try { await stream.cancel(); } catch { /* Entry codec may still own the stream. */ } }
+          if (!verified) fail('workspace-body-incomplete'); checkAbort(cancel.signal);
+        }
+      } finally {
+        opened.length = 0;
+      }
     }
     checkAbort(cancel.signal); await measureArchive(options.timing, 'archive-zip-close', () => writer.close(undefined, { zip64: false }));
     await measureArchive(options.timing, 'archive-pipeline-wait', () => pipeline!); checkAbort(cancel.signal);
