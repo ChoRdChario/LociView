@@ -176,10 +176,27 @@ async function restoredFacts(content: ValidationContent, next: ProjectMetadataSo
   const completed = new Set<string>();
   return { baseToken: null, finalToken: next.token, stagedBlobs: [...introduced].sort().map(key => bodies.get(key)!.ref), async stage() {
     await facts.stage();
+    const pending: JsonObject[] = [];
+    const verifyPending = async () => {
+      // Drain the entire read-only group, then surface the first error in archive order.
+      const results = await Promise.allSettled(pending.map(async ref => content.store.inspect(ref)));
+      pending.length = 0;
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason;
+        if (result.value !== 'verified-present') fileError('記録済みの本体を確認できません。');
+      }
+    };
     for (const [key, body] of bodies) {
-      if (introduced.has(key) && !handled.has(key) && !completed.has(key)) { await measureMetadata(timing, 'metadata.restore.historical-body-save', () => content.stageReceived(body.file, body.ref)); completed.add(key); }
-      else if (await content.store.inspect(body.ref) !== 'verified-present') return fileError('記録済みの本体を確認できません。');
+      if (introduced.has(key) && !handled.has(key) && !completed.has(key)) {
+        if (pending.length) await verifyPending();
+        await measureMetadata(timing, 'metadata.restore.historical-body-save', () => content.stageReceived(body.file, body.ref));
+        completed.add(key);
+      } else {
+        pending.push(body.ref);
+        if (pending.length === 4) await verifyPending();
+      }
     }
+    if (pending.length) await verifyPending();
     // Session consumes/verifies the complete inventory again immediately before publication.
   } };
 }

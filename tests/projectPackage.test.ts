@@ -2431,4 +2431,58 @@ describe('package manifest structural preflight (not payload/DAG/ZIP admission)'
     const ready = await readProjectScene(source.read(), metadataLimits, content.verifier(false));
     expect(ready.kind).toBe('scene-provider');
   });
+
+  it('drains restored presence checks in order before writing historical bodies and never refills them on retry', async () => {
+    const budget = { maxFileBytes: 1_000_000, maxJsonBytes: 100_000, maxItems: 10_000, maxValues: 100_000, maxPixels: 100_000 };
+    const project = await prepareValidationProject({ run: 'a'.repeat(32), title: '復元', models: [{ label: '三角', bytes: glb() }] }, budget, fixturePngDecoder);
+    const source = ProjectMetadataSource.bootstrap(project.records.schema as JsonObject, project.records.identity, metadataLimits).initialize(project.records);
+    const fs = new TestFS(), store = new OriginBlobStore(fs, { maxBlobBytes: budget.maxFileBytes, maxChunkBytes: 1_000_000, maxChunks: 1000, metadata: metadataLimits }, lockManager());
+    const content = new ValidationContent(fs, store, budget, fixturePngDecoder, undefined, fixturePngDecoder);
+    const files = new Map(project.blobs.map(b => [b.ref.digest, new Blob([b.bytes!.slice().buffer])] as const));
+    // Six retained bodies make one full group and a partial group before the seventh must be saved.
+    const history = Array.from({ length: 7 }, (_, i) => {
+      const bytes = portablePng(8, 8, 20 + i), digest = packageByteHash(bytes);
+      files.set(digest, new Blob([bytes.slice().buffer]));
+      return { algorithm: 'sha256', digest, byteLength: bytes.length, mediaType: 'image/png' };
+    });
+    for (const ref of history.slice(0, 6)) await store.put(files.get(ref.digest)!.stream(), ref.mediaType, ref);
+    const refs = [...history, ...project.blobs.map(b => b.ref as unknown as JsonObject)];
+    const plan = await validationModelFacts(content).planRestored!(source, ref => files.get(ref.digest as string)!, refs);
+    const inspect = store.inspect.bind(store), write = content.stageReceived.bind(content);
+    const seen: number[] = [];
+    let active = 0, peak = 0, writes = 0, missing = 0;
+    vi.spyOn(store, 'inspect').mockImplementation(async (ref, prep) => {
+      const index = history.findIndex(r => r.digest === ref.digest);
+      if (index < 0) return inspect(ref, prep);
+      seen.push(index);
+      peak = Math.max(peak, ++active);
+      try {
+        await Promise.resolve();
+        if (missing === 0 && index === 1) throw Error('later failure');
+        if (index === missing) { await Promise.resolve(); return 'missing'; }
+        return await inspect(ref, prep);
+      } finally { active--; }
+    });
+    vi.spyOn(content, 'stageReceived').mockImplementation(async (file, ref) => {
+      if (ref.digest === history[6]!.digest) {
+        expect(active).toBe(0);
+        expect(seen).toEqual([0, 1, 2, 3, 4, 5]);
+        writes++;
+      }
+      return write(file, ref);
+    });
+    const stage = () => underWriteLease(fs, () => plan.stage());
+    await expect(stage()).rejects.toThrow('記録済みの本体を確認できません。');
+    expect({ active, peak, seen, writes }).toEqual({ active: 0, peak: 4, seen: [0, 1, 2, 3], writes: 0 });
+
+    missing = -1;
+    seen.length = 0;
+    await stage();
+    expect(writes).toBe(1);
+
+    missing = 6;
+    seen.length = 0;
+    await expect(stage()).rejects.toThrow('記録済みの本体を確認できません。');
+    expect({ active, peak, seen, writes }).toEqual({ active: 0, peak: 4, seen: [0, 1, 2, 3, 4, 5, 6], writes: 1 });
+  });
 });
