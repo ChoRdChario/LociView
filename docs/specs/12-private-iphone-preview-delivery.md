@@ -26,7 +26,8 @@ not authorize Pages, a public site, App Store packaging, or a release.
   root entry and existing save/recovery behavior. Do not add a new Vite mode,
   runtime network dependency, service worker, manifest, or separate Project
   storage origin for this preview.
-- Copy only the static Desktop app files and bundled third-party notices into
+- Copy only the static Desktop app files and bundled third-party notices plus
+  the explicitly enabled private self-check below into
   `iphone-preview-dist`. Reject unexpected files and symbolic links. Exclude
   source maps, repository files, private fixtures, user archives, and build
   metadata from the published directory. The build fails closed if its input
@@ -47,3 +48,47 @@ not authorize Pages, a public site, App Store packaging, or a release.
 
 The public-release gates in specification 03 remain unchanged. The preview is
 an access-controlled device test of the bounded Desktop route.
+
+## Optional Safari self-check — approved 2026-12-15
+
+The private preview packaging step may add a separate /safari-check/ page.
+The app at / stays byte-identical to the filtered Desktop build. No product
+entry, dependency, runtime flag, service worker or production asset imports
+the check. The app-only packaging command must work with the check omitted.
+No private archives, model data, scripts from outside the allowlist or remote
+logging are included. The same access protection and restrictive CSP apply.
+
+Only `npm run build:iphone-preview` opts into `--safari-check`. To remove it
+from the private site, omit that option and rebuild. To verify locally, run
+`npm run build:desktop` followed by `node scripts/prepare-iphone-preview.mjs`.
+The packager replaces the output directory, so a previous check cannot linger.
+Normal, Desktop and offline builds do not invoke this packaging step at all.
+
+For a device check open `/safari-check/`, optionally select a backup, choose
+one, three or eight photo round trips and start in a foreground tab. Use
+the copy button to share the outcome intentionally. If the browser terminates,
+revisit the same page to see the last saved step and remove a leftover check
+copy. The report does not include the filename, project ID, pin ID or text.
+Timing is per stage and includes the cost of changing views. A successful
+check does not demonstrate a native Files download or measure peak memory.
+
+- Opening the page shows the last local result. Only an explicit start may
+  create a test project. Use the built-in sample or an explicitly selected
+  local LociView backup with a visible pin and a photo. Never resume the
+  ordinary project, overwrite the supplied file, or open another app route.
+- Start the unchanged Desktop bundle only after isolating its browser storage
+  in this document. Use a reserved OPFS directory, prefixed IndexedDB names,
+  isolated UI preferences and an exclusive check lock. Fail closed if any
+  isolation or byte-for-byte storage probe fails. Clean only reserved check
+  data, including after an interrupted run. Ordinary save and recovery checks
+  remain active. Never clear the site's data.
+- Measure loading, 3D readiness, a pin and photo round trip, text autosave and
+  verification after a real reload. Use the same project and pin for readback.
+  An interrupted, hidden, incompatible or failed run must not be shown as
+  passed. An intentional reload may only continue the current check once.
+  Persist the last stage and timings locally without filenames, content or
+  screenshots. Release any screen wake request when the check ends.
+- Exercise the actual packaged page on PC and phone-sized browsers, verify
+  ordinary data alongside it and repeat with failure and interruption. Results
+  describe scripted in-page actions only. Native touches, iOS file dialogs,
+  memory pressure and offline cold starts require separate evidence.

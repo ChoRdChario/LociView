@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(fileURLToPath(new URL('../', import.meta.url)));
 const source = resolve(root, 'desktop-dist');
 const output = resolve(root, 'iphone-preview-dist');
+const flags = process.argv.slice(2);
+if (flags.length && (flags.length !== 1 || flags[0] !== '--safari-check')) throw Error('Unknown preview option');
 if (!output.startsWith(root + sep) || basename(output) !== 'iphone-preview-dist') {
   throw Error('Refusing to clean an unexpected preview directory');
 }
@@ -72,3 +74,7 @@ for (const file of files.sort((a, b) => a.name.localeCompare(b.name))) {
   bytes += copied.byteLength;
 }
 console.log(`Private iPhone preview: ${files.length} files, ${bytes} bytes; maps and unrelated files excluded.`);
+if (flags.includes('--safari-check')) {
+  const { addSafariCheck } = await import('./iphone-check/pack.mjs');
+  await addSafariCheck(output, index);
+}

@@ -1,0 +1,303 @@
+import { clearCheck, isolate, probe, withOwner } from './storage.js';
+import { exercise, cancelExercise } from './exercise.js';
+
+const entry = document.querySelector('script[data-desktop]').dataset.desktop;
+const key = 'lociview.safari-check.v1';
+const el = id => document.getElementById(id);
+const stages = {
+  clean: '前回の検証データの整理', storage: '保存と読み戻し', load: 'プロジェクトを開く',
+  stage: '3Dとピンの表示', photo: 'ピンから写真を表示', return: '同じピンに戻る',
+  save: '本文の自動保存', camera: 'カメラの向きを変更', reload: 'ページの再読み込み',
+  reopen: 'プロジェクトを再開', check3d: '3Dとピンを再表示', readback: '同じピンの本文を照合',
+  cleanup: '検証用のコピーを削除',
+};
+const reasons = {
+  occupied: '別のタブで検証中です。そちらを確認してください。',
+  isolation: 'この環境では検証用の保存領域を分けられません。通常のプロジェクトは開いていません。',
+  storage: '検証用のデータを確認できませんでした。Safariの通常タブで空き容量をご確認ください。',
+  empty: '書き込み後に読み戻したデータが空でした（0バイト）。検証を停止しました。',
+  bytes: '書き込んだデータと読み戻した内容が一致しません。',
+  timeout: '時間内に次の画面に進めませんでした。',
+  record: '同じピンと記録の内容を確認できませんでした。',
+  noPhoto: '表示中のピンに添付が見つかりません。写真付きのバックアップでお試しください。',
+  image: '写真の表示を確認できませんでした。',
+  format: 'LociViewの「ファイルに保存」で作ったバックアップを選んでください。',
+  save: '検証用の本文を保存できませんでした。',
+  cleanup: '検証用のコピーが残っています。他の検証タブを閉じてから削除できます。',
+  hidden: '画面を離れたため中断しました。再度開始するには、このページを表示したままにしてください。',
+  stopped: '検証を中止しました。',
+  interrupted: '前回の検証は途中で終了しました。最後に記録した工程を表示しています。',
+  result: '検証結果を保存できないため停止しました。空き容量を確認し、ページを開き直してください。',
+  error: '検証を完了できませんでした。最後の工程を確認してください。',
+};
+const titles = { passed: '検証が完了しました', stopped: '検証を中断しました', failed: '検証が止まりました', finishing: '検証用のコピーを削除中' };
+const picker = el('archive');
+let store, running = false, report, wake, leaving = false;
+
+function display() {
+  const checking = report.state === 'running' || report.state === 'finishing';
+  el('options').hidden = checking;
+  el('stop').hidden = report.state !== 'running';
+  el('copy').hidden = checking;
+  el('clean').hidden = !report.dirty;
+  el('report').hidden = false;
+  el('report').dataset.state = report.state;
+  const lap = report.steps.filter(([name]) => name === 'return').length + 1;
+  const progress = ['photo','return'].includes(report.current) ? '（' + lap + '/' + report.rounds + '）' : '';
+  el('outcome').textContent = checking ? '検証中 · ' + stages[report.current] + progress : titles[report.state];
+  const incomplete = !checking && report.current ? stages[report.current] + 'で停止。' : '';
+  el('message').textContent = checking ? 'この画面を表示したままお待ちください。'
+    : report.state === 'passed' ? '再読み込み後も同じピンに保存した本文が残っています。' : incomplete + reasons[report.reason];
+  const when = new Date(report.created).toLocaleString('ja-JP');
+  el('screen').textContent = [report.sample ? '内蔵サンプル' : 'バックアップ', report.rounds + '回', when, report.size, report.build].join(' · ');
+  el('breakdown').hidden = false;
+  const list = el('steps');
+  list.replaceChildren();
+  const rows = report.current ? [...report.steps, [report.current, null]] : report.steps;
+  for (const [stage, ms] of rows) {
+    const row = document.createElement('li'), time = document.createElement('span');
+    row.textContent = stages[stage];
+    if (ms === null) row.setAttribute('aria-current', 'step');
+    time.textContent = ms === null ? (checking ? '確認中' : '未完了') : (ms / 1000).toFixed(2) + ' 秒';
+    row.append(time);
+    list.append(row);
+  }
+}
+
+function failure(reason) {
+  el('report').hidden = false;
+  el('report').dataset.state = 'failed';
+  el('outcome').textContent = '検証を開始できません';
+  el('message').textContent = reasons[reason] ?? reasons.error;
+  el('steps').replaceChildren();
+  el('breakdown').hidden = true;
+  el('screen').textContent = '';
+  el('stop').hidden = el('copy').hidden = el('clean').hidden = true;
+  el('options').hidden = false;
+}
+
+function persist() {
+  try { store.setItem(key, JSON.stringify(report)); }
+  catch { storageFailure(); throw Error('result'); }
+  display();
+}
+
+function requireReload(reason) {
+  cancelExercise();
+  leaving = true;
+  release();
+  failure(reason);
+  el('options').hidden = true;
+  el('restart').hidden = false;
+}
+function storageFailure() { requireReload('result'); }
+
+function readLast() {
+  const last = JSON.parse(store.getItem(key) ?? 'null');
+  if (!last || !Array.isArray(last.steps) || last.steps.length > 30 || ![1, 3, 8].includes(last.rounds) ||
+      !/^[a-f0-9-]{36}$/.test(last.nonce) || !last.steps.every(item => Array.isArray(item) &&
+        Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]))) return;
+  return last;
+}
+
+async function screenOn() {
+  try {
+    const handle = await navigator.wakeLock?.request('screen');
+    if (leaving) await handle?.release();
+    else wake = handle;
+  } catch { /* Optional, and never a substitute for visibility checks. */ }
+}
+
+function release() {
+  void wake?.release().catch(() => {});
+  wake = undefined;
+}
+
+async function bounded(work, ms) {
+  let timer;
+  try {
+    return await Promise.race([work(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('timeout')), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+async function step(stage, work) {
+  if (leaving || document.hidden) throw Error('hidden');
+  report.current = stage;
+  persist();
+  const start = performance.now();
+  // Also covers hangs outside DOM polling (image.decode, OPFS and module loading).
+  await bounded(work, stage === 'load' ? 420000 : stage === 'photo' ? 60000 : 240000);
+  if (leaving || document.hidden) throw Error('hidden');
+  report.steps.push([stage, Math.round(performance.now() - start)]);
+  report.current = null;
+}
+
+// A single same-tab handoff, bound to this build and test. No URL accepts a request to start.
+function navigate(next, target) {
+  const ticket = crypto.randomUUID();
+  try {
+    sessionStorage.setItem(key, JSON.stringify({ next, target, nonce: report.nonce, ticket, entry, at: Date.now() }));
+    history.replaceState({ ticket }, '', location.pathname);
+  }
+  catch { storageFailure(); return; }
+  leaving = true;
+  release();
+  location.reload();
+}
+
+function stop(reason) {
+  if (!running || leaving) return;
+  cancelExercise();
+  report.state = ['hidden', 'stopped'].includes(reason) ? 'stopped' : 'failed';
+  report.reason = Object.hasOwn(reasons, reason) ? reason : 'error';
+  try { persist(); } catch { return; }
+  navigate('cleanup');
+}
+
+async function cleanup() {
+  try {
+    await bounded(clearCheck, 30000);
+    report.dirty = false;
+    if (report.state === 'finishing') {
+      report.state = 'passed';
+      report.current = null;
+    }
+  } catch (error) {
+    if (report.state === 'finishing') {
+      report.state = 'failed';
+      report.reason = 'cleanup';
+      report.current = 'cleanup';
+    }
+    // Racing a deadline doesn't cancel IndexedDB or OPFS. Retire this
+    // document before another check may reuse its reserved storage.
+    if (error.message === 'timeout') {
+      persist();
+      requireReload('cleanup');
+      return;
+    }
+  }
+  persist();
+}
+
+async function run(handoff) {
+  if (handoff) {
+    report = readLast();
+    if (!report || report.nonce !== handoff.nonce || handoff.entry !== entry || !Number.isSafeInteger(handoff.at) ||
+        Date.now() - handoff.at > 60000 || handoff.at > Date.now()) throw Error('interrupted');
+    if (handoff.next === 'cleanup' && ['finishing', 'failed', 'stopped'].includes(report.state)) return cleanup();
+    if (handoff.next !== 'verify' || report.state !== 'running' || report.current !== 'reload' ||
+        !/^[a-f0-9]{32}$/.test(handoff.target?.run) || typeof handoff.target.pin !== 'string' ||
+        !handoff.target.pin || handoff.target.pin.length > 256) throw Error('interrupted');
+    report.steps.push(['reload', Date.now() - handoff.at]);
+  } else {
+    if (document.hidden) throw Error('hidden');
+    report = { nonce: crypto.randomUUID(), created: Date.now(), sample: !picker.files.length,
+      size: innerWidth + ' × ' + innerHeight, build: entry.split('/').pop(),
+      rounds: Number(el('rounds').querySelector('input:checked').value),
+      steps: [], dirty: true, state: 'running' };
+  }
+  running = true;
+  el('copied').textContent = '';
+  el('lv-check').scrollTop = 0;
+  el('breakdown').open = true;
+  void screenOn();
+  try {
+    if (!handoff) await step('clean', clearCheck);
+    await step('storage', async () => {
+      const directory = await isolate(!!handoff);
+      await probe(directory);
+    });
+    const target = await exercise({ step, entry, file: picker.files[0], resume: handoff?.target, report });
+    if (leaving) return;
+    report.current = handoff ? 'cleanup' : 'reload';
+    if (handoff) report.state = 'finishing';
+    persist();
+    navigate(handoff ? 'cleanup' : 'verify', target);
+  } catch (error) {
+    const fallback = report.current === 'clean' || report.current === 'storage' ? 'storage' : 'error';
+    stop(Object.hasOwn(reasons, error.message) ? error.message : fallback);
+  }
+}
+
+function exclusively(work) {
+  if (running) return;
+  el('start').disabled = true;
+  el('clean').disabled = true;
+  withOwner(async () => {
+    try { await work(); }
+    finally {
+      // Even if recording the failure itself failed, the old app or a native
+      // deletion may still be active. Hold ownership until document retirement.
+      if (leaving) await new Promise(resolve => window.addEventListener('pagehide', resolve, { once: true }));
+    }
+  }).catch(error => {
+    release();
+    failure(error.message);
+  }).finally(() => {
+    if (!running) el('start').disabled = el('clean').disabled = false;
+  });
+}
+
+el('start').onclick = () => exclusively(() => run());
+el('restart').onclick = () => location.reload();
+el('stop').onclick = () => stop('stopped');
+el('clean').onclick = () => exclusively(async () => {
+  const last = readLast();
+  if (!last?.dirty || last.nonce !== report.nonce) throw Error('interrupted');
+  await cleanup();
+});
+el('pick').onclick = () => {
+  if (picker.files.length) { picker.value = ''; picker.onchange(); }
+  else picker.click();
+};
+picker.onchange = () => {
+  el('source').textContent = picker.files[0]?.name ?? '内蔵サンプル';
+  el('pick').textContent = picker.files.length ? '内蔵サンプルに戻す' : 'バックアップを選ぶ';
+};
+el('copy').onclick = async () => {
+  const text = ['LociView · Safari', el('screen').textContent, el('outcome').textContent, el('message').textContent,
+    ...Array.from(el('steps').children, row => row.firstChild.textContent + '  ' + row.lastChild.textContent)].join('\n');
+  try { await navigator.clipboard.writeText(text); el('copied').textContent = 'コピーしました'; }
+  catch { el('copied').textContent = text; }
+};
+document.addEventListener('visibilitychange', () => { if (document.hidden) stop('hidden'); });
+window.addEventListener('pagehide', release);
+// This document only ever contains a disposable copy. Its in-progress picker
+// must not block the check's own cancel/cleanup navigation.
+window.addEventListener('beforeunload', event => {
+  if (leaving) event.stopImmediatePropagation();
+}, { capture: true });
+
+// A modal photo is in the top layer, above any z-index. Keep Stop available
+// even if the decoder stalls, without closing or replacing the viewer.
+const panel = el('lv-check');
+new MutationObserver(() => {
+  const parent = document.querySelector('#app dialog[open]') ?? document.body;
+  if (panel.parentNode !== parent) parent.append(panel);
+}).observe(el('app'), { subtree: true, attributes: true, attributeFilter: ['open'] });
+
+try {
+  const ticket = history.state?.ticket;
+  history.replaceState(null, '', location.pathname);
+  store = window.localStorage;
+  if (!navigator.locks || !navigator.storage?.getDirectory || !window.indexedDB?.databases) throw Error('isolation');
+  const handoff = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+  sessionStorage.removeItem(key);
+  // A fresh link has no matching history state. Navigation Timing may be
+  // unavailable, so it is not the source of permission to resume.
+  if (handoff && typeof ticket === 'string' && ticket === handoff.ticket) {
+    exclusively(() => run(handoff));
+  } else {
+    report = readLast();
+    if (report) {
+      if (['running', 'finishing'].includes(report.state)) {
+        report.state = 'stopped';
+        report.reason = 'interrupted';
+      }
+      display();
+    }
+    el('start').disabled = false;
+  }
+} catch { failure('isolation'); }
