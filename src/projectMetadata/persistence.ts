@@ -34,6 +34,11 @@ export async function readReceipt<T>(fs: ProjectWorkspaceFS, path: string, limit
 
 /** Consume exactly the declared bytes of the receipt opened for this inspection. */
 export async function readReceiptSnapshot<T>(file: WorkspaceReadableFile | null, limits: MetadataLimits): Promise<T | null> {
+  return (await readSizedReceiptSnapshot<T>(file, limits))?.value ?? null;
+}
+
+/** Decode once, retaining neither the input bytes nor an unchecked size. */
+export async function readSizedReceiptSnapshot<T>(file: WorkspaceReadableFile | null, limits: MetadataLimits) {
   if (!file) return null;
   if (file.size > limits.maxTotalBytes) fail('receipt-budget');
   if (!Number.isSafeInteger(file.size) || file.size < 0) fail('receipt-read');
@@ -53,7 +58,10 @@ export async function readReceiptSnapshot<T>(file: WorkspaceReadableFile | null,
     try { reader.releaseLock(); } catch (error) { if (!failed) { failed = true; failure = error; } }
   }
   if (failed) throw failure;
-  return value;
+  // The fatal UTF-8 decoder and canonical JSON check guarantee exact bytes,
+  // except that TextDecoder strips a leading UTF-8 BOM.
+  const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  return { value, canonicalSize: bytes.length - (bom ? 3 : 0) };
 }
 
 /** Pure local-receipt decoding; callers retain ownership of fresh, bounded I/O. */

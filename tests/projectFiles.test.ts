@@ -4836,6 +4836,80 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     await fs.remove(path); await fs.writeText(`v2/generations/${id}/v2/metadata/orphan`, '{}');
     await expect(readRestoreControls(fs, metadata)).rejects.toThrow('restore-orphan-generation');
   });
+  it('enforces canonical UTF-8 byte lengths for BOM, resized controls, and reserveRestoreControls budgets', async () => {
+    const fs = new TestFS(), id = newId(), path = `v2/local-restore/jobs/${id}/abandoned.json`;
+    const record = { schema: 'lociview-local-restore-abandoned-1', jobId: id, stage: 'beforeStart' };
+    const canonicalBytes = new TextEncoder().encode(json(record));
+    const bomBytes = new Uint8Array([0xef, 0xbb, 0xbf, ...canonicalBytes]);
+    await fs.writeBytes(path, bomBytes);
+    await expect(readRestoreControls(fs, metadata)).rejects.toThrow(/receipt-invalid|restore-control-changed/);
+
+    // Same file after write, then resized on readback stream -> rejected as restore-control-changed.
+    await fs.writeBytes(path, canonicalBytes);
+    const origStream = fs.readStream.bind(fs);
+    let openCount = 0;
+    const resizedSpy = vi.spyOn(fs, 'readStream').mockImplementation(async p => {
+      const f = await origStream(p);
+      if (p === path && ++openCount === 1 && f) return { ...f, size: canonicalBytes.length + 3 };
+      return f;
+    });
+    await expect(readRestoreControls(fs, metadata)).rejects.toThrow('restore-control-changed');
+    resizedSpy.mockRestore();
+
+    // A fresh open may have acquired a BOM after a clean size inspection.
+    const replaced = vi.spyOn(fs, 'readStream').mockImplementationOnce(origStream).mockImplementationOnce(async key => {
+      await fs.writeBytes(key, bomBytes);
+      return origStream(key);
+    });
+    await expect(readRestoreControls(fs, metadata)).rejects.toThrow('restore-control-changed');
+    replaced.mockRestore();
+
+    // Multi-byte UTF-8 budget check counts encoded bytes rather than UTF-16 string length.
+    const multiByte = 'あ'.repeat(Math.floor(PACKAGE_LIMITS.controlBytes / 3) + 1);
+    await expect(reserveRestoreControls(fs, [{ text: multiByte }], 1)).rejects.toThrow('restore-control-budget');
+  });
+  it('drains at most four restore size reads and refuses the earliest listed fault before another batch', async () => {
+    const fs = new TestFS(), first = new Error('first'), later = new Error('later');
+    for (let i = 0; i < 6; i++) await fs.writeText(`asset/${i}`, 'data');
+    const read = fs.readStream.bind(fs);
+    let active = 0, peak = 0;
+    const opened = vi.spyOn(fs, 'readStream').mockImplementation(async path => {
+      active++; peak = Math.max(peak, active);
+      try {
+        if (path === 'asset/1') throw later;
+        const file = await read(path);
+        if (path === 'asset/0') throw first;
+        return file;
+      } finally { active--; }
+    });
+    await expect(reserveRestoreControls(fs, [], 0)).rejects.toBe(first);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBeGreaterThan(1);
+    expect(active).toBe(0);
+    expect(opened).toHaveBeenCalledTimes(4);
+  });
+  it('rechecks cancelled generation paths and rejects orphans before initialization', async () => {
+    const f = await restoreFileFixture(), r = await firstBackupRecipient();
+    const first = await BackupRestoreJob.prepareFirstOpen(r.fs, f.backupFile, metadata, r.databases);
+    r.lease.activateNewProject();
+    const cancelledJob = await first.persist(null, r.databases);
+    await (await cancelledJob.openStaging(r.databases)).dispose();
+    await BackupRestoreJob.cancel(r.fs, cancelledJob.id, metadata, r.databases);
+    const second = await BackupRestoreJob.prepareFirstOpen(r.fs, f.backupFile, metadata, r.databases);
+    expect(second.absence!.terminalJobs).toHaveLength(1);
+    const activeJob = await second.persist(null, r.databases);
+    expect((await readRestoreControls(r.fs, metadata)).jobs).toHaveLength(2);
+
+    const extraPath = `${r.fs.projectRoot}/v2/generations/${cancelledJob.id}/unexpected`;
+    await r.fs.writeText(extraPath, '{}');
+    await expect(readRestoreControls(r.fs, metadata)).rejects.toThrow('restore-absence-history');
+    await r.fs.remove(extraPath);
+
+    // Orphan file under v2/generations/ for active job before dbOpened still rejects cleanly.
+    const orphanGenPath = `${r.fs.projectRoot}/v2/generations/${activeJob.id}/unexpected`;
+    await r.fs.writeText(orphanGenPath, '{}');
+    await expect(readRestoreControls(r.fs, metadata)).rejects.toThrow('restore-orphan-generation');
+  }, 60_000);
   it('owns a confirmed restore ZIP and fences its separate staging scope without changing current work', async () => {
     const f = await restoreFileFixture(), originalFiles = await f.fs.list(''), originalDb = await f.factory().loadRange([]);
     const bytes = await Promise.all(originalFiles.map(p => f.fs.readBytes(p))), prepared = await f.prepare();

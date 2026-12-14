@@ -269,7 +269,9 @@ export class ReviewCopyInputJob {
     if (observedJournal) { if (!integrity) return fail('output-journal-owner'); integrity.assertOwner(fs, limits); }
     const inspect = async (fs: ProjectWorkspaceFS, scoped?: OutputIntegrityRead) => {
       if (observedJournal) scoped!.assertOwner(fs, limits);
-      const entries = observedJournal ?? await new TransactionJournal(fs, limits).entries(), ids = await this.ids(fs, limits, entries), states: ReviewCopyState[] = [];
+      const entries = observedJournal ?? await new TransactionJournal(fs, limits).entries();
+      const paths = observedJournal ? scoped!.discoveryPaths(fs, limits) : undefined;
+      const ids = await this.ids(fs, limits, entries, paths), states: ReviewCopyState[] = [];
       for (const id of ids) {
         const path = root(fs, id), entry = entries.find(e => e.start.transactionId === id);
         let unacknowledged = false;

@@ -14,10 +14,11 @@ interface State {
   readonly timing?: (milliseconds: number) => void;
   readonly archives: Map<string, { binding: string; archive: Promise<PackageArchive> }>;
   readonly pending: Set<Promise<unknown>>;
+  listing?: readonly string[];
   active: boolean;
 }
 
-/** Internal capability for one outputReady; only immutable ZIP integrity is shared. */
+/** One outputReady. Its derived reads share ZIP checks and the active discovery's listing. */
 export class OutputIntegrityRead {
   private active = true;
   private constructor(private readonly state: State, private readonly fs: ProjectWorkspaceFS) {}
@@ -26,6 +27,23 @@ export class OutputIntegrityRead {
     if (!this.active || !s.active || fs !== this.fs || s.fs.projectRoot !== s.root || s.fs.mutationAuthority !== s.authority || json(limits) !== s.policy)
       fail('output-integrity-owner');
     s.authority.assertEditable(); s.signal?.throwIfAborted();
+  }
+  async withPackageListing<T>(fs: ProjectWorkspaceFS, limits: MetadataLimits,
+    inspect: (paths: readonly string[]) => Promise<T>): Promise<T> {
+    this.assertOwner(fs, limits);
+    const paths = Object.freeze(await fs.list(workspacePackageRoot(fs)));
+    this.assertOwner(fs, limits);
+    if (this.state.listing) return fail('output-integrity-owner');
+    this.state.listing = paths;
+    try {
+      const result = await inspect(paths);
+      this.assertOwner(fs, limits);
+      return result;
+    } finally { delete this.state.listing; }
+  }
+  discoveryPaths(fs: ProjectWorkspaceFS, limits: MetadataLimits) {
+    this.assertOwner(fs, limits);
+    return this.state.listing;
   }
   /** Derived FS access is owned by this trusted callback, never registered by arbitrary callers. */
   async withMetadataRead(fs: ProjectWorkspaceFS, limits: MetadataLimits,

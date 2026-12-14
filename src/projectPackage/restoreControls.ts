@@ -1,6 +1,6 @@
 import type { ProjectWorkspaceFS, WorkspaceReadableFile } from '../platform/fs';
 import { checkedProof, fail, type MetadataLimits, type MetadataProof } from '../projectMetadata/format';
-import { json, readReceipt, readReceiptSnapshot, runBoundedWorkers, technicalId, writeReceipt } from '../projectMetadata/persistence';
+import { json, readReceipt, readSizedReceiptSnapshot, runBoundedWorkers, technicalId, writeReceipt } from '../projectMetadata/persistence';
 import { checkRemoteHeads } from '../projectMetadata/remote';
 import { PACKAGE_LIMITS as L, type EvidenceRef } from './contract';
 import { packageByteHash } from './manifest';
@@ -28,6 +28,7 @@ export type RestoreResult = { schema: 'lociview-local-restore-result-1'; jobId: 
 export type RestoreControlJob = { id: string; prepared: RestorePrepared | null; start: RestoreStart | null;
   indexed: boolean; dbOpened: boolean; result: RestoreResult | null; abandoned: boolean; destinationFiles: string[] };
 
+const restoreByteLength = (value: unknown) => new TextEncoder().encode(json(value)).length;
 export const restoreRef = (value: unknown): EvidenceRef => {
   const bytes = new TextEncoder().encode(json(value)); return { sha256: packageByteHash(bytes), byteLength: bytes.length };
 };
@@ -50,15 +51,24 @@ export async function reserveRestoreControls(fs: ProjectWorkspaceFS, controls: r
   const local = paths.filter(p => p.startsWith(prefix) || p.startsWith(`${root}v2/generations/`));
   if (paths.length + additionalEntries > L.entryCount || local.length + additionalEntries > L.entryCount) fail('restore-entry-budget');
   let retained = 0, controlBytes = 0;
-  for (const path of paths) {
-    if (!path.startsWith(root)) fail('restore-space-path');
-    const file = await fs.readStream(path);
-    if (!file || !Number.isSafeInteger(file.size) || file.size < 0) return fail('restore-space-read');
-    retained += file.size; if (path.startsWith(prefix) && path.endsWith('.json')) controlBytes += file.size;
-    if (retained > 2_147_483_648 - 16_777_216) fail('restore-space-budget');
+  for (let at = 0; at < paths.length; at += 4) {
+    const opened = await Promise.allSettled(paths.slice(at, at + 4).map(async path => {
+      if (!path.startsWith(root)) fail('restore-space-path');
+      const file = await fs.readStream(path);
+      if (!file || !Number.isSafeInteger(file.size) || file.size < 0) return fail('restore-space-read');
+      return { path, size: file.size };
+    }));
+    for (const result of opened) {
+      if (result.status === 'rejected') throw result.reason;
+      const { path, size } = result.value;
+      retained += size;
+      if (path.startsWith(prefix) && path.endsWith('.json')) controlBytes += size;
+      if (retained > 2_147_483_648 - 16_777_216) fail('restore-space-budget');
+    }
   }
-  const added = controls.reduce<number>((n, v) => n + restoreRef(v).byteLength, 0);
-  if (controls.some(v => restoreRef(v).byteLength > L.controlBytes) || controlBytes + added > L.controlsBytes) fail('restore-control-budget');
+  const lengths = controls.map(restoreByteLength);
+  const added = lengths.reduce((sum, length) => sum + length, 0);
+  if (lengths.some(length => length > L.controlBytes) || controlBytes + added > L.controlsBytes) fail('restore-control-budget');
   if (retained + archiveBytes + added > 2_147_483_648 - 16_777_216) fail('restore-space-budget');
 }
 export async function writeRestoreControl(fs: ProjectWorkspaceFS, path: string, value: unknown, limits: MetadataLimits) {
@@ -154,9 +164,10 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
   }
   const parseAndVerifyControl = async <T>(path: string): Promise<T> => {
     const file = openedControls ? openedControls.get(path) ?? null : await fs.readStream(path);
-    const value = await readReceiptSnapshot<T>(file, readLimits); if (!value) return fail('restore-control-missing');
-    if (restoreRef(value).byteLength !== sizes.get(path)) fail('restore-control-changed');
-    return value;
+    const receipt = await readSizedReceiptSnapshot<T>(file, readLimits);
+    if (!receipt) return fail('restore-control-missing');
+    if (receipt.canonicalSize !== sizes.get(path) || file?.size !== receipt.canonicalSize) fail('restore-control-changed');
+    return receipt.value;
   };
   const prefetchPaths: string[] = [];
   for (const [, files] of byJob) {
@@ -253,31 +264,31 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
       jobs.push({ id, prepared: description, start, indexed, dbOpened, result, abandoned: false, destinationFiles: [] });
     }
     for (const job of jobs) jobMap.set(job.id, job);
-    const selections: GenerationSelection[] = [];
+    const selections: GenerationSelection[] = [], selectionRefs = new Map<GenerationSelection, EvidenceRef>();
     for (const path of selectionPaths) {
-      const s = await read<GenerationSelection>(path);
+      const s = await read<GenerationSelection>(path), selfRef = restoreRef(s);
       shape(s, 'destination,jobId,previous,schema,start');
-      if (s.schema !== 'lociview-local-generation-selection-1' || path !== `${prefix}selections/${restoreRef(s).sha256}.json`) fail('restore-selection');
+      if (s.schema !== 'lociview-local-generation-selection-1' || path !== `${prefix}selections/${selfRef.sha256}.json`) fail('restore-selection');
       technicalId(s.jobId); reference(s.start); if (s.previous !== null) reference(s.previous);
       shape(s.destination, 'baseBinding,journal,publication'); for (const r of Object.values(s.destination)) reference(r);
       const job = jobMap.get(s.jobId);
       if (!job?.start || !job.indexed || !job.dbOpened || job.result?.detail.kind === 'cancelled' || !restoreEqual(s.start, restoreRef(job.start)) ||
         !restoreEqual(s.previous, job.start.previousSelection) || selections.some(v => v.jobId === s.jobId)) fail('restore-selection-job');
-      selections.push(s);
+      selections.push(s); selectionRefs.set(s, selfRef);
     }
     for (;;) {
       const next = selections.filter(s => restoreEqual(s.previous, previous));
       if (next.length > 1) fail('restore-selection-fork'); if (!next.length) break;
-      chain.push(next[0]!); previous = restoreRef(next[0]); if (chain.length > selections.length) fail('restore-selection-cycle');
+      chain.push(next[0]!); previous = selectionRefs.get(next[0]!)!; if (chain.length > selections.length) fail('restore-selection-cycle');
     }
     if (chain.length !== selections.length) fail('restore-selection-predecessor');
     for (const job of jobs) {
       if (!job.start) continue;
-      const parent = job.start.previousSelection === null ? null : chain.find(s => restoreEqual(restoreRef(s), job.start!.previousSelection));
+      const parent = job.start.previousSelection === null ? null : chain.find(s => restoreEqual(selectionRefs.get(s)!, job.start!.previousSelection));
       if (parent === undefined || (job.start.schema === 'lociview-local-restore-start-2' ? parent !== null : job.start.current.generationId !== (parent?.jobId ?? null))) fail('restore-start-selection');
       if (job.result?.detail.kind === 'selected') {
         const selected = chain.find(s => s.jobId === job.id);
-        if (!selected || !restoreEqual(restoreRef(selected), job.result.detail.selection)) fail('restore-selected-missing');
+        if (!selected || !restoreEqual(selectionRefs.get(selected)!, job.result.detail.selection)) fail('restore-selected-missing');
       }
     }
     generationResult = await generationsDone;
@@ -292,7 +303,16 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
     }
     // Historical absence is not today's absence. Its terminal references and retained ownership still bind actual records.
     const firstJobs = jobs.filter(job => job.prepared?.schema === 'lociview-local-restore-prepared-2'), inspected = new Set<string>();
-    const retainedByJob = new Map(firstJobs.length ? jobs.map(job => [job.id, [...byJob.get(job.id)!.values(), ...job.destinationFiles].map(path => path.slice(restoreRoot(fs).length)).sort()]) : []);
+    const rootLength = restoreRoot(fs).length;
+    const retainedByJob = new Map<string, string[]>();
+    const retainedFor = (prior: RestoreControlJob) => {
+      let retained = retainedByJob.get(prior.id);
+      if (!retained) {
+        retained = [...byJob.get(prior.id)!.values(), ...prior.destinationFiles].map(path => path.slice(rootLength)).sort();
+        retainedByJob.set(prior.id, retained);
+      }
+      return retained;
+    };
     while (firstJobs.length) {
       const owner = firstJobs.pop()!; if (inspected.has(owner.id)) continue; inspected.add(owner.id);
       const p = owner.prepared!; if (p.schema !== 'lociview-local-restore-prepared-2') continue;
@@ -310,7 +330,7 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
             { kind: 'abandoned', evidence: restoreRef({ schema: 'lociview-local-restore-abandoned-1', jobId: prior.id, stage: 'beforeStart' }) } :
             { kind: 'cancelled', evidence: restoreRef(prior.result) }) || !restoreEqual(observation.dbOpened, prior.dbOpened ?
             restoreRef({ schema: 'lociview-local-restore-db-opened-1', jobId: prior.id, start: startRef, generationId: prior.id }) : null)) fail('restore-absence-history');
-        const retained = retainedByJob.get(prior.id)!;
+        const retained = retainedFor(prior);
         if (observation.retainedPaths.length !== retained.length) fail('restore-absence-history');
         for (let i = 0; i < retained.length; i++) { work += retained[i]!.length; if (work > L.inspectionWork) fail('restore-inspection-budget');
           if (observation.retainedPaths[i] !== retained[i]) fail('restore-absence-history'); }

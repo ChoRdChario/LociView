@@ -38,9 +38,12 @@ export async function reviewEditChildBinding(fs: ProjectWorkspaceFS, childId: st
   return result;
 }
 
-async function reviewEditChildren(fs: ProjectWorkspaceFS, limits: MetadataLimits) {
+async function reviewEditChildren(fs: ProjectWorkspaceFS, limits: MetadataLimits, packagePaths?: readonly string[]) {
   const prefix = `${workspacePackageRoot(fs)}clean-input/`, ix = `${workspacePackageRoot(fs)}clean-input-index/`;
-  const paths = [...await fs.list(ix), ...(await fs.list(prefix)).filter(p => p.endsWith('/start.json'))];
+  const paths = [
+    ...(packagePaths ? packagePaths.filter(p => p.startsWith(ix)) : await fs.list(ix)),
+    ...(packagePaths ? packagePaths.filter(p => p.startsWith(prefix)) : await fs.list(prefix)).filter(p => p.endsWith('/start.json')),
+  ];
   if (paths.length > L.entryCount) fail('review-edit-budget');
   const ids = new Set(paths.map(p => p.startsWith(ix) ? technicalId(p.slice(ix.length, -5)) : technicalId(p.slice(prefix.length, prefix.length + 32))));
   const children: { id: string; binding: ReviewEditBinding }[] = [];
@@ -57,9 +60,10 @@ async function hasReviewEditChild(fs: ProjectWorkspaceFS, id: string, childId: s
 export async function reviewEditIds(fs: ProjectWorkspaceFS, limits: MetadataLimits) {
   return reviewEditIdsDirect(fs, limits, () => reviewEditChildren(fs, limits));
 }
-async function reviewEditIdsDirect(fs: ProjectWorkspaceFS, limits: MetadataLimits, children: () => ReturnType<typeof reviewEditChildren>) {
+async function reviewEditIdsDirect(fs: ProjectWorkspaceFS, limits: MetadataLimits, children: () => ReturnType<typeof reviewEditChildren>, packagePaths?: readonly string[]) {
   const prefix = `${workspacePackageRoot(fs)}review-edit/`, ix = `${workspacePackageRoot(fs)}review-edit-index/`;
-  const paths = await fs.list(prefix), indices = await fs.list(ix); let controlBytes = 0;
+  const paths = packagePaths ? packagePaths.filter(p => p.startsWith(prefix)) : await fs.list(prefix);
+  const indices = packagePaths ? packagePaths.filter(p => p.startsWith(ix)) : await fs.list(ix); let controlBytes = 0;
   if (paths.length + indices.length > L.entryCount) fail('review-edit-budget');
   for (const path of [...paths, ...indices]) {
     if (!(path.startsWith(prefix) ? /^[0-9a-f]{32}\/(prepared\.json|recipe\.json|metadata\.am|copy\.zip|original\.zip|start\.json|published\.json|abandoned\.json)$/.test(path.slice(prefix.length)) : /^[0-9a-f]{32}\.json$/.test(path.slice(ix.length)))) fail('review-edit-path');
@@ -137,14 +141,14 @@ async function reviewEditPublicationDirect(fs: ProjectWorkspaceFS, parent: Await
 
 async function readReviewEditStates(fs: ProjectWorkspaceFS, limits: MetadataLimits,
   completedChild?: (observation: CompletedReviewChild) => void, startedIncomplete?: (id: string, childId: string) => void,
-  integrity?: OutputIntegrityRead): Promise<ReviewEditState[]> {
+  integrity?: OutputIntegrityRead, packagePaths?: readonly string[]): Promise<ReviewEditState[]> {
   const result: ReviewEditState[] = [];
-  const children = await reviewEditChildren(fs, limits);
+  const children = await reviewEditChildren(fs, limits, packagePaths);
   let journalEntries: ReturnType<TransactionJournal['entries']> | undefined;
   const entries = () => journalEntries ??= new TransactionJournal(fs, limits).entries();
   const hasChild = async (id: string, childId: string | undefined) => children.some(c => c.binding.jobId === id) || !!childId &&
     ((await entries()).some(e => e.start.transactionId === childId) || await fs.exists(`${workspacePackageRoot(fs)}clean-input/${childId}/published.json`));
-  for (const id of await reviewEditIdsDirect(fs, limits, async () => children)) {
+  for (const id of await reviewEditIdsDirect(fs, limits, async () => children, packagePaths)) {
     const path = reviewEditRoot(fs, id); let childId = children.find(c => c.binding.jobId === id)?.id;
     try {
       const d = await readReceipt<ReviewEditDescriptor>(fs, `${path}prepared.json`, limits);
@@ -198,10 +202,11 @@ export async function assertReviewEditSlot(fs: ProjectWorkspaceFS, limits: Metad
   const inspect = async (fs: ProjectWorkspaceFS, scope?: OutputIntegrityRead) => {
     if (textChain) await ReviewCopyInputJob.assertTextSlot(fs, ownedLimits, textChain);
     else await ReviewCopyInputJob.assertSlot(fs, ownedLimits, child, scope, outputJournal);
+    const packagePaths = outputJournal ? scope!.discoveryPaths(fs, ownedLimits) : undefined;
     const eligible = new Set<string>();
     const states = await readReviewEditStates(fs, ownedLimits, undefined, (id, childId) => {
       if (childId === child) eligible.add(id);
-    }, scope);
+    }, scope, packagePaths);
     for (const state of states) {
       if (state.state === 'abandoned' || state.state === 'completed') continue;
       if (state.state !== 'incomplete' || !eligible.has(state.id)) fail('review-edit-pending');

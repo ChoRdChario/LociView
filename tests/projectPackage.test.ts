@@ -46,6 +46,8 @@ import { json, newId, registerReadOperation, underWriteLease } from '../src/proj
 import { outputJobKeys, validateOutputProtection, withOutputJobDiscovery } from '../src/projectPackage/outputJobs';
 import { readRestoreControls } from '../src/projectPackage/restoreControls';
 import { receiveJobKeys, withReceiveJobDiscovery } from '../src/projectPackage/receiveJobs';
+import { OutputIntegrityRead } from '../src/projectPackage/outputIntegrityRead';
+import { assertReviewEditSlot } from '../src/projectPackage/reviewEditControls';
 import { ReviewCopyInputJob } from '../src/projectPackage/reviewCopyInput';
 import { BackupOutputJob } from '../src/projectPackage/backupOutputJob';
 import { assertOutputSpace } from '../src/projectPackage/outputSpace';
@@ -2317,6 +2319,37 @@ describe('package manifest structural preflight (not payload/DAG/ZIP admission)'
 
     await recFs.writeText(`v2/packages/clean-output/${jobId}/start.json`, '{}');
     await expect(ReviewCopyInputJob.ids(recFs, metadataLimits)).rejects.toThrow('review-copy-kind-collision');
+  });
+
+  it('uses only the current discovery listing for review slots and checks every separate read afresh', async () => {
+    const fs = new TestFS(), store = new OriginBlobStore(fs, {
+      maxBlobBytes: L.blobBytes, maxChunkBytes: 65_536, maxChunks: 4096, metadata: metadataLimits,
+    }, lockManager());
+    const listed = vi.spyOn(fs, 'list'), id = 'b'.repeat(32);
+    let expired!: OutputIntegrityRead;
+    await OutputIntegrityRead.run(fs, metadataLimits, undefined, async integrity => {
+      expired = integrity;
+      const check = () => withReceiveJobDiscovery(fs, store, metadataLimits, async (_rows, entries) => {
+        expect(Object.isFrozen(integrity.discoveryPaths(fs, metadataLimits))).toBe(true);
+        expect(() => integrity.discoveryPaths(new TestFS(), metadataLimits)).toThrow('output-integrity-owner');
+        await assertReviewEditSlot(fs, metadataLimits, undefined, integrity, undefined, entries);
+      }, integrity);
+      await check();
+      expect(listed.mock.calls.map(([p]) => p).filter(p => p.startsWith('v2/packages/'))).toEqual(['v2/packages/']);
+      expect(integrity.discoveryPaths(fs, metadataLimits)).toBeUndefined();
+
+      const orphan = `v2/packages/review-edit-index/${id}.json`;
+      await fs.writeText(orphan, '{}');
+      await expect(check()).rejects.toThrow('review-edit-pending');
+      expect(integrity.discoveryPaths(fs, metadataLimits)).toBeUndefined();
+      await expect(assertReviewEditSlot(fs, metadataLimits, undefined, integrity, undefined, [])).rejects.toThrow('review-edit-pending');
+      await fs.remove(orphan);
+      await fs.writeText(`v2/packages/review-copy-index/${id}.json`, '{}');
+      await fs.writeText(`v2/packages/clean-output/${id}/start.json`, '{}');
+      await expect(check()).rejects.toThrow('review-copy-kind-collision');
+      expect(integrity.discoveryPaths(fs, metadataLimits)).toBeUndefined();
+    });
+    expect(() => expired.discoveryPaths(fs, metadataLimits)).toThrow('output-integrity-owner');
   });
 
   it('keeps PNG slice-by-8 CRC, single-pass GLB validation, and single-plan planRestored model decode intact with failure drain on stage retry', async () => {

@@ -14,8 +14,7 @@ const packageRoot = (fs: ProjectWorkspaceFS) => `${fs.projectRoot ? `${fs.projec
 /** All namespace and journal collisions are checked before a row can be observed. */
 export async function withReceiveJobDiscovery<Result>(fs: ProjectWorkspaceFS, store: Pick<OriginBlobStore, 'inspect'>, limits: MetadataLimits,
   action: (rows: readonly { key: ReceiveJobKey; read(): Promise<ReceiveJobRead<ReceiveJob>> }[], entries: Awaited<ReturnType<TransactionJournal['entries']>>) => Promise<Result>, integrity?: OutputIntegrityRead): Promise<Result> {
-  const packagePaths = Object.freeze(await fs.list(packageRoot(fs)));
-  return WorkspaceReceiveJob.withDiscovery(fs, limits, workspace => ContributionReceiveJob.withDiscovery(fs, store, limits, contribution =>
+  const discover = (packagePaths: readonly string[]) => WorkspaceReceiveJob.withDiscovery(fs, limits, workspace => ContributionReceiveJob.withDiscovery(fs, store, limits, contribution =>
     CleanInputJob.withDiscovery(fs, limits, async clean => {
       const entries = await new TransactionJournal(fs, limits).entries();
       await ReviewCopyInputJob.ids(fs, limits, entries, packagePaths);
@@ -40,6 +39,7 @@ export async function withReceiveJobDiscovery<Result>(fs: ProjectWorkspaceFS, st
       })));
       return action(rows, entries);
     }, integrity, packagePaths), packagePaths), packagePaths);
+  return integrity ? integrity.withPackageListing(fs, limits, discover) : discover(Object.freeze(await fs.list(packageRoot(fs))));
 }
 
 export type ReceiveJob = WorkspaceReceiveJob | ContributionReceiveJob | CleanInputJob;
