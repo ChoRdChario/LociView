@@ -75,10 +75,18 @@ async function waitForPins(selected) {
 // only the fixed reason, never the application's text or the selected name.
 function backupFailure(status, fallback) {
   if (status.textContent.startsWith('保存容量が不足しています。')) return 'quota';
-  const detail = app.querySelector('.lv-validation-status + .lv-failure-details:not([hidden]) pre')?.textContent ?? '';
+  if (status.textContent === 'バックアップと開く場所が一致しません。') return 'changed';
+  const detail = app.querySelector('.lv-validation-status + .lv-failure-details:not([hidden]) pre, ' +
+    '.lv-recovery-refusal details:not([hidden]) p, .lv-first-restore-panel > .lv-failure-details:not([hidden]) pre')?.textContent ?? '';
   if (detail === 'Invalid package control (zip-short-read)' ||
       /^(?:NotReadableError(?:$|:)|The operation failed \(NotReadableError\)\.?$|The requested file could not be read\b)/.test(detail)) return 'fileRead';
   if (/^Invalid package control \((?:zip-crc|checksum|entry-table)\)$/.test(detail)) return 'fileMismatch';
+  if (/^Metadata source invalid \(full-source-(?:invalid|budget|dependencies)\)$/.test(detail)) return 'history';
+  if (/^Invalid package control \(backup-[a-z-]+\)$/.test(detail)) return 'inventory';
+  if (/^Metadata source invalid \(restore-(?:orphan-database|database-missing|database-list|absence-history)\)$/.test(detail)) return 'unmatched';
+  if (/^Metadata source invalid \(restore-(?:original-not-absent|absence-provenance)\)$/.test(detail)) return 'destination';
+  if (detail.startsWith('Metadata source invalid (')) return 'savedState';
+  if (/^(?:Out of memory|Not enough memory)\.?$/i.test(detail)) return 'memory';
   return fallback;
 }
 
@@ -97,9 +105,11 @@ async function prepareBackup(file) {
   return until(() => {
     const status = idleStatus();
     if (!status) return;
-    const restore = shown('.lv-first-restore-actions button')
-      .find(el => !el.disabled && el.textContent === 'このファイルから再開');
+    const actions = shown('.lv-first-restore-actions button').filter(el => !el.disabled);
+    const restore = actions.find(el => el.textContent === 'このファイルから再開');
     if (restore) return restore;
+    if (actions.some(el => el.textContent === '編集する')) throw Error('readOnly');
+    if (actions.length) throw Error(backupFailure(status, 'destination'));
     if (shown('.lv-conversion-choice').length) throw Error('conversion');
     if (shown('.lv-home-create, .lv-update-destination, .lv-review-workspace, .lv-review-opening').length)
       throw Error('format');

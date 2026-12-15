@@ -213,6 +213,31 @@ for (const action of ['cancel', 'timeout', 'hide']) test('A stalled photo remain
   expect(dialogs).toEqual([]);
 });
 
+for (const fault of ['revision', 'hidden'] as const) test('Final cleanup cannot pass after ' + fault, async ({page}) => {
+  await page.addInitScript(({key, fault}) => {
+    const handoff = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    if (handoff?.next !== 'cleanup') return;
+    if (fault === 'revision') {
+      delete handoff.revision;
+      sessionStorage.setItem(key, JSON.stringify(handoff));
+    } else {
+      const list = indexedDB.databases.bind(indexedDB);
+      indexedDB.databases = async () => {
+        for (const value of [true, false]) {
+          Object.defineProperty(document, 'hidden', {value, configurable:true});
+          document.dispatchEvent(new Event('visibilitychange'));
+        }
+        return list();
+      };
+    }
+  }, {key:storageKey, fault});
+  await page.goto(server.url + path);
+  await page.locator('#start').click();
+  await cleanResult(page, 'stopped');
+  await expect(page.locator('#message')).toContainText(fault === 'hidden' ? '画面を離れた' : '途中で終了');
+  await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
+});
+
 test('Exhausting result storage stops the app and allows a clean restart', async ({page}) => {
   await page.goto(server.url + path);
   await page.evaluate(key => {
@@ -302,14 +327,45 @@ test('A downloaded backup is checked, restored and reopened using the file selec
   await expect(save).toBeEnabled({timeout:90000});
   const [download] = await Promise.all([page.waitForEvent('download'), save.click()]);
   const buffer = await readFile(await download.path());
+  const project = new URL(page.url()).searchParams.get('run')!;
+  expect(project).toMatch(/^[a-f0-9]{32}$/);
   await page.goto(server.url + path);
   const select = (bytes:Buffer) => page.locator('#archive').setInputFiles({name:'private.zip', mimeType:'application/zip', buffer:bytes});
+  // Only the listing is simulated. The real backup, isolation, verification,
+  // refusal, reload and cleanup still run in the packaged check.
+  const listing = (fault:'failed'|'current'|'previous') => page.evaluate(({fault, prefix, project, storageKey}) => {
+    const saved = localStorage, list = indexedDB.databases.bind(indexedDB);
+    indexedDB.databases = async () => {
+      const entries = await list();
+      if (!document.querySelector('.lv-home-picker')) return entries;
+      if (fault === 'failed') throw Error('private-database-error');
+      const nonce = JSON.parse(saved.getItem(storageKey)!).nonce;
+      const scope = fault === 'previous' ? '' : nonce + ':';
+      const name = prefix + ':' + scope + 'lociview-development-validation-1-' + project + '-generation-' + '2'.repeat(32);
+      return [...entries, {name, version:1}];
+    };
+  }, {fault, prefix, project, storageKey});
   const damaged = Buffer.from(buffer);
   damaged[50] = damaged[50]! ^ 1;
   await select(damaged);
   await page.locator('#start').click();
   await cleanResult(page, 'failed');
   await expect(page.locator('#message')).toContainText('照合情報が一致しません');
+  for (const [fault, message, checkpoint] of [
+    ['failed', '一覧を取得できません', '保存先へのアクセスを要求'],
+    ['current', '復元の記録が一致しません', '復元履歴の一覧を取得'],
+  ] as const) {
+    await listing(fault);
+    await select(buffer);
+    await page.locator('#start').click();
+    await cleanResult(page, 'failed');
+    await expect(page.locator('#message')).toContainText(message);
+    await expect(page.locator('#message')).toContainText(checkpoint);
+    await expect(page.locator('#steps')).not.toContainText('バックアップの復元');
+    const result = await page.evaluate(key => localStorage.getItem(key), storageKey);
+    expect(result).not.toContain('private-');
+    expect(result).not.toContain(project);
+  }
   await page.evaluate(() => {
     const read = Blob.prototype.arrayBuffer;
     Blob.prototype.arrayBuffer = async function() {
@@ -322,6 +378,7 @@ test('A downloaded backup is checked, restored and reopened using the file selec
   await cleanResult(page, 'failed');
   await expect(page.locator('#message')).toContainText('バックアップの復元で停止');
   expect(await page.evaluate(key => localStorage.getItem(key), storageKey)).not.toContain('private-restore-error');
+  await listing('previous');
   await select(buffer);
   // Simulate an emptied picker during asynchronous setup. Never substitute the sample.
   await page.evaluate(() => {
@@ -329,6 +386,7 @@ test('A downloaded backup is checked, restored and reopened using the file selec
     document.querySelector<HTMLInputElement>('#archive')!.value = '';
   });
   await cleanResult(page, 'passed');
+  await expect(page.locator('#message')).toContainText('別の検証データ');
   await expect(page.locator('#steps')).toContainText('バックアップの確認');
   await expect(page.locator('#steps')).toContainText('バックアップの復元');
   await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');

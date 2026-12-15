@@ -36,10 +36,15 @@ function bind(object, key, value) {
   if (object[key] !== value) throw Error('isolation');
 }
 
-export async function isolate(resume) {
+export async function isolate(resume, nonce, inspection) {
+  if (!/^[a-f0-9-]{36}$/.test(nonce)) throw Error('isolation');
   const storage = navigator.storage, locks = navigator.locks, databases = window.indexedDB;
   const root = await storage.getDirectory();
   const directory = await root.getDirectoryHandle(folder, { create: !resume });
+  // A delayed listing of a previous copy of the same backup must not make
+  // it a restore target. Reload keeps this run's nonce. Cleanup still owns
+  // every check database, including names from older builds.
+  const runPrefix = prefix + nonce + ':';
   const request = locks.request.bind(locks);
   const settings = new Map();
   bind(window, 'localStorage', {
@@ -47,12 +52,28 @@ export async function isolate(resume) {
     setItem: (key, value) => settings.set(key, String(value)),
   });
   bind(window, 'indexedDB', {
-    databases: async () => (await databases.databases()).filter(db => db.name?.startsWith(prefix))
-      .map(db => ({ name: db.name.slice(prefix.length), version: db.version })),
-    open: (name, ...options) => databases.open(prefix + name, ...options),
+    databases: async () => {
+      let entries;
+      try { entries = await databases.databases(); }
+      catch (error) {
+        if (inspection?.active) inspection.listFailed = true;
+        throw error;
+      }
+      if (inspection?.active && inspection.requested) {
+        inspection.lists++;
+        if (entries.some(db => db.name?.startsWith(prefix) && !db.name.startsWith(runPrefix)))
+          inspection.previous = true;
+      }
+      return entries.filter(db => db.name?.startsWith(runPrefix))
+        .map(db => ({ name: db.name.slice(runPrefix.length), version: db.version }));
+    },
+    open: (name, ...options) => databases.open(runPrefix + name, ...options),
     cmp: databases.cmp.bind(databases),
   });
-  bind(locks, 'request', (name, ...options) => request(prefix + name, ...options));
+  bind(locks, 'request', (name, ...options) => {
+    if (inspection?.active) inspection.requested = true;
+    return request(prefix + name, ...options);
+  });
   bind(storage, 'getDirectory', async () => directory);
   if (navigator.locks !== locks || indexedDB === databases ||
       await navigator.storage.getDirectory() !== directory) throw Error('isolation');

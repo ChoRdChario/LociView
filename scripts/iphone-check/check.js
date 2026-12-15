@@ -2,6 +2,8 @@ import { clearCheck, isolate, probe, withOwner } from './storage.js';
 import { exercise, cancelExercise } from './exercise.js';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
+const revision = '検証4';
+document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
 const stages = {
@@ -44,7 +46,16 @@ const reasons = {
   fileRead: 'バックアップを最後まで読み取れませんでした。「このiPhone内」に保存してから選び直してください。',
   fileMismatch: 'ZIP内のデータと照合情報が一致しません。元のバックアップを取得し直してください。',
   fileCheck: 'バックアップの内容を確認できませんでした。ZIPを展開せず、端末に保存してから選び直してください。',
-  preparation: '復元の準備ができませんでした。元のファイルは変更していません。',
+  preparation: '復元を開始できませんでした。元のファイルは変更していません。',
+  history: '記録の編集履歴を確認できませんでした。元のファイルは変更していません。',
+  inventory: 'バックアップの記録と収録内容を照合できませんでした。',
+  changed: '再確認したバックアップが最初の選択と一致しませんでした。',
+  databaseList: 'ブラウザから保存先の一覧を取得できませんでした。',
+  unmatched: '検証用の保存先と復元の記録が一致しませんでした。',
+  destination: '検証用の保存先が空であることを確認できませんでした。',
+  readOnly: '検証用の保存先を編集できないため、復元を開始しませんでした。',
+  savedState: 'プロジェクトの管理情報を確認できませんでした。',
+  memory: 'ブラウザがメモリ不足を報告しました。',
   restore: '検証用のコピーを復元できませんでした。元のファイルは変更していません。',
   quota: 'ブラウザの保存容量が不足しています。サイトのデータは削除せず、端末の空き容量を確認してください。',
   save: '検証用の本文を保存できませんでした。',
@@ -58,6 +69,15 @@ const reasons = {
 const titles = { passed: '検証が完了しました', stopped: '検証を中断しました', failed: '検証が止まりました', finishing: '検証用のコピーを削除中' };
 const picker = el('archive');
 let store, running = false, report, wake, leaving = false;
+// Observe the existing checks only. No extra storage requests or project data.
+const inspection = {
+  get active() { return !leaving && report.current === 'inspect'; },
+  lists: 0,
+};
+const checkpoints = {
+  archive: '保存先の確認前', lock: '保存先へのアクセスを要求',
+  first: '保存先の一覧を取得', second: '復元先を再確認', generations: '復元履歴の一覧を取得',
+};
 const fileSize = bytes => Number.isSafeInteger(bytes) ? '（' + bytes.toLocaleString('ja-JP') + ' バイト）' : '';
 
 function display() {
@@ -74,6 +94,10 @@ function display() {
   const incomplete = !checking && report.current ? stages[report.current] + 'で停止。' : '';
   el('message').textContent = checking ? 'この画面を表示したままお待ちください。'
     : report.state === 'passed' ? '再読み込み後も同じピンに保存した本文が残っています。' : incomplete + reasons[report.reason];
+  if (!checking && Object.hasOwn(checkpoints, report.checkpoint))
+    el('message').textContent += '（' + checkpoints[report.checkpoint] + '）';
+  if (!checking && report.previousListing === true)
+    el('message').textContent += '一覧に残っていた別の検証データは分けて扱いました。';
   const when = new Date(report.created).toLocaleString('ja-JP');
   const source = report.sample ? '内蔵サンプル' : 'バックアップ' + fileSize(report.backupBytes);
   el('screen').textContent = [source, report.rounds + '回', when, report.size, report.build].join(' · ');
@@ -162,8 +186,17 @@ async function step(stage, work, deadline) {
     if (timeout <= 0) throw Error('timeout');
     value = await bounded(work, timeout);
   } catch (error) {
-    if (!leaving) report.stoppedAfter = Math.round(performance.now() - start);
+    if (!leaving) {
+      report.stoppedAfter = Math.round(performance.now() - start);
+      if (stage === 'inspect') {
+        report.checkpoint = !inspection.requested ? 'archive'
+          : ['lock', 'first', 'second', 'generations'][Math.min(inspection.lists, 3)];
+        if (inspection.listFailed && error?.message === 'preparation') throw Error('databaseList');
+      }
+    }
     throw error;
+  } finally {
+    if (stage === 'inspect' && inspection.previous) report.previousListing = true;
   }
   if (leaving || document.hidden) throw Error('hidden');
   report.steps.push([stage, Math.round(performance.now() - start)]);
@@ -175,7 +208,7 @@ async function step(stage, work, deadline) {
 function navigate(next, target) {
   const ticket = crypto.randomUUID();
   try {
-    sessionStorage.setItem(key, JSON.stringify({ next, target, nonce: report.nonce, ticket, entry, at: Date.now() }));
+    sessionStorage.setItem(key, JSON.stringify({ next, target, nonce: report.nonce, ticket, entry, revision, at: Date.now() }));
     history.replaceState({ ticket }, '', location.pathname);
   }
   catch { storageFailure(); return; }
@@ -193,12 +226,20 @@ function stop(reason) {
   navigate('cleanup');
 }
 
-async function cleanup() {
+async function cleanup(sameRevision = true) {
+  // The previous document released the app. Always finish the reserved cleanup,
+  // even if the foreground check can no longer be credited.
+  let hidden = document.hidden;
+  const observe = () => { hidden ||= document.hidden; };
+  document.addEventListener('visibilitychange', observe);
   try {
     await bounded(clearCheck, 30000);
     report.dirty = false;
     if (report.state === 'finishing') {
-      report.state = 'passed';
+      if (!sameRevision || hidden || document.hidden) {
+        report.state = 'stopped';
+        report.reason = sameRevision ? 'hidden' : 'interrupted';
+      } else report.state = 'passed';
       report.current = null;
     }
   } catch (error) {
@@ -214,7 +255,7 @@ async function cleanup() {
       requireReload('cleanup');
       return;
     }
-  }
+  } finally { document.removeEventListener('visibilitychange', observe); }
   persist();
 }
 
@@ -223,15 +264,16 @@ async function run(handoff, file) {
     report = readLast();
     if (!report || report.nonce !== handoff.nonce || handoff.entry !== entry || !Number.isSafeInteger(handoff.at) ||
         Date.now() - handoff.at > 60000 || handoff.at > Date.now()) throw Error('interrupted');
-    if (handoff.next === 'cleanup' && ['finishing', 'failed', 'stopped'].includes(report.state)) return cleanup();
-    if (handoff.next !== 'verify' || report.state !== 'running' || report.current !== 'reload' ||
+    if (handoff.next === 'cleanup' && ['finishing', 'failed', 'stopped'].includes(report.state))
+      return cleanup(handoff.revision === revision);
+    if (handoff.revision !== revision || handoff.next !== 'verify' || report.state !== 'running' || report.current !== 'reload' ||
         !/^[a-f0-9]{32}$/.test(handoff.target?.run) || typeof handoff.target.pin !== 'string' ||
         !handoff.target.pin || handoff.target.pin.length > 256) throw Error('interrupted');
     report.steps.push(['reload', Date.now() - handoff.at]);
   } else {
     if (document.hidden) throw Error('hidden');
     report = { nonce: crypto.randomUUID(), created: Date.now(), sample: !file, backupBytes: file?.size,
-      size: innerWidth + ' × ' + innerHeight, build: entry.split('/').pop(),
+      size: innerWidth + ' × ' + innerHeight, build: entry.split('/').pop() + ' · ' + revision,
       rounds: Number(el('rounds').querySelector('input:checked').value),
       steps: [], dirty: true, state: 'running' };
   }
@@ -243,7 +285,7 @@ async function run(handoff, file) {
   try {
     if (!handoff) await step('clean', clearCheck);
     await step('storage', async () => {
-      const directory = await isolate(!!handoff);
+      const directory = await isolate(!!handoff, report.nonce, file ? inspection : undefined);
       await probe(directory);
     });
     const target = await exercise({ step, entry, file, resume: handoff?.target, report });
