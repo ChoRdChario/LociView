@@ -71,20 +71,42 @@ async function waitForPins(selected) {
   }, 120000, () => waiting);
 }
 
-async function openBackup(file) {
+// Details can contain project data. Match known conditions locally and keep
+// only the fixed reason, never the application's text or the selected name.
+function backupFailure(status, fallback) {
+  if (status.textContent.startsWith('保存容量が不足しています。')) return 'quota';
+  const detail = app.querySelector('.lv-validation-status + .lv-failure-details:not([hidden]) pre')?.textContent ?? '';
+  if (detail === 'Invalid package control (zip-short-read)' ||
+      /^(?:NotReadableError(?:$|:)|The operation failed \(NotReadableError\)\.?$|The requested file could not be read\b)/.test(detail)) return 'fileRead';
+  if (/^Invalid package control \((?:zip-crc|checksum|entry-table)\)$/.test(detail)) return 'fileMismatch';
+  return fallback;
+}
+
+const idleStatus = () => app.querySelector('.lv-validation-status[aria-busy="false"]');
+
+async function prepareBackup(file) {
+  if (!file.size) throw Error('fileEmpty');
   const picker = app.querySelector('input[type="file"][aria-label="ファイルを選択"]');
-  const transfer = new DataTransfer();
-  transfer.items.add(file);
-  picker.files = transfer.files;
+  try {
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    picker.files = transfer.files;
+  } catch { throw Error('fileTransfer'); }
+  if (picker.files.length !== 1 || picker.files[0].size !== file.size) throw Error('fileTransfer');
   picker.dispatchEvent(new Event('change', { bubbles: true }));
-  const action = await until(() => {
-    const restore = button('このファイルから再開');
+  return until(() => {
+    const status = idleStatus();
+    if (!status) return;
+    const restore = shown('.lv-first-restore-actions button')
+      .find(el => !el.disabled && el.textContent === 'このファイルから再開');
     if (restore) return restore;
-    if (app.querySelector('[data-reselect="true"]') || button('新しいプロジェクトに変換') ||
-        shown('.lv-validation-status[aria-busy="false"]').length && button('選択を取り消す')) throw Error('format');
-    return null;
+    if (shown('.lv-conversion-choice').length) throw Error('conversion');
+    if (shown('.lv-home-create, .lv-update-destination, .lv-review-workspace, .lv-review-opening').length)
+      throw Error('format');
+    if (app.querySelector('.lv-home-picker[data-reselect="true"]')) throw Error(backupFailure(status, 'fileCheck'));
+    if (button('選択を取り消す') || shown('.lv-recovery-refusal').length)
+      throw Error(backupFailure(status, 'preparation'));
   }, 180000);
-  action.click();
 }
 
 async function choosePin(id, sample) {
@@ -154,19 +176,29 @@ async function turnCamera() {
 export async function exercise({ step, file, resume, entry, report }) {
   const expected = '自動検証 ' + report.nonce;
   if (resume) history.replaceState(null, '', '?run=' + resume.run);
-  await step(resume ? 'reopen' : 'load', async () => {
+  const home = async () => {
     await import(entry);
-    if (!resume) {
-      const sample = await until(() => button('サンプルで試す'));
-      if (file) await openBackup(file);
-      else sample.click();
-    }
+    return until(() => button('サンプルで試す'));
+  };
+  // Keep the original open deadline across both measurements.
+  const openDeadline = resume ? undefined : performance.now() + 420000;
+  const restore = file && await step('inspect', async () => {
+    await home();
+    return prepareBackup(file);
+  }, openDeadline);
+  await step(resume ? 'reopen' : file ? 'restore' : 'load', async () => {
+    if (resume) await import(entry);
+    else if (file) restore.click();
+    else (await home()).click();
     await until(() => {
       if (modelFailed()) throw Error('model');
+      const status = file && idleStatus();
+      if (status && shown('.lv-first-restore-panel, .lv-recovery-refusal').length)
+        throw Error(backupFailure(status, 'restore'));
       return button('閲覧する');
     }, 240000);
     if (!/^[0-9a-f]{32}$/.test(project()) || resume && project() !== resume.run) throw Error('record');
-  });
+  }, openDeadline);
   await step(resume ? 'check3d' : 'stage', async () => {
     stage();
     await waitForPins();

@@ -6,6 +6,7 @@ const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
 const stages = {
   clean: '前回の検証データの整理', storage: '保存と読み戻し', load: 'プロジェクトを開く',
+  inspect: 'バックアップの確認', restore: 'バックアップの復元',
   stage: '3Dとピンの表示', photo: 'ピンから写真を表示', return: '同じピンに戻る',
   save: '本文の自動保存', camera: 'カメラの向きを変更', reload: 'ページの再読み込み',
   reopen: 'プロジェクトを再開', check3d: '3Dとピンを再表示', readback: '同じピンの本文を照合',
@@ -37,6 +38,15 @@ const reasons = {
   noPhoto: '表示中のピンに添付が見つかりません。写真付きのバックアップでお試しください。',
   image: '写真の表示を確認できませんでした。',
   format: 'LociViewの「ファイルに保存」で作ったバックアップを選んでください。',
+  conversion: '変換が必要なファイルです。検証には変換後に「ファイルに保存」で作ったバックアップを選んでください。',
+  fileEmpty: '選んだファイルは0バイトです。バックアップを端末に保存し直してください。',
+  fileTransfer: '選んだファイルを検証画面から渡せませんでした。Safariでページを開き直してください。',
+  fileRead: 'バックアップを最後まで読み取れませんでした。「このiPhone内」に保存してから選び直してください。',
+  fileMismatch: 'ZIP内のデータと照合情報が一致しません。元のバックアップを取得し直してください。',
+  fileCheck: 'バックアップの内容を確認できませんでした。ZIPを展開せず、端末に保存してから選び直してください。',
+  preparation: '復元の準備ができませんでした。元のファイルは変更していません。',
+  restore: '検証用のコピーを復元できませんでした。元のファイルは変更していません。',
+  quota: 'ブラウザの保存容量が不足しています。サイトのデータは削除せず、端末の空き容量を確認してください。',
   save: '検証用の本文を保存できませんでした。',
   cleanup: '検証用のコピーが残っています。他の検証タブを閉じてから削除できます。',
   hidden: '画面を離れたため中断しました。再度開始するには、このページを表示したままにしてください。',
@@ -48,6 +58,7 @@ const reasons = {
 const titles = { passed: '検証が完了しました', stopped: '検証を中断しました', failed: '検証が止まりました', finishing: '検証用のコピーを削除中' };
 const picker = el('archive');
 let store, running = false, report, wake, leaving = false;
+const fileSize = bytes => Number.isSafeInteger(bytes) ? '（' + bytes.toLocaleString('ja-JP') + ' バイト）' : '';
 
 function display() {
   const checking = report.state === 'running' || report.state === 'finishing';
@@ -64,7 +75,8 @@ function display() {
   el('message').textContent = checking ? 'この画面を表示したままお待ちください。'
     : report.state === 'passed' ? '再読み込み後も同じピンに保存した本文が残っています。' : incomplete + reasons[report.reason];
   const when = new Date(report.created).toLocaleString('ja-JP');
-  el('screen').textContent = [report.sample ? '内蔵サンプル' : 'バックアップ', report.rounds + '回', when, report.size, report.build].join(' · ');
+  const source = report.sample ? '内蔵サンプル' : 'バックアップ' + fileSize(report.backupBytes);
+  el('screen').textContent = [source, report.rounds + '回', when, report.size, report.build].join(' · ');
   el('breakdown').hidden = false;
   const list = el('steps');
   list.replaceChildren();
@@ -138,14 +150,17 @@ async function bounded(work, ms) {
   } finally { clearTimeout(timer); }
 }
 
-async function step(stage, work) {
+async function step(stage, work, deadline) {
   if (leaving || document.hidden) throw Error('hidden');
   report.current = stage;
   persist();
   const start = performance.now();
   // Also covers hangs outside DOM polling (image.decode, OPFS and module loading).
+  const timeout = deadline === undefined ? (stage === 'photo' ? 60000 : 240000) : deadline - start;
+  let value;
   try {
-    await bounded(work, stage === 'load' ? 420000 : stage === 'photo' ? 60000 : 240000);
+    if (timeout <= 0) throw Error('timeout');
+    value = await bounded(work, timeout);
   } catch (error) {
     if (!leaving) report.stoppedAfter = Math.round(performance.now() - start);
     throw error;
@@ -153,6 +168,7 @@ async function step(stage, work) {
   if (leaving || document.hidden) throw Error('hidden');
   report.steps.push([stage, Math.round(performance.now() - start)]);
   report.current = null;
+  return value;
 }
 
 // A single same-tab handoff, bound to this build and test. No URL accepts a request to start.
@@ -202,7 +218,7 @@ async function cleanup() {
   persist();
 }
 
-async function run(handoff) {
+async function run(handoff, file) {
   if (handoff) {
     report = readLast();
     if (!report || report.nonce !== handoff.nonce || handoff.entry !== entry || !Number.isSafeInteger(handoff.at) ||
@@ -214,7 +230,7 @@ async function run(handoff) {
     report.steps.push(['reload', Date.now() - handoff.at]);
   } else {
     if (document.hidden) throw Error('hidden');
-    report = { nonce: crypto.randomUUID(), created: Date.now(), sample: !picker.files.length,
+    report = { nonce: crypto.randomUUID(), created: Date.now(), sample: !file, backupBytes: file?.size,
       size: innerWidth + ' × ' + innerHeight, build: entry.split('/').pop(),
       rounds: Number(el('rounds').querySelector('input:checked').value),
       steps: [], dirty: true, state: 'running' };
@@ -230,7 +246,7 @@ async function run(handoff) {
       const directory = await isolate(!!handoff);
       await probe(directory);
     });
-    const target = await exercise({ step, entry, file: picker.files[0], resume: handoff?.target, report });
+    const target = await exercise({ step, entry, file, resume: handoff?.target, report });
     if (leaving) return;
     report.current = handoff ? 'cleanup' : 'reload';
     if (handoff) report.state = 'finishing';
@@ -261,7 +277,10 @@ function exclusively(work) {
   });
 }
 
-el('start').onclick = () => exclusively(() => run());
+el('start').onclick = () => {
+  const file = picker.files[0];
+  exclusively(() => run(null, file));
+};
 el('restart').onclick = () => location.reload();
 el('stop').onclick = () => stop('stopped');
 el('clean').onclick = () => exclusively(async () => {
@@ -274,8 +293,9 @@ el('pick').onclick = () => {
   else picker.click();
 };
 picker.onchange = () => {
-  el('source').textContent = picker.files[0]?.name ?? '内蔵サンプル';
-  el('pick').textContent = picker.files.length ? '内蔵サンプルに戻す' : 'バックアップを選ぶ';
+  const file = picker.files[0];
+  el('source').textContent = file ? file.name + fileSize(file.size) : '内蔵サンプル';
+  el('pick').textContent = file ? '内蔵サンプルに戻す' : 'バックアップを選ぶ';
 };
 el('copy').onclick = async () => {
   const text = ['LociView · Safari', el('screen').textContent, el('outcome').textContent, el('message').textContent,

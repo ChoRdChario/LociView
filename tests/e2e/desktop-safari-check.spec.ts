@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { readFile, readdir } from 'node:fs/promises';
+import { homeSampleFiles } from '../../src/projectScene/homeSample';
 import { ownedServer } from '../offline-e2e/server';
 import { watchCandidatePolicy } from './candidatePolicy';
 
@@ -156,17 +157,21 @@ for (const [fault, expected] of [
   await page.goto(server.url + path);
   await page.locator('#start').click();
   await page.locator('.lv-project-stage button[data-caption-id]').first().waitFor({state:'attached', timeout:45000});
-  if (fault === 'jpeg') {
-    await page.locator('.lv-project-viewport-status').evaluate(node => {
-      node.removeAttribute('hidden');
-      node.textContent = 'private-name.glb: 読み込めません。JPEGの画像を表示できません。 元のファイルは変更していません。';
-    });
-  } else {
-    if (fault === 'retry') {
-      await page.locator('.lv-project-viewport-tools > button').evaluate(node => node.removeAttribute('hidden'));
-    }
+  if (fault === 'jpeg' || fault === 'retry') {
+    // Normal frame updates rewrite the live controls. Keep the simulated
+    // failure visible for the entire wait, including the last polling tick.
+    const control = page.locator(fault === 'jpeg' ? '.lv-project-viewport-status' : '.lv-project-viewport-tools > button');
+    await control.evaluate((node, fault) => {
+      const notice = node.cloneNode(true) as HTMLElement;
+      notice.hidden = false;
+      if (fault === 'jpeg') notice.textContent = 'private-name.glb: 読み込めません。JPEGの画像を表示できません。 元のファイルは変更していません。';
+      node.replaceWith(notice);
+    }, fault);
+  }
+  if (fault !== 'jpeg') {
     await page.clock.runFor(150);
     await expect(page.locator('#report')).toHaveAttribute('data-state', 'running');
+    if (fault === 'retry') await expect(page.locator('.lv-project-viewport-tools > button:not([hidden])')).toHaveText('3D表示を再試行');
     await page.clock.fastForward(121000);
   }
   await cleanResult(page, 'failed');
@@ -254,7 +259,78 @@ test('An invalid selected file fails without falling back to the sample or persi
   await page.locator('#archive').setInputFiles({name:'個人の写真.zip', mimeType:'application/zip', buffer:Buffer.from('invalid')});
   await page.locator('#start').click();
   await cleanResult(page, 'failed');
-  await expect(page.locator('#message')).toContainText('バックアップ');
+  await expect(page.locator('#message')).toContainText('バックアップの内容を確認できません');
+  await expect(page.locator('#screen')).toContainText('7 バイト');
   expect(await page.evaluate(key => localStorage.getItem(key), storageKey)).not.toContain('個人の写真');
   expect(dialogs).toEqual([]);
+});
+
+for (const [fault, message] of [
+  ['empty', '0バイト'], ['conversion', '変換が必要'], ['read', '最後まで読み取れません'],
+  ['quota', '保存容量が不足'], ['transfer', '検証画面から渡せません'],
+  ['unknown', '内容を確認できません'],
+] as const) test('Backup inspection distinguishes ' + fault, async ({ page }) => {
+  const sample = homeSampleFiles()[0]!;
+  const buffer = fault === 'empty' ? Buffer.alloc(0) : Buffer.from(await sample.arrayBuffer());
+  await page.addInitScript(({ fault, size }) => {
+    if (fault === 'transfer') Object.defineProperty(window, 'DataTransfer', {value:undefined});
+    if (fault !== 'read' && fault !== 'quota' && fault !== 'unknown') return;
+    const read = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = async function() {
+      if (this.size === size && document.querySelector('.lv-home-picker')) {
+        if (fault === 'unknown') throw Error('unsafe entry path: private-data/NotReadableError.zip');
+        const name = fault === 'read' ? 'NotReadableError' : 'QuotaExceededError';
+        throw new DOMException(name + ': private-data', name);
+      }
+      return read.call(this);
+    };
+  }, {fault, size:Math.min(buffer.length, 65536)});
+  await page.goto(server.url + path);
+  await page.locator('#archive').setInputFiles({name:'private-data.zip', mimeType:'application/zip', buffer});
+  await expect(page.locator('#source')).toContainText(buffer.length.toLocaleString('ja-JP') + ' バイト');
+  await page.locator('#start').click();
+  await cleanResult(page, 'failed');
+  await expect(page.locator('#message')).toContainText(message);
+  await expect(page.locator('#steps li').last()).toContainText('バックアップの確認');
+  expect(await page.evaluate(key => localStorage.getItem(key), storageKey)).not.toContain('private-data');
+});
+
+test('A downloaded backup is checked, restored and reopened using the file selected at start', async ({page}) => {
+  await page.goto(server.url);
+  await page.getByRole('button', {name:'サンプルで試す'}).click();
+  const save = page.locator('main.lv-project-workspace > header').getByRole('button', {name:'ファイルに保存', exact:true});
+  await expect(save).toBeEnabled({timeout:90000});
+  const [download] = await Promise.all([page.waitForEvent('download'), save.click()]);
+  const buffer = await readFile(await download.path());
+  await page.goto(server.url + path);
+  const select = (bytes:Buffer) => page.locator('#archive').setInputFiles({name:'private.zip', mimeType:'application/zip', buffer:bytes});
+  const damaged = Buffer.from(buffer);
+  damaged[50] = damaged[50]! ^ 1;
+  await select(damaged);
+  await page.locator('#start').click();
+  await cleanResult(page, 'failed');
+  await expect(page.locator('#message')).toContainText('照合情報が一致しません');
+  await page.evaluate(() => {
+    const read = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = async function() {
+      if (document.querySelector('.lv-first-restore-panel')) throw Error('private-restore-error');
+      return read.call(this);
+    };
+  });
+  await select(buffer);
+  await page.locator('#start').click();
+  await cleanResult(page, 'failed');
+  await expect(page.locator('#message')).toContainText('バックアップの復元で停止');
+  expect(await page.evaluate(key => localStorage.getItem(key), storageKey)).not.toContain('private-restore-error');
+  await select(buffer);
+  // Simulate an emptied picker during asynchronous setup. Never substitute the sample.
+  await page.evaluate(() => {
+    document.querySelector<HTMLButtonElement>('#start')!.click();
+    document.querySelector<HTMLInputElement>('#archive')!.value = '';
+  });
+  await cleanResult(page, 'passed');
+  await expect(page.locator('#steps')).toContainText('バックアップの確認');
+  await expect(page.locator('#steps')).toContainText('バックアップの復元');
+  await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
+  await expect(page.locator('#screen')).toContainText(buffer.length.toLocaleString('ja-JP') + ' バイト');
 });
