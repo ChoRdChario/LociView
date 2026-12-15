@@ -18,6 +18,21 @@ const reasons = {
   empty: '書き込み後に読み戻したデータが空でした（0バイト）。検証を停止しました。',
   bytes: '書き込んだデータと読み戻した内容が一致しません。',
   timeout: '時間内に次の画面に進めませんでした。',
+  stageHidden: '3D画面を表示できないまま時間切れになりました。',
+  stageBusy: '時間切れの時点で、3Dの準備が続いていました。',
+  stageNotice: '3D画面に通知があり、選べるピンを時間内に確認できませんでした。',
+  pins: '3Dの準備表示は消えましたが、画面内に選べるピンが見つかりませんでした。',
+  pinReturn: '3D画面で元のピンが選ばれていることを確認できませんでした。',
+  photoOpen: '時間内に写真の画面が閉じませんでした。',
+  model: 'モデルの読み込みに失敗しました。',
+  jpeg: 'モデル内のJPEG画像を表示できませんでした。',
+  png: 'モデル内のPNG画像を表示できませんでした。',
+  texture: 'モデル表面の画像を表示できませんでした。',
+  textureSize: 'この環境でモデル表面の画像を原寸表示できませんでした。',
+  resources: '表示用のメモリをアプリの設定範囲内で確保できませんでした。',
+  webgl: '3D描画を開始できませんでした（WebGL）。',
+  contextLost: '3D描画が途中で中断されました（WebGL）。',
+  render: '3D画面に再試行の案内が出ています。',
   record: '同じピンと記録の内容を確認できませんでした。',
   noPhoto: '表示中のピンに添付が見つかりません。写真付きのバックアップでお試しください。',
   image: '写真の表示を確認できませんでした。',
@@ -58,7 +73,8 @@ function display() {
     const row = document.createElement('li'), time = document.createElement('span');
     row.textContent = stages[stage];
     if (ms === null) row.setAttribute('aria-current', 'step');
-    time.textContent = ms === null ? (checking ? '確認中' : '未完了') : (ms / 1000).toFixed(2) + ' 秒';
+    const stopped = Number.isFinite(report.stoppedAfter) ? (report.stoppedAfter / 1000).toFixed(2) + ' 秒で停止' : '未完了';
+    time.textContent = ms === null ? (checking ? '確認中' : stopped) : (ms / 1000).toFixed(2) + ' 秒';
     row.append(time);
     list.append(row);
   }
@@ -128,7 +144,12 @@ async function step(stage, work) {
   persist();
   const start = performance.now();
   // Also covers hangs outside DOM polling (image.decode, OPFS and module loading).
-  await bounded(work, stage === 'load' ? 420000 : stage === 'photo' ? 60000 : 240000);
+  try {
+    await bounded(work, stage === 'load' ? 420000 : stage === 'photo' ? 60000 : 240000);
+  } catch (error) {
+    if (!leaving) report.stoppedAfter = Math.round(performance.now() - start);
+    throw error;
+  }
   if (leaving || document.hidden) throw Error('hidden');
   report.steps.push([stage, Math.round(performance.now() - start)]);
   report.current = null;

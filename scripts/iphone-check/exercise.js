@@ -4,7 +4,9 @@ const shown = selector => [...app.querySelectorAll(selector)].filter(el => el.ge
 const button = text => shown('button').find(el => !el.disabled && (el.getAttribute('aria-label') || el.textContent.trim()) === text);
 const pins = () => shown('.lv-project-stage button[data-caption-id]').filter(el => !el.disabled);
 const active = id => pins().find(pin => pin.dataset.captionId === id && pin.getAttribute('aria-pressed') === 'true');
-const ready = () => shown('canvas[aria-label="3Dモデルの表示"][aria-busy="false"]')[0];
+const stageCanvas = () => shown('canvas[aria-label="3Dモデルの表示"]')[0];
+const ready = () => stageCanvas()?.getAttribute('aria-busy') === 'false';
+const modelFailed = () => app.querySelector('.lv-validation-content > button:not([hidden])')?.textContent === 'モデルを再読み込み';
 const body = () => shown('.lv-caption-detail textarea').find(el => !el.disabled && !el.readOnly);
 const saveState = () => app.querySelector('.lv-caption-detail [data-save-state]')?.dataset.saveState;
 const caption = () => shown('.lv-mobile-pin-card h3, .lv-caption-window[data-active="true"] .lv-caption-window-title')[0];
@@ -19,7 +21,7 @@ const stage = () => {
 let cancelled = false;
 export function cancelExercise() { cancelled = true; }
 
-async function until(lookup, limit = 30000) {
+async function until(lookup, limit = 30000, onTimeout = () => 'timeout') {
   const start = performance.now();
   do {
     if (cancelled || document.hidden) throw Error('hidden');
@@ -29,7 +31,44 @@ async function until(lookup, limit = 30000) {
       throw Error('storage');
     await delay(60);
   } while (performance.now() - start < limit);
-  throw Error('timeout');
+  throw Error(onTimeout());
+}
+
+// The viewport can stop being busy after a failed model load. Its notice can
+// contain a filename, so only pass fixed reason codes to the persisted report.
+function stageFailure() {
+  const tools = app.querySelector('.lv-project-viewport-tools');
+  const status = tools?.querySelector('.lv-project-viewport-status:not([hidden])')?.textContent ?? '';
+  if (status.endsWith('この端末ではモデルの原寸テクスチャを表示できません。原本と記録は保持しています。')) return 'textureSize';
+  if (status.endsWith('表示に必要な資源を準備できません。原寸画像を閉じるか、表示するモデルを減らして再試行してください。')) return 'resources';
+  if (status.endsWith('JPEGの画像を表示できません。 元のファイルは変更していません。')) return 'jpeg';
+  if (status.endsWith('PNGの画像を表示できません。 元のファイルは変更していません。')) return 'png';
+  if (status.endsWith('モデルのテクスチャを表示できません。')) return 'texture';
+  if (tools?.querySelector('button:not([hidden])')?.textContent === '3D表示を再試行') {
+    if (status.includes('描画環境の復旧') || status.includes('描画環境が復旧')) return 'contextLost';
+    const detail = tools.querySelector('.lv-failure-details:not([hidden]) pre')?.textContent ?? '';
+    return detail.includes('Error creating WebGL') ? 'webgl' : 'render';
+  }
+}
+
+async function waitForPins(selected) {
+  let waiting = 'stageHidden';
+  await until(() => {
+    if (selected && app.querySelector('dialog[open]')) { waiting = 'photoOpen'; return false; }
+    const canvas = stageCanvas();
+    const prepared = canvas?.getAttribute('aria-busy') === 'false';
+    if (prepared && (selected ? active(selected) : pins().length)) return true;
+    const failure = stageFailure();
+    // A generic retry also appears for partial rendering while other models load.
+    if (failure && failure !== 'render') throw Error(failure);
+    if (modelFailed()) throw Error('model');
+    if (failure) waiting = failure;
+    else if (!canvas) waiting = 'stageHidden';
+    else if (!prepared) waiting = 'stageBusy';
+    else if (app.querySelector('.lv-project-viewport-status:not([hidden])')) waiting = 'stageNotice';
+    else waiting = selected ? 'pinReturn' : 'pins';
+    return false;
+  }, 120000, () => waiting);
 }
 
 async function openBackup(file) {
@@ -87,7 +126,7 @@ async function photograph(id, sample) {
 
 async function returnToPin(id) {
   (await until(() => button('3Dでピンを見る'))).click();
-  await until(() => !app.querySelector('dialog[open]') && ready() && active(id), 120000);
+  await waitForPins(id);
 }
 
 async function edit(id, expected) {
@@ -122,12 +161,15 @@ export async function exercise({ step, file, resume, entry, report }) {
       if (file) await openBackup(file);
       else sample.click();
     }
-    await until(() => button('閲覧する'), 240000);
+    await until(() => {
+      if (modelFailed()) throw Error('model');
+      return button('閲覧する');
+    }, 240000);
     if (!/^[0-9a-f]{32}$/.test(project()) || resume && project() !== resume.run) throw Error('record');
   });
   await step(resume ? 'check3d' : 'stage', async () => {
     stage();
-    await until(() => ready() && pins().length, 120000);
+    await waitForPins();
   });
   if (resume) {
     await step('readback', async () => {

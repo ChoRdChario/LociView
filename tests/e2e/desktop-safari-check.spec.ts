@@ -115,6 +115,68 @@ test('Zero-byte readback stops before starting the app and preserves unrelated O
   expect(await page.evaluate(async () => (await (await (await navigator.storage.getDirectory()).getFileHandle('ordinary')).getFile()).text())).toBe('keep');
 });
 
+test('A failed WebGL start is reported without waiting for the pin deadline', async ({ page }) => {
+  await page.addInitScript(() => {
+    const context = HTMLCanvasElement.prototype.getContext;
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      value(this: HTMLCanvasElement, kind: string, ...args: unknown[]) {
+        if (kind === 'webgl2' && this.matches('.lv-project-stage canvas')) return null;
+        return Reflect.apply(context, this, [kind, ...args]);
+      },
+    });
+  });
+  await page.goto(server.url + path);
+  await page.locator('#start').click();
+  await cleanResult(page, 'failed');
+  await expect(page.locator('#message')).toContainText('WebGL');
+  await expect(page.locator('#steps li').last()).toContainText('秒で停止');
+});
+
+for (const [fault, expected] of [
+  ['pins', '画面内に選べるピン'],
+  ['busy', '準備が続いていました'],
+  ['jpeg', 'JPEG'],
+  ['retry', '再試行の案内'],
+] as const) test('The 3D wait distinguishes ' + fault, async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(fault => {
+    // Keep the app running. Only change the observations available to the check.
+    const rects = Element.prototype.getClientRects;
+    Element.prototype.getClientRects = function () {
+      if (this.matches('.lv-project-stage button[data-caption-id]')) return rects.call(document.createElement('i'));
+      return rects.call(this);
+    };
+    if (fault === 'busy') {
+      const attribute = HTMLCanvasElement.prototype.getAttribute;
+      HTMLCanvasElement.prototype.getAttribute = function (name) {
+        return name === 'aria-busy' ? 'true' : attribute.call(this, name);
+      };
+    }
+  }, fault);
+  await page.goto(server.url + path);
+  await page.locator('#start').click();
+  await page.locator('.lv-project-stage button[data-caption-id]').first().waitFor({state:'attached', timeout:45000});
+  if (fault === 'jpeg') {
+    await page.locator('.lv-project-viewport-status').evaluate(node => {
+      node.removeAttribute('hidden');
+      node.textContent = 'private-name.glb: 読み込めません。JPEGの画像を表示できません。 元のファイルは変更していません。';
+    });
+  } else {
+    if (fault === 'retry') {
+      await page.locator('.lv-project-viewport-tools > button').evaluate(node => node.removeAttribute('hidden'));
+    }
+    await page.clock.runFor(150);
+    await expect(page.locator('#report')).toHaveAttribute('data-state', 'running');
+    await page.clock.fastForward(121000);
+  }
+  await cleanResult(page, 'failed');
+  await expect(page.locator('#message')).toContainText(expected);
+  expect(await page.evaluate(key => localStorage.getItem(key), storageKey)).not.toContain('private-name');
+  await page.reload();
+  await expect(page.locator('#message')).toContainText(expected);
+  await expect(page.locator('#steps li').last()).toContainText('秒で停止');
+});
+
 for (const action of ['cancel', 'timeout', 'hide']) test('A stalled photo remains isolated on ' + action, async ({page,context}) => {
   const dialogs: string[] = [];
   page.on('dialog', async dialog => { dialogs.push(dialog.type()); await dialog.dismiss(); });
