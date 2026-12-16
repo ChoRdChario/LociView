@@ -12,7 +12,7 @@ export async function addSafariCheck(output, desktop) {
   if (!entry || !style || !csp) throw Error('Missing Desktop entry, stylesheet or policy');
   const dest = join(output, 'safari-check');
   await mkdir(dest);
-  for (const name of ['check.js', 'storage.js', 'exercise.js', 'diagnostics.js', 'check.css', 'index.html']) {
+  for (const name of ['check.js', 'storage.js', 'exercise.js', 'diagnostics.js', 'execution.js', 'check.css', 'index.html']) {
     const from = join(source, name);
     if (!(await lstat(from)).isFile()) throw Error('Invalid Safari check input');
     let content = await readFile(from, 'utf8');

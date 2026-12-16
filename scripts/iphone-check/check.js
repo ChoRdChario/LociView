@@ -1,9 +1,10 @@
 import { clearCheck, isolate, probe, withOwner } from './storage.js';
 import { exercise, cancelExercise } from './exercise.js';
 import { addMark, addLifecycle, diagnosticReport, recoveryCodes } from './diagnostics.js';
+import { appendTrace, executionLog, externalKind, newTrace, readTrace, traceClock } from './execution.js';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証6';
+const revision = '検証7';
 document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
@@ -70,7 +71,7 @@ const reasons = {
 const titles = { passed: '検証が完了しました', stopped: '検証を中断しました', failed: '検証が止まりました', finishing: '検証用のコピーを削除中' };
 const picker = el('archive');
 let store, running = false, report, wake, leaving = false;
-let startError, freshNavigation, observationsPaused = false;
+let startError, freshNavigation, clock, observationsPaused = false;
 // Observe the existing checks only. No extra storage requests or project data.
 const inspection = {
   get active() { return !leaving && report.current === 'inspect'; },
@@ -147,24 +148,45 @@ function persist() {
 // Best effort only; don't redraw, grant authority or add I/O to storage recovery.
 function observe(change) {
   if (!report || leaving || observationsPaused) return;
-  const { observed, life } = report;
+  const { observed, life, trace } = report;
   if (!change()) return;
   try { store.setItem(key, JSON.stringify(report)); }
   catch {
-    report.observed = observed; report.life = life; observationsPaused = true;
+    report.observed = observed; report.life = life; report.trace = trace; observationsPaused = true;
   }
 }
+function record(event, value = null, stage = report?.current) {
+  if (report) report.trace = appendTrace(report.trace, clock, event, stage, value, reasons);
+}
+function traceOnly(event, value) {
+  observe(() => {
+    const was = report.trace;
+    record(event, value);
+    return report.trace !== was;
+  });
+}
 function mark(signal) {
-  if (running) observe(() => addMark(report, report.steps.length, signal));
+  if (running) observe(() => {
+    if (!addMark(report, report.steps.length, signal)) return false;
+    record('milestone', signal);
+    return true;
+  });
 }
 function life(signal) {
-  observe(() => addLifecycle(report, signal));
+  observe(() => {
+    if (!addLifecycle(report, signal)) return false;
+    record('lifecycle', signal);
+    return true;
+  });
 }
 
-function interrupted(last) {
+function interrupted(last, invalidTicket = false) {
   report = last;
   const navigation = performance.getEntriesByType?.('navigation')?.[0]?.type;
   freshNavigation = navigation || 'unknown';
+  // Observe the new document without writing anything back to a possibly still active owner.
+  clock = traceClock(report.trace);
+  record('external_reopen', externalKind(invalidTicket ? 'invalid_handoff' : freshNavigation));
   report.state = 'stopped';
   report.reason = 'interrupted';
   display();
@@ -189,7 +211,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証[1-6])$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証[1-7])$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -208,6 +230,7 @@ function readLast() {
     observed: Array.isArray(last.observed) ? last.observed.slice(0, 30)
       .map(value => Number.isSafeInteger(value) && value >= 0 && value < 128 ? value : 0) : undefined,
     life: Number.isSafeInteger(last.life) && last.life >= 0 && last.life < 128 ? last.life : undefined,
+    trace: readTrace(last.trace, reasons),
   };
 }
 
@@ -236,6 +259,7 @@ async function bounded(work, ms) {
 async function step(stage, work, deadline) {
   if (leaving || document.hidden) throw Error('hidden');
   report.current = stage;
+  record('stage_start');
   persist();
   const start = performance.now();
   // Also covers hangs outside DOM polling (image.decode, OPFS and module loading).
@@ -258,6 +282,7 @@ async function step(stage, work, deadline) {
     if (stage === 'inspect' && inspection.previous) report.previousListing = true;
   }
   if (leaving || document.hidden) throw Error('hidden');
+  record('stage_complete');
   report.steps.push([stage, Math.round(performance.now() - start)]);
   report.current = null;
   return value;
@@ -282,11 +307,16 @@ function stop(reason) {
   cancelExercise();
   report.state = ['hidden', 'stopped'].includes(reason) ? 'stopped' : 'failed';
   report.reason = Object.hasOwn(reasons, reason) ? reason : 'error';
+  // The check has already classified the outcome; keep its fixed source code, not error text.
+  if (report.reason === 'unmatched' && recoveryCodes.includes(report.recoveryDetail))
+    record('internal_error', 'restore-' + report.recoveryDetail);
+  record('stop', report.reason);
   try { persist(); } catch { return; }
   navigate('cleanup');
 }
 
 async function cleanup(sameRevision = true) {
+  if (!clock) clock = traceClock(report.trace);
   // The previous document released the app. Always finish the reserved cleanup,
   // even if the foreground check can no longer be credited.
   let hidden = document.hidden;
@@ -305,6 +335,7 @@ async function cleanup(sameRevision = true) {
       report.current = null;
     }
   } catch (error) {
+    traceOnly('lifecycle', 8);
     if (report.state === 'finishing') {
       report.state = 'failed';
       report.reason = 'cleanup';
@@ -326,11 +357,15 @@ async function run(handoff, file) {
     report = readLast();
     if (!report || report.nonce !== handoff.nonce || handoff.entry !== entry || !Number.isSafeInteger(handoff.at) ||
         Date.now() - handoff.at > 60000 || handoff.at > Date.now()) throw Error('interrupted');
-    if (handoff.next === 'cleanup' && ['finishing', 'failed', 'stopped'].includes(report.state))
+    if (handoff.next === 'cleanup' && ['finishing', 'failed', 'stopped'].includes(report.state)) {
+      clock = traceClock(report.trace);
+      traceOnly('lifecycle', 7);
       return cleanup(handoff.revision === revision);
+    }
     if (handoff.revision !== revision || handoff.next !== 'verify' || report.state !== 'running' || report.current !== 'reload' ||
         !/^[a-f0-9]{32}$/.test(handoff.target?.run) || typeof handoff.target.pin !== 'string' ||
         !handoff.target.pin || handoff.target.pin.length > 256) throw Error('interrupted');
+    clock = traceClock(report.trace);
     life(3);
     report.steps.push(['reload', Date.now() - handoff.at]);
   } else {
@@ -338,7 +373,8 @@ async function run(handoff, file) {
     report = { nonce: crypto.randomUUID(), created: Date.now(), sample: !file, backupBytes: file?.size,
       size: innerWidth + ' × ' + innerHeight, build: entry.split('/').pop() + ' · ' + revision,
       rounds: Number(el('rounds').querySelector('input:checked').value),
-      steps: [], dirty: true, state: 'running' };
+      steps: [], dirty: true, state: 'running', trace: newTrace() };
+    clock = traceClock(report.trace);
   }
   running = true;
   startError = freshNavigation = undefined;
@@ -417,8 +453,8 @@ el('copy').onclick = async () => {
       } catch { /* A failed storage read is not a report. */ }
     }
   }
-  const text = diagnosticReport(copy, { stages, reasons, titles, checkpoints,
-    asset: entry.split('/').pop(), freshNavigation, startError });
+  const options = { stages, reasons, titles, checkpoints, asset: entry.split('/').pop(), freshNavigation, startError };
+  const text = '要約\n' + diagnosticReport(copy, options) + '\n\n実行ログ（JSON）\n' + executionLog(copy, options);
   try { await navigator.clipboard.writeText(text); el('copied').textContent = 'コピーしました'; }
   catch { el('copied').textContent = text; }
 };
@@ -463,7 +499,7 @@ try {
       catch (error) {
         if (error?.message !== 'interrupted' || !report) throw error;
         // A stale or invalid ticket is not permission to resume or to credit this check.
-        interrupted(report);
+        interrupted(report, true);
       }
     });
   } else {

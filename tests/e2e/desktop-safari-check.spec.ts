@@ -50,15 +50,32 @@ async function copyOnce(page: Page, denied = false): Promise<string> {
   const result = await page.locator('#copy').evaluate(e => (e as HTMLElement & { copies: string[] }).copies);
   expect(result).toHaveLength(1);
   const value = result[0]!;
-  expect(value.length).toBeLessThan(8200);
+  expect(value.length).toBeLessThan(11000);
   expect(value).not.toContain('sensitive-clipboard-error');
   if (denied) expect(await page.locator('#copied').textContent()).toBe(value);
   return value;
 }
 
+type TraceRow = [number, number, number, number, number | string | null];
+function execution(text: string): {
+  schema:string; build:{checker:string}; interDocumentGapMeasured:boolean; captured:boolean; dropped:number; truncated:boolean;
+  rows:TraceRow[]; last:TraceRow|null; outcome:{state:string;reason:string;stage:string};
+  encoding:{events:string[];stages:string[];lifecycle:string[]};
+} {
+  const marker = '\n\n実行ログ（JSON）\n';
+  expect(text).toContain('要約\n');
+  expect(text.split(marker)).toHaveLength(2);
+  const log = JSON.parse(text.split(marker)[1]!);
+  expect(log.schema).toBe('lociview.safari-check.trace/1');
+  expect(log.last).toEqual(log.rows.at(-1) ?? null);
+  expect(log.rows.every((row:TraceRow, i:number) => !i ||
+    row[0] >= log.rows[i - 1][0] && row[1] >= log.rows[i - 1][1])).toBe(true);
+  return log;
+}
+
 test('Only private packaging adds the check and the root stays byte identical', async () => {
   expect(await readFile(preview + '/index.html')).toEqual(await readFile('desktop-dist/index.html'));
-  expect((await readdir(preview + '/safari-check')).sort()).toEqual(['check.css','check.js','diagnostics.js','exercise.js','index.html','storage.js']);
+  expect((await readdir(preview + '/safari-check')).sort()).toEqual(['check.css','check.js','diagnostics.js','execution.js','exercise.js','index.html','storage.js']);
   expect(await readdir('desktop-dist')).not.toContain('safari-check');
   const html = await readFile(preview + '/' + path, 'utf8');
   expect(html).toContain('frame-src \'none\'');
@@ -97,11 +114,11 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     expect(page.url()).toBe(server.url + path);
     await expect(page.locator('#app')).toBeEmpty();
     await page.screenshot({path:info.outputPath('start.png')});
-    await page.getByRole('radio', { name:touch ? '3回' : '1回' }).check();
+    await page.getByRole('radio', { name:touch ? '8回' : '1回' }).check();
     const start = page.getByRole('button', {name:'自動検証を開始'});
     if (touch) await start.tap(); else await start.press('Enter');
     await cleanResult(page, 'passed');
-    await expect(page.locator('#steps li').filter({hasText:'同じピンに戻る'})).toHaveCount(touch ? 3 : 1);
+    await expect(page.locator('#steps li').filter({hasText:'同じピンに戻る'})).toHaveCount(touch ? 8 : 1);
     await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
     const oneCopy = await copyOnce(page, touch);
     expect(oneCopy).toContain('保存済み本文が一致');
@@ -110,7 +127,14 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     expect(oneCopy).toContain(touch ? '狭い画面' : '広い画面');
     expect(oneCopy).not.toContain(' × ');
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
-    expect(saved.length).toBeLessThan(4096);
+    expect(saved.length).toBeLessThan(8192);
+    const log = execution(oneCopy);
+    expect(log.build.checker).toBe('検証7');
+    expect(log.rows.at(-1)![0]).toBe(2);
+    expect(log.dropped).toBe(0);
+    expect(log.interDocumentGapMeasured).toBe(false);
+    expect(log.rows.some(row => log.encoding.events[row[2]] === 'lifecycle' &&
+      log.encoding.lifecycle[row[4] as number] === 'verify_handoff_accepted')).toBe(true);
     const nonce = JSON.parse(saved).nonce as string;
     expect(oneCopy).not.toContain(nonce);
     expect(oneCopy).not.toContain(new URL(project).searchParams.get('run')!);
@@ -494,4 +518,43 @@ test('An invalid handoff and adversarial previous report do not leak fields in o
   expect(text).toContain('3Dとピンの表示  未完了');
   await page.locator('#clean').click();
   await cleanResult(page, 'stopped');
+});
+
+test('Execution JSON preserves recorded time and stage codes with a bounded known history', async ({page}) => {
+  await page.goto(server.url + path);
+  const result = await page.evaluate(async address => {
+    const api = await import(address);
+    const reasons = {storage:'storage'};
+    let trace = api.newTrace();
+    for (let i=0;i<225;i++)
+      trace = api.appendTrace(trace, {start:performance.now(), doc:0, ms:i*100}, 'stage_start', 'storage', null, reasons);
+    const recorded = {sample:true, state:'failed', reason:'storage', trace};
+    const output = api.executionLog(recorded, {asset:'main-DK3HUzcU.js', reasons});
+    const oldOutput = api.executionLog({sample:true, state:'failed', reason:'storage'}, {asset:'main-DK3HUzcU.js', reasons});
+    return {trace, output, oldOutput};
+  }, server.url+'safari-check/execution.js');
+  expect(result.trace.rows).toHaveLength(192);
+  expect(result.trace.dropped).toBe(33);
+  expect(result.trace.rows[0][1]).toBe(0);
+  expect(result.trace.rows.at(-1)[1]).toBe(22400);
+  const log = JSON.parse(result.output);
+  expect(log.rows).toEqual(result.trace.rows);
+  expect(log.truncated).toBe(true);
+  expect(log.outcome.reason).toBe('storage');
+  expect(log.encoding.stages[log.last[3]]).toBe('storage');
+  expect(log.dropped).toBe(33);
+  expect(result.output.length).toBeLessThan(8192);
+  expect(JSON.parse(result.oldOutput)).toMatchObject({captured:false, rows:[], last:null, dropped:0});
+});
+
+test('A normal user cancellation copies the actual stop and cleanup result', async ({page}) => {
+  await page.goto(server.url+path);
+  await page.locator('#start').click();
+  await page.locator('#stop').click();
+  await cleanResult(page,'stopped');
+  const log=execution(await copyOnce(page,true));
+  expect(log.outcome.reason).toBe('stopped');
+  expect(log.rows.some(row => log.encoding.events[row[2]] === 'stop' && row[4] === 'stopped')).toBe(true);
+  expect(log.rows.some(row => log.encoding.events[row[2]] === 'lifecycle' &&
+    log.encoding.lifecycle[row[4] as number] === 'cleanup_calls_returned')).toBe(true);
 });

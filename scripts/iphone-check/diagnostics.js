@@ -52,7 +52,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
   const known = (map, code, fallback = '') => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : fallback;
   if (startError && !report) return ['LociView · Safari', '検証を開始できません',
     known(reasons, startError, reasons.error), '観測：実行を開始できませんでした。'].join('\n');
-  const revision = /^[^ ]+ · (検証[1-6])$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
+  const revision = /^[^ ]+ · (検証[1-7])$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
   const build = revision ? (report.build.startsWith(asset + ' · ') ? asset + ' · ' : '') + revision : '版番号なし';
   const width = /^(\d{2,4}) × \d{2,4}$/.exec(typeof report.size === 'string' ? report.size : '');
   const layout = width ? Number(width[1]) < 680 ? '狭い画面' : '広い画面' : '画面幅未記録';

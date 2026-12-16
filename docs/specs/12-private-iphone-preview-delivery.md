@@ -101,10 +101,30 @@ report adds only fixed observations from the real check controls: preparation
 and restore progress, renderer/pins, photo return, save, handoff, and cleanup.
 Already observed milestones are not written again by the polling loop. Optional
 observations never start an action, authorize a handoff, or alter a refusal.
-Duration is per stage; observed substeps are not timestamps and may be absent.
+Summary duration is per stage. The execution trace separately records relative observed event time.
 An intended, validated reload differs from a fresh page unable to resume. Missing
 callbacks or an incomplete stage do not establish a browser crash or memory limit.
 Copy uses only allowed labels and bounded scalars (no exact screen size, source
 name, URL/query, identifiers, raw exceptions, or user content), also when clipboard
 access fails and the same text is displayed for manual selection. No transmission
 or second run is automatic.
+
+Within the reserved OPFS parent, the app sees only a fresh, empty child bound
+to the same nonce as its IDB names. An accepted same-run handoff must reopen that
+specific child without creating it. Never mount the old shared parent or fall
+back to any older child. The cleanup boundary stays the existing reserved
+parent and reserved IDB prefix; a returned browser cleanup call is not a
+forensic assertion that no stale handle or byte exists.
+
+The single clipboard text contains a human summary followed by `実行ログ（JSON）`.
+Schema `lociview.safari-check.trace/1` preserves the checker-emitted rows
+`[document_seq, elapsed_ms, event_id, stage_id, value]`. IDs and their
+dictionaries are versioned and must not be reordered. Elapsed milliseconds
+accumulate observed document time; gaps between documents are not measured.
+An accepted verify or cleanup handoff is different from a fresh external visit
+or invalid ticket. Known failures keep only allowlisted codes from their
+boundary, such as `restore-database-missing`. Old reports without a trace have
+no fabricated rows or timestamps. A small local trace keeps the first eight
+and newest 184 rows on overflow and reports the dropped count. The copier
+revalidates fixed row shapes and scalars rather than serializing saved objects.
+The same output is available for manual selection if the browser denies copy.

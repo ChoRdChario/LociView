@@ -44,7 +44,22 @@ export async function isolate(resume, nonce, inspection) {
   if (!/^[a-f0-9-]{36}$/.test(nonce)) throw Error('isolation');
   const storage = navigator.storage, locks = navigator.locks, databases = window.indexedDB;
   const root = await storage.getDirectory();
-  const directory = await root.getDirectoryHandle(folder, { create: !resume });
+  // The reserved parent is the existing cleanup boundary, not an app workspace.
+  // Match the OPFS generation to the already validated IndexedDB nonce.
+  const parent = await root.getDirectoryHandle(folder, { create: !resume });
+  if (parent.name !== folder) throw Error('isolation');
+  const name = 'run-' + nonce;
+  if (!resume) {
+    try { await parent.getDirectoryHandle(name); throw Error('isolation'); }
+    catch (error) { if (error?.name !== 'NotFoundError') throw error; }
+  }
+  const directory = await parent.getDirectoryHandle(name, { create: !resume });
+  if (directory.name !== name) throw Error('isolation');
+  if (!resume) {
+    const entries = directory.entries();
+    try { if (!(await entries.next()).done) throw Error('isolation'); }
+    finally { if (entries.return) await entries.return(); }
+  }
   // A delayed listing of a previous copy of the same backup must not make
   // it a restore target. Reload keeps this run's nonce. Cleanup still owns
   // every check database, including names from older builds.

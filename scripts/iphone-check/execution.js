@@ -1,0 +1,90 @@
+import { details, recoveryCodes } from './diagnostics.js';
+
+// Positional IDs are part of the schema. Do not reorder or reinterpret them.
+const schema = 'lociview.safari-check.trace/1';
+const limit = 192, head = 8, maxTime = 86_400_000, maxDoc = 30;
+const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen'];
+const stages = ['', 'clean', 'storage', 'load', 'inspect', 'restore', 'stage', 'photo', 'return', 'save',
+  'camera', 'reload', 'reopen', 'check3d', 'readback', 'cleanup'];
+const phase3d = ['view_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'pin_available', 'webgl_context_lost'];
+const marks = {
+  clean: ['db_list_received', 'reserved_db_removal_returned', 'reserved_opfs_removal_returned'],
+  storage: ['namespace_bound', 'probe_write_closed', 'probe_bytes_equal'],
+  load: ['home_ready', 'sample_requested', 'project_controls_ready'],
+  inspect: ['home_ready', 'zip_transferred', 'destination_lock_requested', 'list_1', 'list_2', 'list_3_plus', 'restore_control_ready'],
+  restore: ['confirm_requested', 'prepare_shown', 'copy_verify_shown', 'record_display_prep_shown', 'selection_adopt_shown', 'project_controls_ready'],
+  stage: phase3d, check3d: phase3d,
+  photo: ['pin_selected', 'photo_open_requested', 'image_complete', 'image_decode_completed'],
+  return: ['return_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'same_pin_visible', 'webgl_context_lost'],
+  save: ['body_control_ready', 'edit_input_sent', 'save_pending_seen', 'body_saved_equal'],
+  camera: ['view_requested', 'view_already_selected', 'axis_requested', 'axis_changed'],
+  reopen: ['app_imported', 'project_controls_ready'],
+  readback: ['same_pin_selected', 'body_control_ready', 'saved_body_equal'],
+};
+const life = ['hidden', 'unexpected_pagehide', 'verify_reload_requested', 'verify_handoff_accepted',
+  'cleanup_reload_requested', 'cleanup_started', 'cleanup_calls_returned', 'cleanup_handoff_accepted', 'cleanup_rejected'];
+const navigation = ['unknown', 'navigate', 'reload', 'back_forward', 'invalid_handoff'];
+const internal = recoveryCodes.map(code => 'restore-' + code);
+if (Object.entries(marks).some(([stage, codes]) => codes.length !== details[stage].length))
+  throw Error('Trace milestone definition mismatch');
+
+const inRange = (value, max) => Number.isSafeInteger(value) && value >= 0 && value <= max;
+const known = (map, value) => typeof value === 'string' && Object.hasOwn(map, value);
+const readRow = (row, reasons) => {
+  if (!Array.isArray(row) || row.length !== 5) return;
+  const [doc, ms, type, stage, value] = row;
+  if (!inRange(doc, maxDoc) || !inRange(ms, maxTime) || !inRange(type, events.length - 1) || !inRange(stage, stages.length - 1)) return;
+  const event = events[type], name = stages[stage];
+  const valid = event === 'stage_start' || event === 'stage_complete' ? Boolean(stage) && value === null
+    : event === 'milestone' ? Object.hasOwn(marks, name) && inRange(value, marks[name].length - 1)
+    : event === 'lifecycle' ? inRange(value, life.length - 1)
+    : event === 'internal_error' ? internal.includes(value)
+    : event === 'stop' ? known(reasons, value)
+    : inRange(value, navigation.length - 1);
+  if (valid) return [doc, ms, type, stage, value];
+};
+export function readTrace(value, reasons) {
+  if (value?.schema !== schema || !Array.isArray(value.rows)) return;
+  const rows = [];
+  for (const item of value.rows.slice(0, limit)) {
+    const row = readRow(item, reasons), last = rows.at(-1);
+    if (row && (!last || row[0] >= last[0] && row[1] >= last[1])) rows.push(row);
+  }
+  return { schema, rows, dropped: (inRange(value.dropped, 1_000_000) ? value.dropped : 0)
+    + Math.max(0, value.rows.length - limit) };
+}
+export function newTrace() { return { schema, rows: [], dropped: 0 }; }
+export function traceClock(trace) {
+  if (!trace) return;
+  const last = trace.rows.at(-1);
+  return { start: performance.now(), ms: last?.[1] ?? 0, doc: (last?.[0] ?? -1) + 1 };
+}
+export function appendTrace(trace, clock, event, stage, value, reasons) {
+  if (!trace || !clock) return trace;
+  const last = trace.rows.at(-1);
+  const ms = Math.min(maxTime, Math.max(last?.[1] ?? 0, clock.ms + Math.floor(performance.now() - clock.start)));
+  const row = readRow([clock.doc, ms, events.indexOf(event), Math.max(0, stages.indexOf(stage)), value], reasons);
+  if (!row) return trace;
+  const full = trace.rows.length === limit;
+  const rows = full ? [...trace.rows.slice(0, head), ...trace.rows.slice(head + 1), row] : [...trace.rows, row];
+  return { schema, rows, dropped: trace.dropped + Number(full) };
+}
+export function externalKind(value) { return Math.max(0, navigation.indexOf(value)); }
+export function executionLog(report, { asset, reasons, startError }) {
+  const trace = readTrace(report?.trace, reasons);
+  const match = /^([^ ]+) · (検証[1-7])$/.exec(typeof report?.build === 'string' ? report.build : '');
+  const build = { module: match?.[1] === asset ? asset : null, checker: match?.[2] ?? null };
+  const bytes = report?.backupBytes;
+  const source = report ? { type: report.sample === true ? 'sample' : 'backup',
+    ...(report.sample !== true && inRange(bytes, 1e12) ? { bytes } : {}) } : null;
+  const rows = trace?.rows ?? [];
+  return JSON.stringify({
+    schema, build, source, clock: 'accumulated_observed_document_ms', interDocumentGapMeasured: false,
+    captured: Boolean(trace), dropped: trace?.dropped ?? 0, truncated: Boolean(trace?.dropped),
+    rows, last: rows.at(-1) ?? null,
+    outcome: { state: startError ? 'start_failed' : ['running','finishing','passed','stopped','failed'].includes(report?.state) ? report.state : null,
+      reason: known(reasons, startError ?? report?.reason) ? (startError ?? report.reason) : null,
+      stage: stages.includes(report?.current) ? report.current : null },
+    encoding: { columns: ['document_seq', 'elapsed_ms', 'event_id', 'stage_id', 'value'], events, stages, milestones: marks, lifecycle: life, navigation },
+  });
+}
