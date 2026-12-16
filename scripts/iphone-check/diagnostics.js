@@ -65,6 +65,8 @@ export const restorePhases = [
   ['restore.first.display.start', '表示の準備'],
   ['restore.first.select.start', '復元先の選択'],
   ['restore.first.adopt.start', 'プロジェクトの切り替え'],
+  ['metadata.restore.body-size', '素材の容量確認'],
+  ['metadata.restore.body-presence', '保存済み素材の確認'],
 ];
 const duration = ms => Number.isFinite(ms) && ms >= 0 && ms < 86_400_000 ? (ms / 1000).toFixed(2) + ' 秒' : null;
 
@@ -83,7 +85,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
   const known = (map, code, fallback = '') => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : fallback;
   if (startError && !report) return ['LociView · Safari', '検証を開始できません',
     known(reasons, startError, reasons.error), '観測：実行を開始できませんでした。'].join('\n');
-  const revision = /^[^ ]+ · (検証(?:[1-9]|10))$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
+  const revision = /^[^ ]+ · (検証(?:[1-9]|1[01]))$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
   const build = revision ? (report.build.startsWith(asset + ' · ') ? asset + ' · ' : '') + revision : '版番号なし';
   const width = /^(\d{2,4}) × \d{2,4}$/.exec(typeof report.size === 'string' ? report.size : '');
   const layout = width ? Number(width[1]) < 680 ? '狭い画面' : '広い画面' : '画面幅未記録';
@@ -116,7 +118,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
       + (observed.length ? ' ｜観測：' + observed.join('、') : ''));
   }
   if (phase && report.current === 'restore' && lastRestore) lines.push('復元中に最後に観測した処理：' + lastRestore);
-  if (phase && lastDraw) lines.push('3D準備中に最後に観測した処理：' + lastDraw);
+  if (phase && lastDraw) lines.push((report.current === 'restore' ? '復元中の画像処理の最終観測：' : '3D準備中に最後に観測した処理：') + lastDraw);
   const events = list(lifecycle, report.life);
   if (events.length) lines.push('ページの観測：' + events.join('、'));
   if (report.dirty === true) lines.push('検証用コピー：後片付けの完了は未確認。');

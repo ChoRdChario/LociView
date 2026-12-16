@@ -923,6 +923,25 @@ describe('synthetic Scene display; GPU mocked, not rendered/browser acceptance',
     expect(changed.resources.captions).toBe(p.resources.captions);
   });
 
+  it('offers retry when the current model fails during staged image transfer', () => {
+    const base = syntheticDisplay(createSyntheticProject(), f.overview, null, null);
+    const models = base.models.slice(0,1).map(m => ({ ...m, shape:'saved-glb' as const })) as ValidationModelClosure[];
+    const canvas = fakeCanvas();
+    let failed = true;
+    const retry = vi.fn(() => { failed = false; });
+    const v = sceneViewportFactory({
+      create: () => ({asset:new THREE.Group(),mesh:new THREE.Group()}), dispose() {}, retry,
+      state: () => failed ? {phase:'failed',issue:'画像の転送に失敗'} : {phase:'ready'},
+    })(canvas.canvas as unknown as HTMLCanvasElement, () => {});
+    v.update({ ...base, models }); v.setActive(true); canvas.show();
+    expect(v.read()).toMatchObject({ready:false,retryAvailable:true});
+    expect(v.read().notice).toContain('画像の転送に失敗');
+    v.retry();
+    expect(retry).toHaveBeenCalledOnce();
+    expect(v.read()).toMatchObject({ready:true,retryAvailable:false});
+    v.dispose();
+  });
+
   it('adds a late ready model without replacing existing residents or refitting the camera; pending geometry cannot issue pick readiness',()=>{
     const base=syntheticDisplay(createSyntheticProject(),f.overview,null,null),rows=base.models.slice(0,2).map(m=>({...m,shape:'saved-glb' as const})) as ValidationModelClosure[];
     let loaded=false,notify!:()=>void;const releases:ReturnType<typeof vi.fn>[]=[],surfaces:THREE.Group[]=[];

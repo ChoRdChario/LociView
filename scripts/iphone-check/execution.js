@@ -1,9 +1,9 @@
-import { details, recoveryCodes, restorePhases, drawPhases } from './diagnostics.js?v=10';
+import { details, recoveryCodes, restorePhases, drawPhases } from './diagnostics.js?v=11';
 
 // Positional IDs are part of the schema. Do not reorder or reinterpret them.
 const schema = 'lociview.safari-check.trace/1';
 const limit = 192, head = 8, maxTime = 86_400_000, maxDoc = 30;
-const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen', 'restore_phase', 'draw_phase'];
+const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen', 'restore_phase', 'draw_phase', 'restore_image'];
 export const drawing = ['stage', 'return', 'camera', 'check3d'];
 const stages = ['', 'clean', 'storage', 'load', 'inspect', 'restore', 'stage', 'photo', 'return', 'save',
   'camera', 'reload', 'reopen', 'check3d', 'readback', 'cleanup'];
@@ -43,6 +43,7 @@ const readRow = (row, reasons) => {
     : event === 'internal_error' ? internal.includes(value)
     : event === 'stop' ? known(reasons, value)
     : event === 'restore_phase' ? name === 'restore' && inRange(value, restorePhases.length - 1)
+    : event === 'restore_image' ? name === 'restore' && inRange(value, drawPhases.length - 1)
     : event === 'draw_phase' ? drawing.includes(name) && inRange(value, drawPhases.length - 1)
     : inRange(value, navigation.length - 1);
   if (valid) return [doc, ms, type, stage, value];
@@ -77,6 +78,12 @@ export function appendTrace(trace, clock, event, stage, value, reasons) {
     if (end > start) trace = { ...trace, rows: trace.rows.filter((item, index) =>
       index <= start || index >= end || events[item[2]] !== 'draw_phase') };
   }
+  // Hundreds of photos can be inspected. Keep just the last two complete
+  // decode sequences during restore without displacing subsequent 3D events.
+  if (event === 'restore_image') {
+    const previous = trace.rows.filter(item => item[2] === row[2] && item[3] === row[3]);
+    if (previous.length >= 6) trace = { ...trace, rows: trace.rows.filter(item => item !== previous[0]) };
+  }
   const full = trace.rows.length === limit;
   const rows = full ? [...trace.rows.slice(0, head), ...trace.rows.slice(head + 1), row] : [...trace.rows, row];
   return { schema, rows, dropped: trace.dropped + Number(full) };
@@ -88,14 +95,15 @@ export function lastRestorePhase(report, reasons) {
   if (last) return restorePhases[last[4]][1];
 }
 export function lastDrawPhase(report, reasons) {
-  if (!drawing.includes(report?.current)) return;
+  if (report?.current !== 'restore' && !drawing.includes(report?.current)) return;
   const rows = readTrace(report.trace, reasons)?.rows ?? [];
-  const last = rows.findLast(row => events[row[2]] === 'draw_phase' || events[row[2]] === 'stage_start');
-  if (last && events[last[2]] === 'draw_phase' && stages[last[3]] === report.current) return drawPhases[last[4]][1];
+  const kind = report.current === 'restore' ? 'restore_image' : 'draw_phase';
+  const last = rows.findLast(row => events[row[2]] === kind || events[row[2]] === 'stage_start');
+  if (last && events[last[2]] === kind && stages[last[3]] === report.current) return drawPhases[last[4]][1];
 }
 export function executionLog(report, { asset, reasons, startError }) {
   const trace = readTrace(report?.trace, reasons);
-  const match = /^([^ ]+) · (検証(?:[1-9]|10))$/.exec(typeof report?.build === 'string' ? report.build : '');
+  const match = /^([^ ]+) · (検証(?:[1-9]|1[01]))$/.exec(typeof report?.build === 'string' ? report.build : '');
   const build = { module: match?.[1] === asset ? asset : null, checker: match?.[2] ?? null };
   const bytes = report?.backupBytes;
   const source = report ? { type: report.sample === true ? 'sample' : 'backup',

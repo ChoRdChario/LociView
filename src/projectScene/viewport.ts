@@ -41,6 +41,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     for (const texture of [...rendererTextures]) if (!used.has(texture) && !saved.isGpuOnly?.(texture)) texture.dispose();
   };
   let rendererTarget: RasterLease | undefined;
+  let detachUpload: (() => void) | undefined;
   const fileModels=(rows:readonly RenderDisplay['models'][number][])=>rows.flatMap(m=>isReadonlyModel(m)||isSavedModel(m)?[m]:[]);
   const wantedModels = (next: RenderDisplay) => fileModels(saved.demand ? next.models.filter(m => !next.hiddenAssetIds?.includes(renderOwner(m))) : next.models);
   let painted: RenderDisplay | null = null;
@@ -208,6 +209,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     observePose();cancelAnimationFrame(raf);raf=0;gizmo=null;controls=null;camera=null;renderer=null;rendererTarget=undefined;modelKey='';dragging=false;modelFailures.clear();
     // Retire demand and surfaces before disposing their renderer. A new
     // renderer obtains fresh images from the checked source.
+    detachUpload?.(); detachUpload = undefined;
     const textures=[...rendererTextures],leases=[...textureLeases.values()];rendererTextures.clear();textureLeases.clear();
     cleanup([()=>saved.demand?.([]),()=>endNavigation(undefined,false),()=>oldGizmo?.dispose(),()=>oldControls?.dispose(),clearModels,
       ...textures.map(texture=>()=>texture.dispose()),...leases.map(lease=>()=>lease.release()),()=>oldRenderer?.dispose(),()=>oldTarget?.release()]);
@@ -484,6 +486,15 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         if (presentation && saved.rasterResources) rendererTarget = saved.rasterResources.reserve({ cpuBytes: 0,
           gpuBytes: presentation.budget.available + presentation.budget.used + 1 }, '透過表示の資源');
         renderer = new THREE.WebGLRenderer({ canvas, antialias: true }); renderer.outputColorSpace = THREE.SRGBColorSpace;renderer.toneMapping=THREE.NoToneMapping;
+        const owner = renderer;
+        detachUpload = saved.bindTextureUpload?.(texture => {
+          if (renderer !== owner || owner.getContext().isContextLost()) throw Error('描画環境の復旧後に再試行してください。');
+          trackTexture(texture);
+          owner.initTexture(texture);
+          const gl = owner.getContext();
+          if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR)
+            throw Error('モデルの原寸画像を転送できません。3D表示を再試行してください。');
+        });
         if (entryPending) enterScene();
         else { pose = poses.get(display.sceneId) ?? pose; background = backgrounds.get(display.sceneId) ?? background; }
         installPose(); buildModels(); previewModels();
@@ -630,7 +641,9 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         if (node instanceof THREE.Mesh && (Array.isArray(node.material) ? node.material : [node.material])
           .some(m => m.visible&&!hasBinaryCoverage(m)&&(m.transparent || m.alphaTest > 0 || m.opacity < 1))) alphaPicking = true;
       });
-      const pending=display?.models.flatMap((model,i)=>{if(saved.demand&&display?.hiddenAssetIds?.includes(renderOwner(model)))return[];const state=loadState(model),local=modelFailures.get(renderOwner(model)),label=(isReadonlyModel(model)||isSavedModel(model))?saved.label?.(model):undefined;return local?[`${label??`モデル ${i+1}`}: ${local.issue}`]:state&&state.phase!=='ready'?[`${label??`モデル ${i+1}`}: ${state.issue??'読み込み中'}`]:[];})??[];
+      let failedResident = false;
+      const pending=display?.models.flatMap((model,i)=>{if(saved.demand&&display?.hiddenAssetIds?.includes(renderOwner(model)))return[];const state=loadState(model); if (state?.phase === 'failed') failedResident = true;
+        const local=modelFailures.get(renderOwner(model)),label=(isReadonlyModel(model)||isSavedModel(model))?saved.label?.(model):undefined;return local?[`${label??`モデル ${i+1}`}: ${local.issue}`]:state&&state.phase!=='ready'?[`${label??`モデル ${i+1}`}: ${state.issue??'読み込み中'}`]:[];})??[];
       const blockedFailures=blockedNext?.models.flatMap((model,i)=>{if(saved.demand&&blockedNext?.hiddenAssetIds?.includes(renderOwner(model)))return[];const state=loadState(model),label=(isReadonlyModel(model)||isSavedModel(model))?saved.label?.(model):undefined;return state?.phase==='failed'?[`${label??`モデル ${i+1}`}: ${state.issue??'モデルを読み込めません。'}`]:[];})??[];
       const materialNotices=[...resident.entries()].flatMap(([id,s])=>{if(!s.asset.visible)return[];const model=display?.models.find(m=>renderOwner(m)===id),label=model&&(isReadonlyModel(model)||isSavedModel(model))?saved.label?.(model):undefined;return(s.materialNotices??[]).map(n=>`${label??'モデル'} / ${n}`);});
       const loading=Boolean(smoothPending||pendingGsTarget&&!blockedFailures.length||!issue&&(!renderer||!camera)||pending.length&&display?.models.some(model=>loadState(model)?.phase==='loading')||gsPreparing||[...resident.values()].some(s=>s.asset.visible&&s.gs&&!s.gs.ready&&(!s.gs.issue||s.gs.preparing||s.gs.issue==='GSの表示を準備しています。')));
@@ -638,7 +651,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         display: display ?? undefined,
         pickToken: display?.materialPreview ? undefined : String(pickEpoch),
         placementNotice: alphaPicking && !display?.readOnly ? presentation ? '透過の面は位置指定に使えません。座標で調整できます。' : '半透明・切り抜きの面は位置指定に使えません。座標で調整できます。' : null,
-        ready: Boolean(active && renderer && camera && !issue&&!capacityIssue&&!pendingGsTarget&&!pending.length), cameraReady:Boolean(active&&renderer&&camera&&controls&&!issue&&!contextLost&&display), loading, issue,retryAvailable:!!blockedFailures.length||!!modelFailures.size||!!capacityIssue||!!gsIssue||!!smoothIssue||[...resident.values()].some(s=>s.gs?.issue!==null&&s.gs?.issue!==undefined&&!s.gs.preparing&&s.gs.issue!=='GSの表示を準備しています。'),
+        ready: Boolean(active && renderer && camera && !issue&&!capacityIssue&&!pendingGsTarget&&!pending.length), cameraReady:Boolean(active&&renderer&&camera&&controls&&!issue&&!contextLost&&display), loading, issue,retryAvailable:failedResident||!!blockedFailures.length||!!modelFailures.size||!!capacityIssue||!!gsIssue||!!smoothIssue||[...resident.values()].some(s=>s.gs?.issue!==null&&s.gs?.issue!==undefined&&!s.gs.preparing&&s.gs.issue!=='GSの表示を準備しています。'),
         drawingNotice: smoothPresented ? (smoothLayout && smoothLayout.renderScale < Math.min(1, 2 / (rawPixelRatio || 1))
           ? '透過表示（近似）　3D表示の細かさを自動調整しています。元データと記録は変わりません。'
           : '透過表示（近似）') : null,

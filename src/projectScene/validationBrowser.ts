@@ -105,7 +105,7 @@ export async function createValidationBrowserWorkspace(document: Document, compo
     list: (reading,onlyRun) => measureValidation(timing, 'catalog.total', () => listValidationProjects(options, storage, composition.progressivePresentation ? reading : undefined,onlyRun)),
     open: (id, initial, mode, workspaceFile, reviewEdit, firstBackup, standaloneWorkspace, reading, importReading) => measureValidation(timing, 'host.open.total', () => openValidationEntry({ ...options, run: id, initial, mode, workspaceFile, reviewEdit, firstBackup, standaloneWorkspace, reading, importReading, openStorage: create => storage(id, create) })),
     renderModelCandidate: async (host, display) => {
-      const resident = await prepareReadonlyResidents(display.models, { modelContent: record => host.content.modelContent(record, true) }, undefined, false, raster, timing);
+      const resident = await prepareReadonlyResidents(display.models, { modelContent: record => host.content.modelContent(record, true), serialTextures: true }, undefined, false, raster, timing);
       return { factory: sceneViewportFactory(resident,composition.residency,undefined,composition.smoothDisplay), dispose: () => resident.dispose() };
     },
     renderReview: async view => {
@@ -122,6 +122,7 @@ export async function createValidationBrowserWorkspace(document: Document, compo
       const client = navigator as Navigator & { userAgentData?: { brands: readonly { brand: string }[] } };
       const returnJpeg = client.userAgentData?.brands.some(({ brand }) => brand === 'Chromium') ? rasterDecoders?.reviewTextureJpeg : undefined;
       const resident = await prepareValidationResidents(host.authority.read().modelVersions!, {
+        serialTextures: true,
         modelContent: (record, readOnly, signal) => host.content.modelContent(record, readOnly, signal, signal ? returnJpeg : undefined),
       }, undefined, composition.progressivePresentation, raster, timing);
       try {

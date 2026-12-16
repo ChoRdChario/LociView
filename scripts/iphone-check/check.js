@@ -1,10 +1,10 @@
-import { clearCheck, isolate, probe, withOwner } from './storage.js?v=10';
-import { exercise, cancelExercise } from './exercise.js?v=10';
-import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=10';
-import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=10';
+import { clearCheck, isolate, probe, withOwner } from './storage.js?v=11';
+import { exercise, cancelExercise } from './exercise.js?v=11';
+import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=11';
+import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=11';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証10';
+const revision = '検証11';
 document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
@@ -212,7 +212,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|10))$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[01]))$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -285,7 +285,7 @@ function observeDrawing(stage, failed) {
   let active = true;
   const note = id => {
     if (!active || !running || leaving || report.current !== stage) return;
-    try { traceOnly('draw_phase', id); } catch { /* Diagnostics are optional. */ }
+    try { traceOnly(stage === 'restore' ? 'restore_image' : 'draw_phase', id); } catch { /* Diagnostics are optional. */ }
   };
   function watch(owner, key, before, after, enabled = () => true) {
     try {
@@ -329,7 +329,7 @@ async function step(stage, work, deadline) {
   // Also covers hangs outside DOM polling (image.decode, OPFS and module loading).
   const timeout = deadline === undefined ? (stage === 'photo' ? 60000 : 240000) : deadline - start;
   let graphicsFailure = false;
-  const unwatch = !report.sample && drawing.includes(stage) ? observeDrawing(stage, () => { graphicsFailure = true; }) : undefined;
+  const unwatch = !report.sample && (stage === 'restore' || drawing.includes(stage)) ? observeDrawing(stage, () => { if (stage !== 'restore') graphicsFailure = true; }) : undefined;
   let value;
   try {
     if (timeout <= 0) throw Error('timeout');

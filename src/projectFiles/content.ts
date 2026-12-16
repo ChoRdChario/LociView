@@ -15,7 +15,7 @@ import { PersistentContentVerifier, type ContentEvidenceTiming } from '../projec
 import { blobInventory } from '../projectMetadata/blobInventory';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import type { MetadataMediaPort } from '../projectMetadata/session';
-import { digest, newId, runBoundedWorkers, textPreparationFS, type MetadataReadPorts } from '../projectMetadata/persistence';
+import { digest, digestOwned, newId, runBoundedWorkers, textPreparationFS, type MetadataReadPorts } from '../projectMetadata/persistence';
 import type { StoredBlobRef } from '../projectMetadata/blobStore';
 import { inspectValidationGlb, inspectValidationJpegGlb, inspectFreshValidationGlb, RestoredTextureChecks, type ValidatedGlb } from './glb';
 import { inspectOccurrenceGlb, inspectOccurrenceJpegGlb } from './glbOccurrences';
@@ -257,7 +257,7 @@ export class ValidationContent implements MetadataMediaPort {
         const entry: { file: Blob; key: string; model: Promise<ValidatedModel> } = { file, key, model: undefined! };
         const task = (async (): Promise<ValidatedModel> => {
           const bytes = await readValidationBody({ size: file.size, stream: () => file.stream() }, this.limits.maxFileBytes);
-          if (await digest(bytes) !== ref.digest) return fileError('受信する本体が一致しません。');
+          if (await digestOwned(bytes) !== ref.digest) return fileError('受信する本体が一致しません。');
           const model = await this.inspectModel(record, bytes);
           return isGsModel(model)
             ? model

@@ -37,6 +37,7 @@ export interface SavedModelResidentPort {
   readonly rasterResources?: RasterResources;
   /** A released source must stay on this renderer until its template is retired. */
   isGpuOnly?(texture: THREE.Texture): boolean;
+  bindTextureUpload?(upload: TextureUpload): () => void;
   demand?(models: readonly (ValidationModelClosure | ReadonlyRenderModel)[], photo?: { representationId: string; signal: AbortSignal }): void;
   retry?(): void;
   state?(model: ValidationModelClosure | ReadonlyRenderModel): { phase:'loading'|'ready'|'failed'; issue?:string };
@@ -47,27 +48,39 @@ export interface SavedModelResidentPort {
 export interface ValidationResidentCache extends SavedModelResidentPort { prepare(versions: readonly DisplayModelVersion[]): Promise<void>;
   readonly ready:Promise<void>;
   validate(c: ValidationModelClosure, effects?: ValidationMaterialEffects): void }
-export interface DecodedValidationModel { readonly raster?: ModelRasterFacts; point?: ValidatedPoint; gs?: ValidatedGs; proxy?:DecodedValidationModel; proxyIssue?:string; root: THREE.Object3D; materialLocators: ReadonlyMap<THREE.Material, JsonObject>; occurrenceSlots?: readonly DecodedOccurrenceSlot[]; dispose(): void }
+type TextureUpload = (texture: THREE.Texture) => void;
+interface PendingImage {
+  readonly data: ArrayBuffer;
+  readonly type: 'image/png' | 'image/jpeg';
+  readonly width: number;
+  readonly height: number;
+  readonly textures: Set<THREE.Texture>;
+}
+export interface DecodedValidationModel { pendingImages?: PendingImage[]; readonly raster?: ModelRasterFacts; point?: ValidatedPoint; gs?: ValidatedGs; proxy?:DecodedValidationModel; proxyIssue?:string; root: THREE.Object3D; materialLocators: ReadonlyMap<THREE.Material, JsonObject>; occurrenceSlots?: readonly DecodedOccurrenceSlot[]; dispose(): void }
 
 // The same image can back several samplers. A notification for just one of
 // them is insufficient. If any never uploads, leave cleanup to the template.
-function releaseUploadedImages(root: THREE.Object3D, owned: Set<ImageBitmap>, gpuOnly: WeakSet<THREE.Texture>) {
-  const groups = new Map<ImageBitmap, Set<THREE.Texture>>();
+function groupTextures(root: THREE.Object3D) {
+  const groups = new Map<object, Set<THREE.Texture>>();
   root.traverse(node => {
     if (!(node instanceof THREE.Mesh)) return;
     for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
       for (const field of Object.values(material)) {
         if (!(field instanceof THREE.Texture)) continue;
         const image = field.source.data as ImageBitmap;
-        if (!owned.has(image)) continue;
         const textures = groups.get(image) ?? new Set<THREE.Texture>();
         textures.add(field);
         groups.set(image, textures);
       }
     }
   });
-  for (const [image, textures] of groups) {
-    if ([...textures].some(texture => texture.onUpdate)) continue;
+  return groups;
+}
+
+function releaseUploadedImages(root: THREE.Object3D, owned: Set<ImageBitmap>, gpuOnly: WeakSet<THREE.Texture>) {
+  for (const [data, textures] of groupTextures(root)) {
+    const image = data as ImageBitmap;
+    if (!owned.has(image) || [...textures].some(texture => texture.onUpdate)) continue;
     const pending = new Set(textures);
     for (const texture of textures) {
       const reset = () => { pending.add(texture); };
@@ -87,7 +100,7 @@ function releaseUploadedImages(root: THREE.Object3D, owned: Set<ImageBitmap>, gp
 
 /** No arbitrary URL/path input. The caller supplies already inspected, owned GLB bytes. */
 export async function decodeValidationModel(source: ValidatedGlb, signal?: AbortSignal, resources?: RasterResources, reviewTextureFrames = false, proofOnly = false,
-  gpuOnly?: WeakSet<THREE.Texture>): Promise<DecodedValidationModel> {
+  gpuOnly?: WeakSet<THREE.Texture>, serial = false): Promise<DecodedValidationModel> {
   signal?.throwIfAborted();
   if (reviewTextureFrames && proofOnly) throw Error('テクスチャの検証方針が一致しません。');
   if (source.occurrences) return decodeOccurrenceGlb(source, signal, resources);
@@ -95,7 +108,9 @@ export async function decodeValidationModel(source: ValidatedGlb, signal?: Abort
   const ownedBytes = bytes.slice();
   source = { ...structuredClone(metadata), bytes: ownedBytes };
   const shapes = resources && source.raster?.images.length ? source.raster.images : undefined;
-  const proofImages = proofOnly ? shapes : undefined;
+  // Each binding has a distinct identity, even when several images have the same size.
+  const staged = serial && gpuOnly && !proofOnly && shapes && shapes.length > 1;
+  const proofImages = proofOnly || staged ? shapes?.map(({ width, height }) => ({ width, height })) : undefined;
   // Only the old material table can use dimensions on a visible model.
   // The real display loader below must still decode and match every bound image.
   const legacyImages = gpuOnly ? shapes : proofImages;
@@ -135,7 +150,7 @@ export async function decodeValidationModel(source: ValidatedGlb, signal?: Abort
         if (signal?.aborted) { this.manager.itemError(url); error?.(new DOMException('Operation aborted', 'AbortError')); this.manager.itemEnd(url); return; }
         if (closed || resources?.snapshot().closed) { failed = true; this.manager.itemError(url); error?.(Error('表示を取り消しました。')); this.manager.itemEnd(url); return; }
         if (!url.startsWith('blob:')) { failed = true; this.manager.itemError(url); error?.(Error('外部参照のあるモデルは表示できません。')); this.manager.itemEnd(url); return; }
-        done?.({ width: this.shape.width, height: this.shape.height } as ImageBitmap);
+        done?.(this.shape as ImageBitmap);
         this.manager.itemEnd(url);
       });
     }
@@ -202,6 +217,23 @@ export async function decodeValidationModel(source: ValidatedGlb, signal?: Abort
     if (triangles !== expected || actual.some((v, i) => !Number.isFinite(v) ||
       Math.abs(v - [...source.bounds.min, ...source.bounds.max][i]!) > 1e-6 * Math.max(1, Math.abs(v))))
       throw Error('保存したモデルと描画した形状が一致しません。');
+    if (staged && proofImages) {
+      // Keep only the pinned parser's encoded views. Its blob URLs expire as soon as it loads.
+      const groups = groupTextures(all), pendingImages: PendingImage[] = [];
+      for (const [index, binding] of proofImages.entries()) {
+        const textures = groups.get(binding);
+        if (!textures) continue;
+        groups.delete(binding);
+        const { bufferView, mimeType } = gltf.parser.json.images[index];
+        const data: unknown = await gltf.parser.getDependency('bufferView', bufferView);
+        signal?.throwIfAborted();
+        if (!(data instanceof ArrayBuffer) || !data.byteLength || (mimeType !== 'image/png' && mimeType !== 'image/jpeg'))
+          throw Error('モデルの画像を確認できません。');
+        pendingImages.push({ ...binding, type: mimeType, data, textures });
+      }
+      if (groups.size) throw Error('モデルの画像参照が一致しません。');
+      if (pendingImages.length) return { root, materialLocators, pendingImages, dispose };
+    }
     if (gpuOnly && shapes && !proofOnly) releaseUploadedImages(all, owned, gpuOnly);
     return { root, materialLocators, dispose };
   } catch (error) { dispose(); throw error; } finally { await native.dispose(); }
@@ -209,6 +241,8 @@ export async function decodeValidationModel(source: ValidatedGlb, signal?: Abort
 
 /** Reusable resident cache, scoped to one opened validation Project; never shared metadata. */
 type RenderContent = {
+  /** Only the interactive viewport supplies a renderer after the initial checks. */
+  serialTextures?: boolean;
   modelContent?(record: JsonObject, readOnly?: boolean, signal?: AbortSignal): Promise<ValidatedModel>;
   model?(record: JsonObject): Promise<ValidatedGlb>;
 };
@@ -230,7 +264,12 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
   const checked = new Map<string, Checked>();
   const failures=new Map<string,string>(),listeners=new Set<()=>void>();
   let cleanupFailure: unknown;
-  const retire = (model: DecodedValidationModel) => { try { model.dispose(); } catch (error) { cleanupFailure ??= error; throw error; } };
+  let upload: TextureUpload | undefined, transferring: DecodedValidationModel | undefined;
+  const retire = (model: DecodedValidationModel) => {
+    // The in-flight decode owns its CPU lease until even a late bitmap has closed.
+    if (model === transferring) return;
+    try { model.dispose(); } catch (error) { cleanupFailure ??= error; throw error; }
+  };
   const notify=()=>{for(const changed of listeners)changed();};
   const uses=new Map<string,number>();let wanted=new Set<string>();
   const collect=()=>{if(closed)return;for(const [key,item]of templates)if(!wanted.has(key)&&!uses.get(key)){retire(item.model);templates.delete(key);}};
@@ -262,8 +301,8 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
         if (proofOnly) markDeferred?.();
         const reloadable = resources && content.modelContent && !proxy ? gpuOnly : undefined;
         const model = await measureResident<DecodedValidationModel>(timing, 'render.model.decode', () => isMeshSourceModel(source) ? decodeMeshSource(source, lifetime.signal, resources) :
-          photoSignal ? measureResident(timing, 'render.model.photo-return', () => decodeValidationModel(source, photoSignal, resources, true, false, reloadable)) :
-          decode === decodeValidationModel ? decodeValidationModel(source, lifetime.signal, resources, false, proofOnly, reloadable) : decode(source, lifetime.signal));
+          photoSignal ? measureResident(timing, 'render.model.photo-return', () => decodeValidationModel(source, photoSignal, resources, true, false, reloadable, content.serialTextures)) :
+          decode === decodeValidationModel ? decodeValidationModel(source, lifetime.signal, resources, false, proofOnly, reloadable, content.serialTextures) : decode(source, lifetime.signal));
         return source.raster ? { ...model, raster: source.raster } : model;
       }));
   };
@@ -280,21 +319,77 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
       classes: [...model.materialLocators].map(([material, locator]) => ({ locator: structuredClone(locator), kind: material instanceof THREE.MeshBasicMaterial ? 'basic' :
         material instanceof THREE.MeshStandardMaterial ? 'standard' : material instanceof THREE.MeshPhongMaterial ? 'phong' : 'unsupported' })) });
   };
+  const photoTransfers = new WeakMap<DecodedValidationModel, AbortSignal>();
+  const uploadPending = async (key: string, model: DecodedValidationModel, send: TextureUpload) => {
+    const images = model.pendingImages;
+    if (!images || !resources) return;
+    const photo = photoTransfers.get(model);
+    const current = () => !closed && !photo?.aborted && upload === send && wanted.has(key) && templates.get(key)?.model === model;
+    transferring = model;
+    try {
+      await resources.model(async () => {
+        // Shallow template wrappers share this array. Drop each encoded buffer
+        // after use, including from the retained disposal owner.
+        images.reverse();
+        while (images.length) {
+          if (!current()) return;
+          const image = images.pop()!;
+          await resources.decode('retry', async signal => {
+            if (!current()) return;
+            const bitmap = await createImageBitmap(new Blob([image.data], { type: image.type }),
+              { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+            try {
+              signal.throwIfAborted();
+              if (!current()) return;
+              if (bitmap.width !== image.width || bitmap.height !== image.height) throw Error('保存した画像の寸法が一致しません。');
+              // GLTFLoader clones can share one Source. Set all aliases before initializing any of them.
+              for (const texture of image.textures) texture.source.data = bitmap;
+              for (const texture of image.textures) {
+                if (!current()) return;
+                send(texture);
+                gpuOnly.add(texture);
+              }
+            } finally { closeBitmapOnce(bitmap); }
+          }, () => {}, lifetime.signal);
+        }
+      }, lifetime.signal);
+      if (current()) delete model.pendingImages;
+    } catch (error) {
+      if (current()) failures.set(key, error instanceof Error ? error.message : 'モデルの画像を表示できません。');
+    } finally {
+      images.length = 0;
+      transferring = undefined;
+      if (model.pendingImages) {
+        if (templates.get(key)?.model === model) templates.delete(key);
+        retire(model);
+      }
+    }
+    if (!closed && upload === send && wanted.has(key)) notify();
+  };
+  // Initial validation may finish before the viewport exists. Do not wait for a
+  // renderer inside ready, or schedule uploads until a live owner is bound.
+  const needsWork = (key: string) => !closed && wanted.has(key) && checked.has(key) && !failures.has(key) &&
+    (!templates.has(key) || Boolean(upload && templates.get(key)?.model.pendingImages));
   const scheduleDemand = () => {
     if (!resources || closed || demandQueued || preparing || demandTask) return;
     demandQueued = true; queueMicrotask(() => {
       demandQueued = false; if (closed || preparing || demandTask) return;
       demandTask = (async () => {
         for (const [key, model] of demanded) {
-          if (closed || !wanted.has(key) || templates.has(key) || failures.has(key) || !checked.has(key)) continue;
+          if (!needsWork(key)) continue;
+          const existing = templates.get(key);
+          if (existing && upload) { await uploadPending(key, existing.model, upload); continue; }
           const photo = pendingPhoto?.representationId === model.representation.id && model.shape === 'render-glb' &&
             !model.proxy && checked.get(key)?.record === canonical(model.representation) ? pendingPhoto.signal : undefined;
           if (photo) pendingPhoto = undefined;
           try { const decoded = await load(model, photo); if (closed || photo?.aborted || !wanted.has(key)) { retire(decoded); continue; }
-            remember(model, decoded); templates.set(key, { record: canonical(model.representation), model: decoded }); failures.delete(key); notify();
+            remember(model, decoded); templates.set(key, { record: canonical(model.representation), model: decoded }); failures.delete(key);
+            if (decoded.pendingImages && photo) photoTransfers.set(decoded, photo);
+            if (decoded.pendingImages && upload) await uploadPending(key, decoded, upload);
+            else notify();
           } catch (error) { if (!closed && !photo?.aborted) { failures.set(key, error instanceof Error ? error.message : 'モデルを読み込めません。'); notify(); } }
         }
-      })().finally(() => { demandTask = null; if (!closed && [...demanded.keys()].some(key => checked.has(key) && !templates.has(key) && !failures.has(key))) scheduleDemand(); });
+      })().finally(() => { demandTask = null; if (!closed && [...demanded.keys()].some(needsWork)) scheduleDemand(); });
     });
   };
   const prepareOwned = async (next: readonly ReadonlyRenderModel[], publish = false) => {
@@ -363,13 +458,23 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
     const ready=prepare(progressive?[...initial].sort((a,b)=>bytes(a)-bytes(b)):initial,progressive);void ready.catch(()=>{});
     if(!progressive)await ready;
     if (resources && initialDemand) demand(initialDemand);
-    return { dispose, prepare, validate, ready, isGpuOnly: (texture: THREE.Texture) => gpuOnly.has(texture), async idle() {
+    return { dispose, prepare, validate, ready, isGpuOnly: (texture: THREE.Texture) => gpuOnly.has(texture),
+      bindTextureUpload(send: TextureUpload) {
+        upload = send;
+        scheduleDemand();
+        return () => { if (upload === send) upload = undefined; };
+      },
+      async idle() {
       if (cleanupFailure) throw cleanupFailure;
       while (preparations.size || demandTask || demandQueued) { await Promise.allSettled([...preparations, ...(demandTask ? [demandTask] : [])]); await Promise.resolve(); }
       if (cleanupFailure) throw cleanupFailure;
     }, ...(resources ? { rasterResources: resources } : {}),
       ...(resources ? { demand, retry() { for (const key of demanded.keys()) failures.delete(key); scheduleDemand(); } } : {}),
-      state(input:ValidationModelClosure|ReadonlyRenderModel){const key=keyFor(input),issue=failures.get(key);return issue?{phase:'failed' as const,issue}:{phase:templates.has(key)?'ready' as const:'loading' as const};},
+      state(input: ValidationModelClosure | ReadonlyRenderModel) {
+        const key = keyFor(input), issue = failures.get(key), template = templates.get(key);
+        if (issue) return { phase: 'failed' as const, issue };
+        return { phase: template && !template.model.pendingImages ? 'ready' as const : 'loading' as const };
+      },
       subscribe(changed:()=>void){listeners.add(changed);return()=>{listeners.delete(changed);};},
       gsPending(models:readonly (ValidationModelClosure|ReadonlyRenderModel)[]){return models.some(c=>c.representation.contentKind==='gaussianSplat'&&!templates.has(keyFor(c)));},
       gsDemand(input:ValidationModelClosure|ReadonlyRenderModel){const c=renderModel(input),item=templates.get(keyFor(c));
@@ -378,7 +483,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
       const c = renderModel(input);
       validate(c, effects);
       const item = templates.get(keyFor(c));
-      if (closed || !item || item.record !== canonical(c.representation)) throw Error('保存したモデルの表示本体を再確認してください。');
+      if (closed || !item || item.model.pendingImages || item.record !== canonical(c.representation)) throw Error('保存したモデルの表示本体を再確認してください。');
       const retain=()=>uses.set(keyFor(c),(uses.get(keyFor(c))??0)+1),drop=()=>{const key=keyFor(c),count=(uses.get(key)??0)-1;if(count>0)uses.set(key,count);else uses.delete(key);collect();};
       if(item.model.gs){
         const asset=new THREE.Group(),object=new THREE.Group();object.matrix.copy(placementMatrix(c.representation.representationToAsset));object.matrixAutoUpdate=false;

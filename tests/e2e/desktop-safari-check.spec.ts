@@ -129,7 +129,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証10');
+    expect(log.build.checker).toBe('検証11');
     expect(log.rows.filter(row => log.encoding.events[row[2]] === 'lifecycle' &&
       log.encoding.lifecycle[row[4] as number] === 'app_storage_verified').map(row => row[0])).toEqual([0, 1]);
     expect(log.rows.at(-1)![0]).toBe(2);
@@ -505,6 +505,24 @@ test('An interrupted backup shows the last observed restore phase without trusti
   expect(execution(report).rows.filter(row => row[2] === 7)).toEqual([[0,15,7,5,4]]);
 });
 
+test('A restore interruption keeps its own last image call without losing earlier phase codes', async ({page}) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({
+      nonce:'01234567-0123-0123-0123-0123456789ab', created:Date.now(), sample:false,
+      build:'private-entry · 検証11', rounds:1, dirty:true, state:'running', current:'restore', steps:[['inspect',12]],
+      trace:{schema:'lociview.safari-check.trace/1', rows:[
+        [0,10,0,5,null], [0,12,7,5,2], [0,17,9,5,0], [0,18,9,5,200], [0,19,9,6,1],
+      ]},
+    }));
+  },storageKey);
+  await page.goto(server.url + path);
+  await expect(page.locator('#report')).toHaveAttribute('data-state','stopped');
+  const report = await copyOnce(page, true);
+  expect(report).toContain('復元中に最後に観測した処理：保存先の確認');
+  expect(report).toContain('復元中の画像処理の最終観測：画像の展開を開始');
+  expect(execution(report).rows.filter(row => row[2] === 9)).toEqual([[0,17,9,5,0]]);
+});
+
 test('A single interrupted 3D attempt keeps the last native call and rejects arbitrary text and phase IDs', async ({page}) => {
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({
@@ -603,11 +621,17 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
     let trace = api.newTrace();
     for (let i=0;i<225;i++)
       trace = api.appendTrace(trace, {start:performance.now(), doc:0, ms:i*100}, 'stage_start', 'storage', null, reasons);
+    let restore = api.newTrace();
+    for (let i=0;i<300;i++)
+      restore = api.appendTrace(restore, {start:performance.now(), doc:0, ms:i*100}, 'restore_image', 'restore', i%3, reasons);
     const recorded = {sample:true, state:'failed', reason:'storage', trace};
     const output = api.executionLog(recorded, {asset:'main-DK3HUzcU.js', reasons});
     const oldOutput = api.executionLog({sample:true, state:'failed', reason:'storage'}, {asset:'main-DK3HUzcU.js', reasons});
-    return {trace, output, oldOutput};
+    return {trace, output, oldOutput, restore};
   }, server.url+'safari-check/execution.js');
+  expect(result.restore.rows).toHaveLength(6);
+  expect(result.restore.rows.at(-1)[1]).toBe(29900);
+  expect(result.restore.dropped).toBe(0);
   expect(result.trace.rows).toHaveLength(192);
   expect(result.trace.dropped).toBe(33);
   expect(result.trace.rows[0][1]).toBe(0);

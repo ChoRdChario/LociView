@@ -17,7 +17,11 @@ export function measureMetadata<T>(timing: MetadataTiming | undefined, stage: st
   return action().finally(() => { try { timing(stage, performance.now() - started); } catch { /* Observers cannot change the result. */ } });
 }
 export async function digest(bytes: Uint8Array): Promise<string> {
-  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes.slice().buffer))].map(v => v.toString(16).padStart(2, '0')).join('');
+  return digestOwned(bytes.slice().buffer);
+}
+/** Private, stable bytes only. Web Crypto consumes the exact view. */
+export async function digestOwned(bytes: Uint8Array<ArrayBuffer> | ArrayBuffer): Promise<string> {
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(v => v.toString(16).padStart(2, '0')).join('');
 }
 export const jsonDigest = (v: unknown) => digest(new TextEncoder().encode(json(v)));
 export const metadataPath = (fs: ProjectWorkspaceFS, suffix: string) => `${fs.projectRoot ? `${fs.projectRoot}/` : ''}v2/metadata/${suffix}`;

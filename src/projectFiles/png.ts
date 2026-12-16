@@ -4,9 +4,14 @@ import { checkFileLimits, fileError, fileLimitError, type FileValidationLimits }
 
 export interface DecodedPng { readonly width: number; readonly height: number; close(): void }
 export type PngDecoder = ((bytes: Uint8Array, signal?: AbortSignal) => Promise<DecodedPng>) & { readonly rasterResources?: RasterResources };
+/** Blob snapshots just this view, including for embedded images with a non-zero offset. */
+export function rasterBlob(bytes: Uint8Array, type: 'image/png' | 'image/jpeg') {
+  const view = bytes.buffer instanceof ArrayBuffer ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+  return new Blob([view], { type });
+}
 export const browserPngDecoder: PngDecoder = async bytes => {
   if (typeof createImageBitmap !== 'function') return fileError('このブラウザでは画像の内容を検証できません。');
-  return createImageBitmap(new Blob([bytes.slice().buffer], { type: 'image/png' }));
+  return createImageBitmap(rasterBlob(bytes, 'image/png'));
 };
 const crcTable = new Uint32Array(8 * 256);
 for (let i = 0; i < 256; i++) {

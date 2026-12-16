@@ -25,11 +25,11 @@ import { MetadataProjectSession, type MetadataSessionRead } from '../src/project
 import { MetadataRepository } from '../src/projectMetadata/repository';
 import { withProtectedOutputJobDiscovery } from '../src/projectPackage/outputJobs';
 import { openWorkspaceGeneration } from '../src/projectMetadata/generationScope';
-import { digest, newId, json, readReceipt, runBoundedWorkers, underWriteLease, withMetadataRead, registerWriteFence } from '../src/projectMetadata/persistence';
+import { digest, digestOwned, newId, json, readReceipt, runBoundedWorkers, underWriteLease, withMetadataRead, registerWriteFence } from '../src/projectMetadata/persistence';
 import { validationMetadataLimits as metadata, validationGlbProfile, occurrenceGlbProfile, occurrenceGlbProfileText, jpegGlbProfile, occurrenceJpegGlbProfile, FileReadError, desktopStaticRasterLimits, projectFilePolicy, type FileValidationLimits } from '../src/projectFiles/validation';
 import { inspectValidationGlb, inspectValidationJpegGlb, validationGlbParts } from '../src/projectFiles/glb';
 import { inspectOccurrenceGlb, decodeOccurrenceGlb } from '../src/projectFiles/glbOccurrences';
-import { inspectValidationPng } from '../src/projectFiles/png';
+import { inspectValidationPng, rasterBlob } from '../src/projectFiles/png';
 import { isJpeg, jpegStructure, type JpegDecoder } from '../src/projectFiles/jpeg';
 import { jpegBytes } from './helpers/jpegFixtures';
 import {inspectMeshSource,meshSourceProfile} from '../src/projectFiles/meshSource';
@@ -13648,6 +13648,135 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
         },
       },
     }) as unknown as ReadonlyRenderModel;
+
+    it('captures only the embedded bytes before their backing buffer changes', async () => {
+      const backing = new Uint8Array([99,1,2,3,88]), view = backing.subarray(1,4);
+      const hash = digestOwned(view), image = rasterBlob(view, 'image/jpeg');
+      backing.fill(0);
+      expect(await hash).toBe(await digest(Uint8Array.of(1,2,3)));
+      expect(new Uint8Array(await image.arrayBuffer())).toEqual(Uint8Array.of(1,2,3));
+    });
+
+    async function stagedPair() {
+      const { json, bin } = validationGlbParts(glb(() => {}, true), rasterBudget);
+      const spec: any = structuredClone(json);
+      const joined = new Uint8Array(bin.length + png.length);
+      joined.set(bin); joined.set(png, bin.length);
+      spec.buffers[0].byteLength = joined.length;
+      spec.bufferViews.push({ buffer: 0, byteOffset: bin.length, byteLength: png.length });
+      spec.images.push({ bufferView: 3, mimeType: 'image/png' });
+      spec.samplers = [{ wrapS: 33071 }];
+      spec.textures.push({ source: 0, sampler: 0 }, { source: 1 });
+      spec.materials[0].normalTexture = { index: 1 };
+      spec.materials[0].emissiveTexture = { index: 2 };
+      const source = await inspectValidationGlb(serializeGlb(spec, joined), rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmap, bitmaps } = stubBitmaps(shape.width, shape.height);
+      const model = renderModelFor('serial', 'pair', source.bytes.length, source.bounds);
+      const resources = createRasterResources({ cpuBytes: 128_000, gpuBytes: 0 });
+      const reads = vi.fn(async () => source);
+      const cache = await prepareReadonlyResidents([model], { modelContent: reads, serialTextures: true },
+        decodeValidationModel, false, resources, undefined, [model]);
+      return { bitmap, bitmaps, model, resources, cache, reads, shape };
+    }
+
+    it('stages equal-size images without a renderer and sends all samplers before the next decode', async () => {
+      const { bitmap, bitmaps, model, resources, cache, reads } = await stagedPair();
+      try {
+        await cache.idle();
+        expect(bitmap).not.toHaveBeenCalled();
+        expect(cache.state(model).phase).toBe('loading');
+        expect(() => cache.create(model)).toThrow();
+        const sent: THREE.Texture[] = [];
+        cache.bindTextureUpload(texture => {
+          expect(cache.state(model).phase).toBe('loading');
+          expect(bitmaps.filter(b => !b.close.mock.calls.length)).toEqual([texture.source.data]);
+          sent.push(texture);
+        });
+        await cache.idle();
+        expect(cache.state(model).phase).toBe('ready');
+        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(reads).toHaveBeenCalledTimes(1);
+        expect(sent.map(t => t.source.data)).toEqual([bitmaps[0], bitmaps[0], bitmaps[1]]);
+        expect(sent.every(t => cache.isGpuOnly(t))).toBe(true);
+        expect(bitmaps[0]!.close.mock.invocationCallOrder[0]!).toBeLessThan(bitmap.mock.invocationCallOrder[1]!);
+        cache.create(model).dispose();
+      } finally { cache.dispose(); await resources.dispose(); }
+      for (const image of bitmaps) expect(image.close).toHaveBeenCalledTimes(1);
+      expect(resources.snapshot().leases).toBe(0);
+    });
+
+    it('rejects a failed transfer or mismatched original dimensions, disposes partially uploaded textures and retries from source', async () => {
+      const { bitmap, bitmaps, model, resources, cache, reads, shape } = await stagedPair();
+      try {
+        const disposed = vi.fn();
+        const detach = cache.bindTextureUpload(texture => {
+          texture.addEventListener('dispose', disposed);
+          if (bitmap.mock.calls.length === 2) throw Error('GPU');
+        });
+        await cache.idle();
+        expect(cache.state(model)).toEqual({ phase: 'failed', issue: 'GPU' });
+        expect(disposed).toHaveBeenCalledTimes(3);
+        expect(resources.snapshot().leases).toBe(0);
+        detach();
+        const send = vi.fn();
+        cache.bindTextureUpload(send);
+        const wrong = { ...shape, width: shape.width + 1, close: vi.fn() };
+        bitmap.mockResolvedValueOnce(wrong);
+        cache.retry!(); await cache.idle();
+        expect(cache.state(model).phase).toBe('failed');
+        expect(wrong.close).toHaveBeenCalledTimes(1);
+        expect(send).not.toHaveBeenCalled();
+        cache.retry!(); await cache.idle();
+        expect(cache.state(model).phase).toBe('ready');
+        expect(reads).toHaveBeenCalledTimes(3);
+        expect(send).toHaveBeenCalledTimes(3);
+      } finally { cache.dispose(); await resources.dispose(); }
+      for (const image of bitmaps) expect(image.close).toHaveBeenCalledTimes(1);
+      expect(resources.snapshot().leases).toBe(0);
+    });
+
+    it('discards a cancelled photo upload before sending and reloads normal display demand', async () => {
+      const { bitmap, model, resources, cache, reads, shape } = await stagedPair();
+      const photo = new AbortController(), send = vi.fn();
+      const late = { ...shape, close: vi.fn() };
+      try {
+        cache.demand!([]);
+        cache.bindTextureUpload(send);
+        bitmap.mockImplementationOnce(async () => { photo.abort(); return late; });
+        cache.demand!([model], { representationId: model.representation.id, signal: photo.signal });
+        await cache.idle();
+        expect(late.close).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledTimes(3);
+        expect(send.mock.calls.every(([t]) => t.source.data !== late)).toBe(true);
+        expect(cache.state(model).phase).toBe('ready');
+        expect(reads).toHaveBeenCalledTimes(3);
+      } finally { cache.dispose(); await resources.dispose(); }
+    });
+
+    it('keeps the lease through a late decode, then closes it without sending into a replacement renderer', async () => {
+      const { bitmap, model, resources, cache, shape } = await stagedPair();
+      const late = { ...shape, close: vi.fn() };
+      let resolve!: (image: typeof late) => void;
+      bitmap.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+      const old = vi.fn(), next = vi.fn();
+      try {
+        const detach = cache.bindTextureUpload(old);
+        await vi.waitFor(() => expect(bitmap).toHaveBeenCalledTimes(1));
+        detach(); cache.demand!([]);
+        expect(resources.snapshot().cpuBytes).toBeGreaterThan(0);
+        cache.bindTextureUpload(next);
+        cache.demand!([model]);
+        resolve(late);
+        await cache.idle();
+        expect(late.close).toHaveBeenCalledTimes(1);
+        expect(old).not.toHaveBeenCalled();
+        expect(next).toHaveBeenCalledTimes(3);
+        expect(next.mock.calls.every(([t]) => t.source.data !== late)).toBe(true);
+        expect(cache.state(model).phase).toBe('ready');
+      } finally { cache.dispose(); await resources.dispose(); }
+      expect(resources.snapshot().leases).toBe(0);
+    });
 
     it('defers Pass 1 ImageBitmap decode when !wanted, validates metadata, decodes once on demand, and releases cleanly', async () => {
       const bytes = glb(() => {}, true);

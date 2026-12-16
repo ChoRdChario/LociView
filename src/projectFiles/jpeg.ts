@@ -1,14 +1,14 @@
 import { checkFileLimits, fileError, fileLimitError, type FileValidationLimits } from './validation';
 import { RasterResourceError } from '../viewer/rasterResources';
 import { decodeNativeJpegFrame } from '../viewer/nativeJpegFrame';
-import { inspectValidationPng, type PngDecoder } from './png';
+import { inspectValidationPng, rasterBlob, type PngDecoder } from './png';
 
 export type JpegUse = 'photo' | 'glb-texture';
 export interface DecodedJpeg { readonly width: number; readonly height: number; close(): void }
 export type JpegDecoder = (bytes: Uint8Array, use: JpegUse, signal?: AbortSignal) => Promise<DecodedJpeg>;
 export const browserJpegDecoder: JpegDecoder = async (bytes, use) => {
   if (typeof createImageBitmap !== 'function') return fileError('このブラウザでは画像の内容を検証できません。');
-  return createImageBitmap(new Blob([bytes.slice().buffer], { type: 'image/jpeg' }), {
+  return createImageBitmap(rasterBlob(bytes, 'image/jpeg'), {
     imageOrientation: 'from-image', colorSpaceConversion: use === 'photo' ? 'default' : 'none', premultiplyAlpha: 'none',
   });
 };
