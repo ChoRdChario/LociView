@@ -582,6 +582,47 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     await expect(inspectValidationGlb(bytes, budget, decode)).rejects.toThrow();
     expect((await inspectValidationJpegGlb(bytes, budget, decode, decodeJpeg)).jpeg).toBe(true);
   });
+  it.each(['png','jpeg'])('reads one owned restore GLB and borrows only its exact %s texture until inspection settles', async type => {
+    const { fs, store } = firstWorkspaceRecipient();
+    const texture = type === 'jpeg' ? jpegBytes('rgb-progressive') : png;
+    const bytes = glb(j => { j.images[0].mimeType = 'image/' + type; }, true, texture);
+    const prep = await prepareValidationProject({run:'e'.repeat(32), title:'復元', models:[{label:'モデル',bytes}]}, budget, decode, decodeJpeg);
+    const record = Object.values(prep.records.representationsById as Record<string,JsonObject>)[0]!;
+    const request: ContentRequest = {token:'plan-tok',fact:'representation',records:[record],context:{}};
+    const mime = type === 'jpeg' ? 'image/jpeg' : 'image/png';
+    let view!: Uint8Array, fail = true;
+    const ranges = vi.spyOn(Blob.prototype, 'slice');
+    const check = async (body: Uint8Array) => {
+      view = body;
+      expect(body.buffer.byteLength).toBe(bytes.length);
+      expect(body.byteOffset).toBeGreaterThan(0);
+      const image = rasterBlob(body, mime);
+      expect(image.type).toBe(mime);
+      expect(new Uint8Array(await image.arrayBuffer())).toEqual(texture);
+      expect(ranges).toHaveBeenLastCalledWith(body.byteOffset, body.byteOffset + texture.length, mime);
+      if (fail) throw Error('injected');
+      return type === 'jpeg' ? decodeJpeg(body, 'glb-texture') : decodeImplementation(body);
+    };
+    const content = new ValidationContent(fs, store, {...budget, ...desktopStaticRasterLimits}, check, undefined, check);
+    const file = new Blob([bytes.slice().buffer]);
+    const corrupt = bytes.slice(); corrupt[corrupt.length - 1]! ^= 1;
+    class Spoof extends Blob { override slice() { return file; } }
+    const detached = () => { ranges.mockClear(); rasterBlob(view, mime); expect(ranges).not.toHaveBeenCalled(); };
+    try {
+      await content.withFirstRestoreTextures(() => content.withImportedModelInspection(async inspect => {
+        await expect(inspect(request, new Spoof([corrupt.buffer]))).rejects.toThrow('一致しません');
+        await expect(inspect(request, file.slice(1))).rejects.toThrow('大きさ');
+        await expect(inspect(request, file)).rejects.toThrow('表示できません');
+        detached();
+        fail = false;
+        await expect(inspect(request, file)).resolves.toMatchObject({outcome:'verified'});
+        detached();
+        expect(new Uint8Array(await file.arrayBuffer())).toEqual(bytes);
+      }));
+    } finally { ranges.mockRestore(); }
+    const external = await (type === 'jpeg' ? inspectValidationJpegGlb : inspectValidationGlb)(bytes, budget, decode, decodeJpeg);
+    expect(external.bytes.buffer).not.toBe(bytes.buffer);
+  });
   it('reuses only successful texture decodes within a first restore and rechecks every stored GLB', async () => {
     const { fs, store } = firstWorkspaceRecipient();
     const pngDecoder = vi.fn(decodeImplementation), jpegDecoder = vi.fn(decodeJpeg);

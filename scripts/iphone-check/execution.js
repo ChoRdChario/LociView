@@ -1,4 +1,4 @@
-import { details, recoveryCodes, restorePhases, drawPhases } from './diagnostics.js?v=11';
+import { details, recoveryCodes, restorePhases, drawPhases } from './diagnostics.js?v=12';
 
 // Positional IDs are part of the schema. Do not reorder or reinterpret them.
 const schema = 'lociview.safari-check.trace/1';
@@ -55,10 +55,12 @@ export function readTrace(value, reasons) {
     const row = readRow(item, reasons), last = rows.at(-1);
     if (row && (!last || row[0] >= last[0] && row[1] >= last[1])) rows.push(row);
   }
-  return { schema, rows, dropped: (inRange(value.dropped, 1_000_000) ? value.dropped : 0)
+  const requests = value.restoreImageRequests;
+  return { schema, rows, ...(inRange(requests, 1_000_000) ? { restoreImageRequests: requests } : {}),
+    dropped: (inRange(value.dropped, 1_000_000) ? value.dropped : 0)
     + Math.max(0, value.rows.length - limit) };
 }
-export function newTrace() { return { schema, rows: [], dropped: 0 }; }
+export function newTrace() { return { schema, rows: [], dropped: 0, restoreImageRequests: 0 }; }
 export function traceClock(trace) {
   if (!trace) return;
   const last = trace.rows.at(-1);
@@ -81,12 +83,15 @@ export function appendTrace(trace, clock, event, stage, value, reasons) {
   // Hundreds of photos can be inspected. Keep just the last two complete
   // decode sequences during restore without displacing subsequent 3D events.
   if (event === 'restore_image') {
+    if (value === 0 && trace.restoreImageRequests !== undefined) {
+      trace = { ...trace, restoreImageRequests: Math.min(1_000_000, trace.restoreImageRequests + 1) };
+    }
     const previous = trace.rows.filter(item => item[2] === row[2] && item[3] === row[3]);
     if (previous.length >= 6) trace = { ...trace, rows: trace.rows.filter(item => item !== previous[0]) };
   }
   const full = trace.rows.length === limit;
   const rows = full ? [...trace.rows.slice(0, head), ...trace.rows.slice(head + 1), row] : [...trace.rows, row];
-  return { schema, rows, dropped: trace.dropped + Number(full) };
+  return { ...trace, rows, dropped: trace.dropped + Number(full) };
 }
 export function externalKind(value) { return Math.max(0, navigation.indexOf(value)); }
 export function lastRestorePhase(report, reasons) {
@@ -96,14 +101,18 @@ export function lastRestorePhase(report, reasons) {
 }
 export function lastDrawPhase(report, reasons) {
   if (report?.current !== 'restore' && !drawing.includes(report?.current)) return;
-  const rows = readTrace(report.trace, reasons)?.rows ?? [];
+  const trace = readTrace(report.trace, reasons);
+  const rows = trace?.rows ?? [];
   const kind = report.current === 'restore' ? 'restore_image' : 'draw_phase';
   const last = rows.findLast(row => events[row[2]] === kind || events[row[2]] === 'stage_start');
-  if (last && events[last[2]] === kind && stages[last[3]] === report.current) return drawPhases[last[4]][1];
+  if (last && events[last[2]] === kind && stages[last[3]] === report.current) {
+    const requests = kind === 'restore_image' && trace.restoreImageRequests;
+    return drawPhases[last[4]][1] + (requests ? '（展開要求の観測 ' + requests + ' 回）' : '');
+  }
 }
 export function executionLog(report, { asset, reasons, startError }) {
   const trace = readTrace(report?.trace, reasons);
-  const match = /^([^ ]+) · (検証(?:[1-9]|1[01]))$/.exec(typeof report?.build === 'string' ? report.build : '');
+  const match = /^([^ ]+) · (検証(?:[1-9]|1[012]))$/.exec(typeof report?.build === 'string' ? report.build : '');
   const build = { module: match?.[1] === asset ? asset : null, checker: match?.[2] ?? null };
   const bytes = report?.backupBytes;
   const source = report ? { type: report.sample === true ? 'sample' : 'backup',
@@ -112,6 +121,7 @@ export function executionLog(report, { asset, reasons, startError }) {
   return JSON.stringify({
     schema, build, source, clock: 'accumulated_observed_document_ms', interDocumentGapMeasured: false,
     captured: Boolean(trace), dropped: trace?.dropped ?? 0, truncated: Boolean(trace?.dropped),
+    restoreImageRequests: trace?.restoreImageRequests,
     rows, last: rows.at(-1) ?? null,
     outcome: { state: startError ? 'start_failed' : ['running','finishing','passed','stopped','failed'].includes(report?.state) ? report.state : null,
       reason: known(reasons, startError ?? report?.reason) ? (startError ?? report.reason) : null,

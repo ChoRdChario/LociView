@@ -129,7 +129,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証11');
+    expect(log.build.checker).toBe('検証12');
     expect(log.rows.filter(row => log.encoding.events[row[2]] === 'lifecycle' &&
       log.encoding.lifecycle[row[4] as number] === 'app_storage_verified').map(row => row[0])).toEqual([0, 1]);
     expect(log.rows.at(-1)![0]).toBe(2);
@@ -627,8 +627,18 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
     const recorded = {sample:true, state:'failed', reason:'storage', trace};
     const output = api.executionLog(recorded, {asset:'main-DK3HUzcU.js', reasons});
     const oldOutput = api.executionLog({sample:true, state:'failed', reason:'storage'}, {asset:'main-DK3HUzcU.js', reasons});
-    return {trace, output, oldOutput, restore};
+    const interrupted = api.appendTrace(api.readTrace(restore, reasons), {start:performance.now(), doc:1, ms:30000}, 'restore_image', 'restore', 0, reasons);
+    const report = {current:'restore', trace:interrupted};
+    const failed = api.appendTrace(interrupted, {start:performance.now(), doc:1, ms:31000}, 'restore_image', 'restore', 10, reasons);
+    return {trace, output, oldOutput, restore, last:api.lastDrawPhase(report, reasons),
+      count:JSON.parse(api.executionLog(report, {asset:'a', reasons})).restoreImageRequests,
+      failure:api.lastDrawPhase({...report,trace:failed}, reasons),
+      invalid:api.readTrace({...restore,restoreImageRequests:'private-data'}, reasons).restoreImageRequests};
   }, server.url+'safari-check/execution.js');
+  expect(result.count).toBe(101);
+  expect(result.last).toContain('画像の展開を開始（展開要求の観測 101 回）');
+  expect(result.failure).toContain('画像の展開に失敗');
+  expect(result.invalid).toBeUndefined();
   expect(result.restore.rows).toHaveLength(6);
   expect(result.restore.rows.at(-1)[1]).toBe(29900);
   expect(result.restore.dropped).toBe(0);

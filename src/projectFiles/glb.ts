@@ -72,8 +72,14 @@ export function validationGlbUsesJpeg(input: Uint8Array, limits: FileValidationL
 export function inspectFreshValidationGlb(input: Uint8Array, limits: FileValidationLimits, png?: PngDecoder, jpeg?: JpegDecoder, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
   checkFileLimits(limits);
   if (input.length > limits.maxFileBytes) return fileError('GLBがこの検証の上限を超えています。');
-  const bytes = input.slice(), { json: j, bin } = validationGlbParts(bytes, limits);
+  return inspectOwnedRestoreGlb(input.slice(), limits, png, jpeg, undefined, restored);
+}
+/** Internal, exclusive snapshot. The caller must own every byte for the whole inspection. */
+export function inspectOwnedRestoreGlb(bytes: Uint8Array<ArrayBuffer>, limits: FileValidationLimits, png?: PngDecoder,
+  jpeg?: JpegDecoder, expectedJpeg?: boolean, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+  const { json: j, bin } = validationGlbParts(bytes, limits);
   const usesJpeg = fileList(j.images ?? [], limits.maxItems).some(raw => fileObject(raw).mimeType === 'image/jpeg');
+  if (expectedJpeg !== undefined && usesJpeg !== expectedJpeg) return fileError('モデルの画像形式が一致しません。');
   return inspectStaticMeshDocument(j, bin, limits, png, jpeg, usesJpeg, undefined, restored).then(doc => ({ bytes, ...doc, ...(usesJpeg ? { jpeg: true as const } : {}) }));
 }
 async function inspectGlb(input: Uint8Array, limits: FileValidationLimits, decodePng?: PngDecoder, decodeJpeg?: JpegDecoder, jpeg = false, signal?: AbortSignal, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {

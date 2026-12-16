@@ -4,8 +4,24 @@ import { checkFileLimits, fileError, fileLimitError, type FileValidationLimits }
 
 export interface DecodedPng { readonly width: number; readonly height: number; close(): void }
 export type PngDecoder = ((bytes: Uint8Array, signal?: AbortSignal) => Promise<DecodedPng>) & { readonly rasterResources?: RasterResources };
+// Only the exact private array read from this immutable range may borrow its texture
+// slices. No association survives the inspection, even if a decoder retains a view.
+const restoreSources = new WeakMap<ArrayBuffer, Blob>();
+export async function inspectRestoreSource<T>(file: Blob, length: number, limits: FileValidationLimits,
+  inspect: (bytes: Uint8Array<ArrayBuffer>) => Promise<T>): Promise<T> {
+  const source = Blob.prototype.slice.call(file);
+  if (!length || source.size !== length || source.size > limits.maxFileBytes) return fileError('復元する本体の大きさが不正です。');
+  const buffer = await source.arrayBuffer();
+  if (buffer.byteLength !== length) return fileError('復元する本体の大きさが一致しません。');
+  restoreSources.set(buffer, source);
+  try { return await inspect(new Uint8Array(buffer)); }
+  finally { restoreSources.delete(buffer); }
+}
+
 /** Blob snapshots just this view, including for embedded images with a non-zero offset. */
 export function rasterBlob(bytes: Uint8Array, type: 'image/png' | 'image/jpeg') {
+  const source = bytes.buffer instanceof ArrayBuffer && restoreSources.get(bytes.buffer);
+  if (source) return source.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength, type);
   const view = bytes.buffer instanceof ArrayBuffer ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
   return new Blob([view], { type });
 }

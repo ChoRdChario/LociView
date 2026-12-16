@@ -78,6 +78,7 @@ export const drawPhases = [
   ['upload_returned', '画像転送の呼び出しから復帰'], ['mipmap_requested', '縮小画像の生成を要求'],
   ['mipmap_returned', '縮小画像の生成呼び出しから復帰'],
   ['graphics_exception', 'GPUへの画像転送処理で例外を検出'],
+  ['bitmap_rejected', '画像の展開に失敗'],
 ];
 
 export function diagnosticReport(report, { stages, reasons, titles, checkpoints, asset, freshNavigation, startError, lastRestore, lastDraw }) {
@@ -85,7 +86,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
   const known = (map, code, fallback = '') => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : fallback;
   if (startError && !report) return ['LociView · Safari', '検証を開始できません',
     known(reasons, startError, reasons.error), '観測：実行を開始できませんでした。'].join('\n');
-  const revision = /^[^ ]+ · (検証(?:[1-9]|1[01]))$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
+  const revision = /^[^ ]+ · (検証(?:[1-9]|1[012]))$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
   const build = revision ? (report.build.startsWith(asset + ' · ') ? asset + ' · ' : '') + revision : '版番号なし';
   const width = /^(\d{2,4}) × \d{2,4}$/.exec(typeof report.size === 'string' ? report.size : '');
   const layout = width ? Number(width[1]) < 680 ? '狭い画面' : '広い画面' : '画面幅未記録';

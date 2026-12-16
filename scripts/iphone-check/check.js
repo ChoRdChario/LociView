@@ -1,10 +1,10 @@
-import { clearCheck, isolate, probe, withOwner } from './storage.js?v=11';
-import { exercise, cancelExercise } from './exercise.js?v=11';
-import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=11';
-import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=11';
+import { clearCheck, isolate, probe, withOwner } from './storage.js?v=12';
+import { exercise, cancelExercise } from './exercise.js?v=12';
+import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=12';
+import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=12';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証11';
+const revision = '検証12';
 document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
@@ -212,7 +212,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[01]))$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[012]))$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -297,10 +297,11 @@ function observeDrawing(stage, failed) {
         let result;
         try { result = Reflect.apply(original, this, args); }
         catch (error) {
+          if (key === 'createImageBitmap') note(10);
           if (owner === gl) { note(9); failed(); }
           throw error;
         }
-        if (key === 'createImageBitmap') result.then(() => note(after), () => {});
+        if (key === 'createImageBitmap') result.then(() => note(after), () => note(10));
         else note(after);
         return result;
       }

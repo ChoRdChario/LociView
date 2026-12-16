@@ -5,6 +5,7 @@ import {createRasterDecoders} from '../src/projectFiles/rasterDecoders';
 import {inspectProjectMedia,prepareProjectMedia,mediaDisplayDimensions} from '../src/projectFiles/media';
 import {heicStructure} from '../src/projectFiles/heic';
 import {photoFixtures} from './helpers/photoFixtures';
+import {inspectValidationJpeg} from '../src/projectFiles/jpeg';
 import {jpegBytes} from './helpers/jpegFixtures';
 import {createMediaPreviewResources} from '../src/ui/projectScene/mediaPreviewResources';
 
@@ -14,6 +15,57 @@ const shape=heicStructure(heic,limits),gate=<T=void>()=>{let resolve!:(value:T)=
 afterEach(()=>vi.unstubAllGlobals());
 
 describe('existing still-image validation shares workspace resources (native codecs injected)',()=>{
+  it('closes native texture checks before admitting the next image, including late abort and wrong dimensions', async () => {
+    const bytes = jpegBytes('rgb-progressive');
+    const raster = createRasterResources({cpuBytes: 8 * 4 * 4 + bytes.length * 2, gpuBytes:0});
+    const decoder = createRasterDecoders(limits, raster).jpeg;
+    const started = gate(), finish = gate(), controller = new AbortController();
+    let live = 0, high = 0;
+    const close = vi.fn(() => { live--; });
+    const native = vi.fn(async () => {
+      high = Math.max(high, ++live);
+      if (native.mock.calls.length === 1) { started.resolve(); await finish.promise; }
+      return { width:8, height:4, close };
+    });
+    vi.stubGlobal('createImageBitmap', native);
+    const aborted = decoder(bytes, 'glb-texture', controller.signal);
+    await started.promise;
+    controller.abort();
+    expect(raster.snapshot().cpuBytes).toBeGreaterThan(0);
+    const next = Promise.all([decoder(bytes,'glb-texture'),decoder(bytes,'glb-texture')]);
+    finish.resolve();
+    await expect(aborted).rejects.toMatchObject({name:'AbortError'});
+    const images = await next;
+    expect(high).toBe(1);
+    expect(live).toBe(0);
+    expect(raster.snapshot().cpuBytes).toBe(0);
+    images.forEach(image => image.close());
+    expect(close).toHaveBeenCalledTimes(3);
+    const badClose = vi.fn();
+    native.mockResolvedValueOnce({width:0,height:0,close:badClose});
+    await expect(inspectValidationJpeg(bytes,limits,'glb-texture',decoder)).rejects.toThrow('JPEGの画像を表示できません');
+    expect(badClose).toHaveBeenCalledOnce();
+    expect(raster.snapshot().cpuBytes).toBe(0);
+    await raster.dispose();
+  });
+  it('returns control after closing a large texture without admitting the next image in the same turn', async () => {
+    const raster = createRasterResources({cpuBytes: 40 * 1024 * 1024, gpuBytes:0});
+    const decoder = createRasterDecoders(limits, raster).png;
+    const header = Uint8Array.of(137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,8,0,0,0,8,0);
+    const order: string[] = [];
+    const native = vi.fn(async () => {
+      order.push('start');
+      return { width:2048, height:2048, close() {
+        order.push('close');
+        setTimeout(() => order.push('turn'), 0);
+      } };
+    });
+    vi.stubGlobal('createImageBitmap', native);
+    await Promise.all([decoder(header), decoder(header)]);
+    expect(order).toEqual(['start','close','turn','start','close','turn']);
+    expect(raster.snapshot().leases).toBe(0);
+    await raster.dispose();
+  });
   it('removes a queued photo-return texture before it can take the decoder from the next photo', async () => {
     const raster = createRasterResources({ cpuBytes: 20000000, gpuBytes: 0 });
     const decoder = createRasterDecoders(limits, raster).jpeg;
