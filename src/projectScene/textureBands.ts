@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 import { rasterBytes, type RasterResources } from '../viewer/rasterResources';
+import type { layoutPages } from './texturePages';
+
+type Layout = NonNullable<ReturnType<typeof layoutPages>>;
 
 const failure = () => Error('画像を転送できません。3D表示を再試行してください。');
 const options: ImageBitmapOptions = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
@@ -72,28 +75,66 @@ async function drain(gl: WebGL2RenderingContext, current: () => boolean) {
   } finally { gl.deleteSync(sync); }
 }
 
+// Intersect the padded virtual rectangles with one strip at a time. Copy
+// wrapped edges from the opposite end of the same image, never from another
+// atlas entry. All cuts lie on native mip boundaries.
+function pageCopies(layout: Layout, width: number, height: number, rows: number) {
+  const strips = new Map<number, number[][]>();
+  const { side, border } = layout;
+  for (const page of layout.pages) {
+    for (let j = 0; j < side;) {
+      const y = (page.top - border + j + height) % height;
+      const start = Math.floor(y/rows)*rows;
+      const h = Math.min(side-j, height-y, start+rows-y);
+      let copies = strips.get(start);
+      if (!copies) { copies = []; strips.set(start, copies); }
+      for (let i = 0; i < side;) {
+        const x = (page.left - border + i + width) % width;
+        const w = Math.min(side-i, width-x);
+        const l = page.level;
+        copies.push([l, page.x + (i >> l), page.y + (j >> l), x >> l, (y-start) >> l, w >> l, h >> l]);
+        i += w;
+      }
+      j += h;
+    }
+  }
+  for (const strip of strips.values()) strip.sort((a,b) => a[0]! - b[0]!);
+  return strips;
+}
+
 export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterResources,
-  texture: THREE.Texture, bitmap: ImageBitmap, level: number, current: () => boolean, opaque = false) {
+  texture: THREE.Texture, bitmap: ImageBitmap, level: number, current: () => boolean, opaque = false, layout?: Layout) {
   const { width, height } = bitmap, factor = 2 ** level;
-  const w = width / factor, h = height / factor;
+  const w = layout?.width ?? width / factor, h = layout?.height ?? height / factor;
   const rows = Math.min(height, Math.floor(bandBytes / (width * 4 * factor)) * factor);
   if (!rows || !current() || gl.isContextLost()) throw failure();
   const mip = texture.generateMipmaps;
   const format = texture.colorSpace === THREE.SRGBColorSpace ? gl.SRGB8_ALPHA8 : gl.RGBA8;
-  const size = rasterBytes(w, h, mip);
+  const size = rasterBytes(w, h, mip) + (layout?.table.byteLength ?? 0);
   const scratch = level ? rasterBytes(width, rows, true) : 0;
   const lease = resources.reserve({ cpuBytes: rasterBytes(width, rows) * (opaque ? 2 : 1), gpuBytes: size + scratch }, 'モデル画像の分割転送');
   const target = gl.createTexture();
+  const table = layout ? gl.createTexture() : null;
   const temp = level ? gl.createTexture() : null;
   const read = level ? gl.createFramebuffer() : null;
   let complete = false;
   let canvas: HTMLCanvasElement | undefined;
-  const release = () => { gl.deleteTexture(target); lease.release(); };
+  const release = () => { gl.deleteTexture(target); gl.deleteTexture(table); lease.release(); };
   try {
-    if (!target || (level && (!temp || !read))) throw failure();
+    if (!target || (level && (!temp || !read)) || (layout && !table)) throw failure();
+    const strips = layout && pageCopies(layout, width, height, rows);
     bound(gl, () => {
+      if (layout) {
+        gl.bindTexture(gl.TEXTURE_2D, table);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, layout.cols, layout.rows);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, layout.cols, layout.rows, gl.RGBA, gl.FLOAT, layout.table);
+      }
       gl.bindTexture(gl.TEXTURE_2D, target);
-      gl.texStorage2D(gl.TEXTURE_2D, mip ? 1 + Math.floor(Math.log2(Math.max(w, h))) : 1, format, w, h);
+      const levels = layout ? level + 1 : mip ? 1 + Math.floor(Math.log2(Math.max(w, h))) : 1;
+      gl.texStorage2D(gl.TEXTURE_2D, levels, format, w, h);
+      if (layout) gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, level);
       sampler(gl, texture);
       if (temp) {
         gl.bindTexture(gl.TEXTURE_2D, temp);
@@ -113,6 +154,8 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
     const context = canvas?.getContext('2d', { alpha: false, willReadFrequently: true });
     for (let y = 0, batch = 0; y < height; y += rows) {
       if (!current()) throw failure();
+      const copies = strips?.get(y);
+      if (strips && !copies) continue;
       const count = Math.min(rows, height - y);
       if (context) context.drawImage(bitmap, 0, y, width, count, 0, 0, width, count);
       const band = context ? context.getImageData(0, 0, width, count)
@@ -128,16 +171,34 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
             gl.generateMipmap(gl.TEXTURE_2D);
             gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
             gl.bindTexture(gl.TEXTURE_2D, target);
-            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, y / factor, 0, 0, w, count / factor);
+            if (!copies) gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, y / factor, 0, 0, w, count / factor);
+            else {
+              let attached = -1;
+              for (const copy of copies) {
+                const l = copy[0]!;
+                if (attached !== l) {
+                  gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, temp, l);
+                  attached = l;
+                }
+                gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, copy[1]!,copy[2]!,copy[3]!,copy[4]!,copy[5]!,copy[6]!);
+              }
+            }
           }
-          if (mip && y + count === height) gl.generateMipmap(gl.TEXTURE_2D);
+          if (!layout && mip && y + count === height) gl.generateMipmap(gl.TEXTURE_2D);
         });
       } finally { if ('close' in band) band.close(); }
-      if (++batch === 4 || y + count === height) { await drain(gl, current); batch = 0; }
+      if (++batch === 4 || (!layout && y + count === height)) { await drain(gl, current); batch = 0; }
+    }
+    if (layout) {
+      bound(gl, () => {
+        gl.bindTexture(gl.TEXTURE_2D, target);
+        gl.generateMipmap(gl.TEXTURE_2D);
+      });
+      await drain(gl,current);
     }
     lease.retain({ cpuBytes: 0, gpuBytes: size });
     complete = true;
-    return { target, release };
+    return { target, table, release };
   } finally {
     if (canvas) canvas.width = canvas.height = 1;
     gl.deleteTexture(temp); gl.deleteFramebuffer(read);

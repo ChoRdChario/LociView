@@ -9,15 +9,17 @@ import {validationMetadataLimits} from '../../src/projectFiles/validation';
 import {smallPng,texturedTriangleGlb} from './fixtures';
 
 
-test('A single large PNG streams in bounded bands and releases the close-up on zoom out', async ({ page }) => {
+for (const size of [2048,4096]) test(size === 2048
+  ? 'A single large PNG streams in bounded bands and releases the close-up on zoom out'
+  : 'A 4K PNG uses visible pages without a full GPU image and releases the table on zoom out', async ({ page }) => {
   const server = await ownedServer('desktop-dist');
   const errors: string[] = [];
   page.on('pageerror', e => errors.push(e.message));
   try {
     await page.goto(server.url);
-    const png = await page.evaluate(() => {
+    const png = await page.evaluate(size => {
       const gl = WebGL2RenderingContext.prototype;
-      const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, retired: 0 };
+      const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, pages: 0, retired: 0 };
       const upload = gl.texSubImage2D, allocate = gl.texStorage2D, free = gl.deleteTexture;
       const large = new Set<WebGLTexture>();
       gl.texSubImage2D = function (this: WebGL2RenderingContext, ...args: any[]) {
@@ -29,8 +31,12 @@ test('A single large PNG streams in bounded bands and releases the close-up on z
         return Reflect.apply(upload, this, args);
       };
       gl.texStorage2D = function (target, levels, format, width, height) {
-        if (width === 2048 && height === width && levels === 12) {
+        if (width === size && height === width && levels === Math.log2(size)+1) {
           state.full++;
+          large.add(this.getParameter(this.TEXTURE_BINDING_2D));
+        }
+        if (width === 32 && height === 32 && format === this.RGBA32F) {
+          state.pages++;
           large.add(this.getParameter(this.TEXTURE_BINDING_2D));
         }
         return allocate.call(this, target, levels, format, width, height);
@@ -40,12 +46,12 @@ test('A single large PNG streams in bounded bands and releases the close-up on z
         return free.call(this, texture);
       };
       const image = document.createElement('canvas');
-      image.width = image.height = 2048;
+      image.width = image.height = size;
       const ctx = image.getContext('2d')!;
-      ctx.fillStyle = '#187ba5'; ctx.fillRect(0, 0, 2048, 2048);
-      ctx.fillStyle = '#feb721'; ctx.fillRect(0, 1001, 2048, 46);
+      ctx.fillStyle = '#187ba5'; ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = '#feb721'; ctx.fillRect(0, size/2-23, size, 46);
       return image.toDataURL().split(',')[1]!;
-    });
+    },size);
     await chooseHomeFiles(page, { name:'帯.glb', mimeType:'model/gltf-binary', buffer:texturedTriangleGlb(Buffer.from(png,'base64')) });
     await page.getByLabel('プロジェクト名',{exact:true}).fill('画像の細部');
     await page.getByRole('button',{name:'プロジェクトを作成',exact:true}).click();
@@ -57,13 +63,18 @@ test('A single large PNG streams in bounded bands and releases the close-up on z
     const before = await canvas.screenshot();
     await canvas.hover();
     await page.mouse.wheel(0,-2000);
-    await expect.poll(() => page.evaluate(() => (window as any).uploads.full)).toBeGreaterThan(0);
+    await expect.poll(() => page.evaluate(size => size === 2048 ? (window as any).uploads.full : (window as any).uploads.pages,size)).toBeGreaterThan(0);
     await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
     expect(await canvas.screenshot()).not.toEqual(before);
     await page.mouse.wheel(0,2400);
     await expect.poll(() => page.evaluate(() => (window as any).uploads.retired)).toBeGreaterThan(0);
     await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
     await expect(canvas).toHaveAttribute('aria-busy','false');
+    if (size === 4096) {
+      const { full, pages, retired } = await page.evaluate(() => (window as any).uploads);
+      expect(full).toBe(0);
+      expect(retired).toBe(pages);
+    }
     expect(await page.evaluate(() => (window as any).uploads.max)).toBeLessThanOrEqual(4*1024*1024);
     expect(errors).toEqual([]);
   } finally { await server.stop(); }

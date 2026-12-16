@@ -625,7 +625,7 @@ describe('disconnected Scene domain (pure portions of SCN-DOM-01–09, not devic
       } else if (['compositionPolicy','targetBudget','smoothMaterial','smoothComposite'].some(name=>normalizedPath===`src/viewer/${name}.ts`)) {
         const byFile:Record<string,readonly string[]>={
           compositionPolicy:['../../docs/specs/profiles/desktop-smooth-mrt-1.policy.json?raw','../../docs/specs/profiles/desktop-smooth-mrt-1.goldens.json?raw'],
-          targetBudget:['./compositionPolicy'],smoothMaterial:['three','./hardChroma','./compositionPolicy'],
+          targetBudget:['./compositionPolicy'],smoothMaterial:['three','./hardChroma','./compositionPolicy','./virtualMap'],
           smoothComposite:['three','./gsRender','./compositionPolicy','./smoothMaterial','./hardChroma','./targetBudget']};
         const name=normalizedPath.split('/').at(-1)!.replace('.ts','');
         const imports=[...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)(['"])([^'"]+)\1/g)].map(m=>m[2]);

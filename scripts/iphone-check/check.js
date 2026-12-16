@@ -4,7 +4,7 @@ import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases }
 import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=__CHECK_VERSION__';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証13';
+const revision = '検証14';
 const stamp = '__CHECK_VERSION__';
 const checkPath = location.pathname + '?v=' + stamp;
 document.getElementById('check-loading').hidden = true;
@@ -215,7 +215,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[0123]))$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[01234]))$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -304,7 +304,10 @@ function observeDrawing(stage, failed) {
           if (owner === gl) { note(9); failed(); }
           throw error;
         }
-        if (key === 'createImageBitmap') result.then(() => note(after), () => note(10));
+        if (key === 'getError') {
+          // Observe only the application's own reads. Never consume an error.
+          if (result) note(result === this.OUT_OF_MEMORY ? 13 : result === this.CONTEXT_LOST_WEBGL ? 14 : 15);
+        } else if (key === 'createImageBitmap') result.then(() => note(after), () => note(10));
         else note(after);
         return result;
       }
@@ -316,11 +319,15 @@ function observeDrawing(stage, failed) {
   watch(window.ImageBitmap?.prototype, 'close', null, 2);
   const gl = window.WebGL2RenderingContext?.prototype;
   watch(gl, 'texStorage2D', 3, 4, args => args[1] > 1);
+  watch(gl, 'texSubImage2D', 11, 12, args => args.length === 9 && args[6] === gl.RGBA && args[7] === gl.FLOAT &&
+    args[8] instanceof Float32Array && args[8].length === args[4] * args[5] * 4);
+  watch(gl, 'getError', null, null);
   watch(gl, 'texSubImage2D', 5, 6, args => (typeof ImageBitmap === 'function' && args.at(-1) instanceof ImageBitmap) || args.at(-1) instanceof ImageData);
   watch(gl, 'generateMipmap', 7, 8);
   return () => {
     active = false;
-    for (const restore of undo) try { restore(); } catch { /* Isolated document. */ }
+    // Unwind stacked observers of the same WebGL method in reverse order.
+    for (const restore of undo.reverse()) try { restore(); } catch { /* Isolated document. */ }
   };
 }
 

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { applyVirtualMap } from './virtualMap';
 
 export interface HardChroma { readonly keyColorSrgb: readonly number[]; readonly tolerance: number }
 const settings = new WeakMap<THREE.Material, HardChroma>();
@@ -43,6 +44,7 @@ export function hardChromaCoverageMaterial(material: THREE.Material) {
   const mask = binaryMask(material);
   if (mask && (material instanceof THREE.MeshStandardMaterial || material instanceof THREE.MeshBasicMaterial || material instanceof THREE.MeshPhongMaterial)) {
     const clone = material.clone(); patchBinaryMask(clone, mask, true);
+    applyVirtualMap(clone);
     clone.blending = THREE.NoBlending; clone.depthTest = false; clone.depthWrite = false;
     return clone;
   }
@@ -50,6 +52,7 @@ export function hardChromaCoverageMaterial(material: THREE.Material) {
   if (!setting || !(material instanceof THREE.MeshStandardMaterial || material instanceof THREE.MeshBasicMaterial || material instanceof THREE.MeshPhongMaterial))
     throw Error('この面の色の透過を確認できません。');
   const clone = material.clone(); patchHardChroma(clone, setting, true);
+  applyVirtualMap(clone);
   clone.blending = THREE.NoBlending; clone.depthTest = false; clone.depthWrite = false;
   return clone;
 }

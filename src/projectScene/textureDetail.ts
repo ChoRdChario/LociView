@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { rasterBytes, type RasterResources } from '../viewer/rasterResources';
 import { keepMipTail, previewLevel, uploadBands } from './textureBands';
+import { emptyDemand, layoutPages, pageSize, visiblePages } from './texturePages';
+import { registerPages } from '../viewer/virtualMap';
 
 interface Resident {
   readonly image: Blob;
@@ -8,6 +10,13 @@ interface Resident {
   readonly height: number;
   readonly coarse: number;
   readonly texture: THREE.ExternalTexture;
+  readonly pages?: {
+    bind: ReturnType<typeof registerPages>['bind'];
+    demand: Uint8Array;
+    area: number;
+    denseLevel?: number;
+    retire(): void;
+  };
   level: number;
   release(): void;
 }
@@ -55,12 +64,16 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
     if (Math.max(width, height) > renderer.capabilities.maxTextureSize)
       throw Error('この端末ではモデルの原寸テクスチャを表示できません。原本と記録は保持しています。');
     const fields = new Map<THREE.Texture, Array<(next: THREE.ExternalTexture) => void>>();
+    let staticMaps = true;
     const aliases = new Map<string, THREE.ExternalTexture>();
     root.traverse(node => {
       if (!(node instanceof THREE.Mesh)) return;
       for (const slot of Array.isArray(node.material) ? node.material : [node.material]) {
         for (const [key, t] of Object.entries(slot)) {
           if (!(t instanceof THREE.Texture) || !textures.has(t)) continue;
+          if (key !== 'map' || Array.isArray(node.material) || node instanceof THREE.InstancedMesh ||
+              node instanceof THREE.SkinnedMesh || !node.geometry.getAttribute('uv') || node.morphTargetInfluences)
+            staticMaps = false;
           if (!fields.has(t)) fields.set(t, []);
           fields.get(t)!.push(next => { slot[key] = next; });
         }
@@ -80,7 +93,13 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
       // share this exact object, so a completed level swaps in atomically.
       const texture = new THREE.ExternalTexture(gpu.target);
       THREE.Texture.prototype.copy.call(texture, original);
-      const item = { image, width, height, texture, level: coarse, coarse, release: gpu.release };
+      const paged = staticMaps && coarse >= 2 && width % pageSize === 0 && height % pageSize === 0 &&
+        texture.matrix.equals(identity) && texture.minFilter === THREE.LinearMipmapLinearFilter &&
+        texture.magFilter === THREE.LinearFilter && texture.wrapS === THREE.RepeatWrapping &&
+        texture.wrapT === THREE.RepeatWrapping;
+      const pages = paged ? { bind: registerPages(texture,width,height,pageSize,2**coarse).bind,
+        demand: emptyDemand({width,height,coarse}), area: 0, retire() {} } : undefined;
+      const item: Resident = { image, width, height, texture, level: coarse, coarse, release: gpu.release, pages };
       entries.set(texture, item);
       const remove = () => {
         texture.removeEventListener('dispose', remove);
@@ -91,6 +110,7 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
         ready = false;
         if (!closed) redraw();
         texture.sourceTexture = null;
+        pages?.retire();
         item.release();
       };
       texture.addEventListener('dispose', remove);
@@ -106,7 +126,11 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
   async function demand(models: THREE.Object3D, camera: THREE.Camera, current: () => boolean) {
     const groups = new Map<Resident, THREE.Scene>();
     const levels = new Map<Resident, number>();
-    for (const item of entries.values()) levels.set(item, item.coarse);
+    const plans = new Map<Resident, Uint8Array>();
+    for (const item of entries.values()) {
+      if (item.pages) plans.set(item,emptyDemand(item));
+      else levels.set(item, item.coarse);
+    }
     models.traverseVisible(node => {
       if (!(node instanceof THREE.Mesh)) return;
       for (const slot of Array.isArray(node.material) ? node.material : [node.material]) {
@@ -115,6 +139,11 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
           if (!(value instanceof THREE.Texture)) continue;
           const item = entries.get(value);
           if (!item?.coarse) continue;
+          const plan = plans.get(item);
+          if (plan) {
+            visiblePages(item,plan,node,camera,gl.drawingBufferWidth,gl.drawingBufferHeight);
+            continue;
+          }
           if (field !== 'map' || Array.isArray(node.material) || node instanceof THREE.InstancedMesh || node instanceof THREE.SkinnedMesh ||
               !node.geometry.getAttribute('uv') || !value.matrix.equals(identity)) {
             levels.set(item, 0);
@@ -152,10 +181,10 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
       const issued = performance.now();
       for (const [q, [item, level]] of queries) {
         while (!gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) {
-          if (!current() || gl.isContextLost()) return levels;
+          if (!current() || gl.isContextLost()) return {levels,plans};
           if (performance.now() - issued > 2000) {
             for (const entry of levels.keys()) levels.set(entry, 0);
-            return levels;
+            return {levels,plans};
           }
           await new Promise(resolve => setTimeout(resolve, 8));
         }
@@ -164,20 +193,47 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
         else if (result !== false && result !== 0) levels.set(item, 0);
       }
       if (gl.getError() !== gl.NO_ERROR) for (const item of levels.keys()) levels.set(item, 0);
-      return levels;
+      return {levels,plans};
     } finally { for (const q of queries.keys()) gl.deleteQuery(q); }
   }
   const identity = new THREE.Matrix3();
 
   async function refresh(models: THREE.Object3D, camera: THREE.Camera, version: number) {
     const current = () => !closed && revision === version;
-    const levels = await demand(models, camera, current);
+    const {levels, plans} = await demand(models, camera, current);
+    const layouts = new Map<Resident,NonNullable<ReturnType<typeof layoutPages>>>();
+    for (const [item,plan] of plans) {
+      const pages = item.pages!;
+      if (plan.every((value,i) => value === pages.demand[i])) continue;
+      const layout = layoutPages(item,plan,renderer.capabilities.maxTextureSize);
+      if (!layout) {
+        if (!current()) return;
+        pages.retire();
+        pages.demand = plan;
+        redraw(true);
+      } else if (layout.height > renderer.capabilities.maxTextureSize ||
+          layout.width*layout.height >= item.width*item.height / 4**layout.pages[0]!.level) {
+        // Dense UV use can make padding more expensive than a native mip.
+        // Keep the overview and bind that mip directly until demand narrows.
+        const finest = layout.pages[0]!.level;
+        if (pages.denseLevel !== finest) levels.set(item,finest);
+      } else {
+        layouts.set(item,layout);
+        levels.set(item,item.coarse);
+      }
+    }
     // Retire oversized levels before asking for more storage.
-    for (const [item, level] of [...levels].sort(([a,x],[b,y]) => (y-b.level)-(x-a.level))) {
+    const growth = (item: Resident, level: number) => {
+      const layout = layouts.get(item);
+      if (item.pages) return (layout ? layout.width*layout.height : item.width*item.height/4**level) - item.pages.area;
+      return item.width*item.height*(4**(-level)-4**(-item.level));
+    };
+    for (const [item, level] of [...levels].sort(([a,x],[b,y]) => growth(a,x)-growth(b,y))) {
       if (!current()) return;
       const live = () => current() && entries.has(item.texture);
-      if (level === item.level || !live()) continue;
-      const adopt = (gpu: Awaited<ReturnType<typeof uploadBands>>) => {
+      const layout = layouts.get(item);
+      if ((!layout && level === item.level) || !live()) continue;
+      const adopt = (gpu: {target: WebGLTexture; release(): void}) => {
         if (!live()) { gpu.release(); return; }
         item.texture.sourceTexture = gpu.target;
         item.release();
@@ -200,8 +256,28 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
           try {
             if (!valid()) return;
             if (bitmap.width !== item.width || bitmap.height !== item.height) throw Error('保存した画像の寸法が一致しません。');
-            const gpu = await uploadBands(gl, resources, item.texture, bitmap, level, valid, item.image.type === 'image/jpeg');
+            const gpu = await uploadBands(gl, resources, item.texture, bitmap, level, valid, item.image.type === 'image/jpeg', layout);
             if (!valid()) { gpu.release(); return; }
+            if (item.pages) {
+              const pages = item.pages;
+              const atlas = new THREE.ExternalTexture(gpu.target);
+              const table = gpu.table ? new THREE.ExternalTexture(gpu.table) : undefined;
+              pages.retire();
+              pages.demand = plans.get(item)!;
+              pages.area = layout ? layout.width*layout.height : item.width*item.height/4**level;
+              pages.denseLevel = layout ? undefined : level;
+              pages.bind(atlas,table);
+              pages.retire = () => {
+                pages.bind();
+                pages.area = 0;
+                pages.denseLevel = undefined;
+                atlas.dispose(); table?.dispose();
+                gpu.release();
+                pages.retire = () => {};
+              };
+              redraw(true);
+              return;
+            }
             adopt(gpu);
           } finally { bitmap.close(); }
         } finally { lease.release(); }

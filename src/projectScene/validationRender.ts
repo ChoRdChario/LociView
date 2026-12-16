@@ -18,6 +18,7 @@ import type { MeshMaterialSource } from '../domain/meshMaterialSource';
 import { validationMaterialSlots, validationMaterialIssue,validationMaterialCoverage,smoothMaterialDisplayNotice, type ValidationMaterialEffects } from './validationMaterials';
 import { patchBinaryMask, type CoverageMaterial } from '../viewer/hardChroma';
 import {patchSmoothCoverage} from '../viewer/smoothMaterial';
+import { applyVirtualMap } from '../viewer/virtualMap';
 import { decodeOccurrenceGlb, type DecodedOccurrenceSlot } from '../projectFiles/glbOccurrences';
 import { materialForDisplay } from '../domain/materialIntent';
 import { readOwnedGlbProof } from '../viewer/compat180/proof';
@@ -580,6 +581,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
               else if(slot.source.coverage.kind==='mask')patchBinaryMask(result as CoverageMaterial,{opacity:1,cutoff:.5,sourceMask:{opacity:m.opacity,cutoff:slot.source.coverage.alphaCutoff}});
               else {result.opacity=1;result.alphaTest=0;result.transparent=false;result.depthWrite=true;}
             }
+            applyVirtualMap(result);
             return result;
           };
           assignments.set(node,Array.isArray(originalMaterials) ? originalMaterials.map(clone) : clone(originalMaterials));

@@ -575,6 +575,7 @@ export const projectSceneApplicationImports:Readonly<Record<string,readonly stri
     "../viewer/loaders",
     "../viewer/pointSurface",
     "../viewer/smoothMaterial",
+    "../viewer/virtualMap",
     "./modelTypes",
     "./validationMaterials",
     "./viewportModel",
@@ -645,8 +646,9 @@ export const projectSceneApplicationImports:Readonly<Record<string,readonly stri
     "./displayCells",
     "./displaySupport"
   ],
-  "src/projectScene/textureBands.ts": ["three", "../viewer/rasterResources"],
-  "src/projectScene/textureDetail.ts": ["three", "../viewer/rasterResources", "./textureBands"],
+  "src/projectScene/texturePages.ts": ["three"],
+  "src/projectScene/textureBands.ts": ["three", "../viewer/rasterResources", "./texturePages"],
+  "src/projectScene/textureDetail.ts": ["three", "../viewer/rasterResources", "./textureBands", "./texturePages", "../viewer/virtualMap"],
   "src/projectScene/viewport.ts": [
     "./textureDetail",
     "../viewer/rasterResources",

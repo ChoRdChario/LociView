@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { applyVirtualMap } from './virtualMap';
 import {hasBinaryCoverage,type CoverageMaterial,type BinaryMask} from './hardChroma';
 import {compositionOutputShader} from './compositionPolicy';
 
@@ -29,7 +30,7 @@ export function smoothAccumulationMaterial(source:CoverageMaterial):CoverageMate
   const plan=smoothCoverage(source);if(!plan)throw Error('透過する面を確認してください。');const result=source.clone();patchSmoothCoverage(result,plan);
   const coverageHook=result.onBeforeCompile,key=result.customProgramCacheKey();
   result.onBeforeCompile=(shader,renderer)=>{coverageHook(shader,renderer);shader.fragmentShader=mrtShader(shader.fragmentShader,false);};
-  result.customProgramCacheKey=()=>`${key}:mrt-1`;configureAccumulation(result);return result;
+  result.customProgramCacheKey=()=>`${key}:mrt-1`;configureAccumulation(result);applyVirtualMap(result);return result;
 }
 export function configureAccumulation(material:THREE.Material):void{
   material.transparent=true;material.depthWrite=false;material.depthTest=true;material.toneMapped=false;material.blending=THREE.CustomBlending;
