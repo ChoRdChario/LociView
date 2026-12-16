@@ -10,7 +10,7 @@ export const details = {
   photo: ['ピンを選択', '添付を開く操作', '画像が読み込み済み', '画像デコード完了'],
   return: ['3Dへ戻る操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '同じピンを確認', 'WebGLコンテキスト消失通知'],
   save: ['記録の本文を確認', 'テスト編集を入力', '保存中の表示', '保存済みと本文一致'],
-  camera: ['3Dを選ぶ操作', '既に3Dを選択済み', 'カメラ切替を操作', 'カメラ切替後の表示'],
+  camera: ['3Dを選ぶ操作', '既に3Dを選択済み', 'カメラ切替を操作', 'カメラ切替後の表示', 'WebGLコンテキスト消失通知'],
   reload: [],
   reopen: ['アプリの読み込み完了', 'プロジェクト画面を確認'],
   check3d: ['3Dを選ぶ操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '操作できるピン', 'WebGLコンテキスト消失通知'],
@@ -68,12 +68,22 @@ export const restorePhases = [
 ];
 const duration = ms => Number.isFinite(ms) && ms >= 0 && ms < 86_400_000 ? (ms / 1000).toFixed(2) + ' 秒' : null;
 
-export function diagnosticReport(report, { stages, reasons, titles, checkpoints, asset, freshNavigation, startError, lastRestore }) {
+// Append only. Native calls returning are not GPU completion fences.
+export const drawPhases = [
+  ['bitmap_requested', '画像の展開を開始'], ['bitmap_ready', '画像の展開が完了'],
+  ['bitmap_closed', '展開した画像を解放'], ['storage_requested', 'GPUの画像領域を要求'],
+  ['storage_returned', 'GPUの領域確保呼び出しから復帰'], ['upload_requested', 'GPUへの画像転送を要求'],
+  ['upload_returned', '画像転送の呼び出しから復帰'], ['mipmap_requested', '縮小画像の生成を要求'],
+  ['mipmap_returned', '縮小画像の生成呼び出しから復帰'],
+  ['graphics_exception', 'GPUへの画像転送処理で例外を検出'],
+];
+
+export function diagnosticReport(report, { stages, reasons, titles, checkpoints, asset, freshNavigation, startError, lastRestore, lastDraw }) {
   // Never serialize a stored object or copy DOM output. Build from finite static labels and validated scalars.
   const known = (map, code, fallback = '') => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : fallback;
   if (startError && !report) return ['LociView · Safari', '検証を開始できません',
     known(reasons, startError, reasons.error), '観測：実行を開始できませんでした。'].join('\n');
-  const revision = /^[^ ]+ · (検証[1-9])$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
+  const revision = /^[^ ]+ · (検証(?:[1-9]|10))$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
   const build = revision ? (report.build.startsWith(asset + ' · ') ? asset + ' · ' : '') + revision : '版番号なし';
   const width = /^(\d{2,4}) × \d{2,4}$/.exec(typeof report.size === 'string' ? report.size : '');
   const layout = width ? Number(width[1]) < 680 ? '狭い画面' : '広い画面' : '画面幅未記録';
@@ -106,6 +116,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
       + (observed.length ? ' ｜観測：' + observed.join('、') : ''));
   }
   if (phase && report.current === 'restore' && lastRestore) lines.push('復元中に最後に観測した処理：' + lastRestore);
+  if (phase && lastDraw) lines.push('3D準備中に最後に観測した処理：' + lastDraw);
   const events = list(lifecycle, report.life);
   if (events.length) lines.push('ページの観測：' + events.join('、'));
   if (report.dirty === true) lines.push('検証用コピー：後片付けの完了は未確認。');

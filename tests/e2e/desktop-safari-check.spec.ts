@@ -129,7 +129,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証9');
+    expect(log.build.checker).toBe('検証10');
     expect(log.rows.filter(row => log.encoding.events[row[2]] === 'lifecycle' &&
       log.encoding.lifecycle[row[4] as number] === 'app_storage_verified').map(row => row[0])).toEqual([0, 1]);
     expect(log.rows.at(-1)![0]).toBe(2);
@@ -503,6 +503,27 @@ test('An interrupted backup shows the last observed restore phase without trusti
   expect(report).toContain('バックアップの復元  未完了');
   expect(report).not.toMatch(/private-entry|sensitive-name/);
   expect(execution(report).rows.filter(row => row[2] === 7)).toEqual([[0,15,7,5,4]]);
+});
+
+test('A single interrupted 3D attempt keeps the last native call and rejects arbitrary text and phase IDs', async ({page}) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({
+      nonce:'01234567-0123-0123-0123-0123456789ab', created:Date.now(), sample:false,
+      build:'private-entry · 検証10', rounds:1, dirty:true, state:'running', current:'stage', steps:[['restore',12]],
+      trace:{schema:'lociview.safari-check.trace/1', rows:[
+        [0,10,7,5,17], [0,12,0,6,null], [0,13,8,6,5], [0,15,8,6,99], [0,16,8,6,'sensitive'], [0,17,8,5,2],
+      ]},
+    }));
+  },storageKey);
+  await page.goto(server.url + path);
+  await expect(page.locator('#report')).toHaveAttribute('data-state','stopped');
+  const report = await copyOnce(page, true);
+  expect(report).toContain('3D準備中に最後に観測した処理：GPUへの画像転送を要求');
+  expect(report).not.toMatch(/private-entry|sensitive/);
+  const log = execution(report);
+  expect(log.build.checker).toBe('検証10');
+  expect(log.rows.filter(row => row[2] === 8)).toEqual([[0,13,8,6,5]]);
+  expect(log.rows.filter(row => row[2] === 7)).toEqual([[0,10,7,5,17]]);
 });
 
 test('A renderer loss leaves one bounded copy of already recorded progress', async ({ page, context }) => {

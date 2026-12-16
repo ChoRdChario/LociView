@@ -36,7 +36,9 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   const forgetUnusedTextures = () => {
     if (!saved.rasterResources) return;
     const used = new Set([...resident.values()].flatMap(surface => surface.gpuTextures ?? []));
-    for (const texture of [...rendererTextures]) if (!used.has(texture)) texture.dispose();
+    // Rebuilding a surface can temporarily leave its template unreferenced.
+    // GPU-only sources are retired by that template, never by a material swap.
+    for (const texture of [...rendererTextures]) if (!used.has(texture) && !saved.isGpuOnly?.(texture)) texture.dispose();
   };
   let rendererTarget: RasterLease | undefined;
   const fileModels=(rows:readonly RenderDisplay['models'][number][])=>rows.flatMap(m=>isReadonlyModel(m)||isSavedModel(m)?[m]:[]);
@@ -204,8 +206,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     pinPointerActive = false;
     const oldGizmo=gizmo,oldControls=controls,oldRenderer=renderer,oldTarget=rendererTarget;
     observePose();cancelAnimationFrame(raf);raf=0;gizmo=null;controls=null;camera=null;renderer=null;rendererTarget=undefined;modelKey='';dragging=false;modelFailures.clear();
-    // Three clears renderer properties during dispose. Release its source-map
-    // uploads first, retaining template CPU images for the next renderer.
+    // Retire demand and surfaces before disposing their renderer. A new
+    // renderer obtains fresh images from the checked source.
     const textures=[...rendererTextures],leases=[...textureLeases.values()];rendererTextures.clear();textureLeases.clear();
     cleanup([()=>saved.demand?.([]),()=>endNavigation(undefined,false),()=>oldGizmo?.dispose(),()=>oldControls?.dispose(),clearModels,
       ...textures.map(texture=>()=>texture.dispose()),...leases.map(lease=>()=>lease.release()),()=>oldRenderer?.dispose(),()=>oldTarget?.release()]);

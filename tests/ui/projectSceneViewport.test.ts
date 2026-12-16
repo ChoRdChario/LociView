@@ -211,6 +211,34 @@ describe('synthetic Scene display; GPU mocked, not rendered/browser acceptance',
     v.setActive(true);expect(disposals).toHaveLength(2);demand.mockClear();v.setActive(false);v.dispose();
     expect(demand).toHaveBeenCalledTimes(1);expect(disposals[1]).toHaveBeenCalledTimes(1);expect(geometries[1]).toHaveBeenCalledTimes(1);expect(materials[1]).toHaveBeenCalledTimes(1);
   });
+  it('keeps a GPU-only map through a surface rebuild and releases it with its viewport', () => {
+    const base = syntheticDisplay(createSyntheticProject(), f.overview, null, null), source = base.models[0]!;
+    const canvas = fakeCanvas(), bytes = rasterBytes(8, 8, true);
+    const raster = createRasterResources({ cpuBytes: 0, gpuBytes: bytes });
+    const image = { width: 8, height: 8 }, texture = new THREE.Texture(image as any);
+    const freed = vi.fn();
+    texture.addEventListener('dispose', freed);
+    const create = vi.fn(() => {
+      const asset = new THREE.Group(), mesh = new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshStandardMaterial({map:texture}));
+      asset.add(mesh);
+      return {asset, mesh, gpuTextures:[texture], dispose() { asset.removeFromParent(); mesh.geometry.dispose(); mesh.material.dispose(); }};
+    });
+    const v = sceneViewportFactory({ rasterResources:raster, demand(){}, create, dispose(){}, isGpuOnly:t => t === texture && !image.width })
+      (canvas.canvas as unknown as HTMLCanvasElement, () => {});
+    const model: ReadonlyRenderModel = {shape:'render-glb',key:'first',assetId:'0',assetToProject:source.binding.assetToProject,
+      representation:source.representation as ReadonlyRenderModel['representation']};
+    const display = {...base,models:[model],readOnly:true as const,pinEdit:undefined,modelEdit:undefined,preview:undefined};
+    v.update(display); v.setActive(true); canvas.show();
+    image.width = image.height = 0;
+    v.update({...display,models:[{...model,key:'next'}]});
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(freed).not.toHaveBeenCalled();
+    expect(v.read()).toMatchObject({ready:true,issue:null,retryAvailable:false});
+    expect(raster.snapshot().gpuBytes).toBe(bytes);
+    v.dispose();
+    expect(freed).toHaveBeenCalledOnce();
+    expect(raster.snapshot().gpuBytes).toBe(0);
+  });
   it('keeps an admitted model usable when another texture exceeds live GPU intent or actual edge, then retries after hiding',()=>{
     const base=syntheticDisplay(createSyntheticProject(),f.overview,null,null),source=base.models[0]!,canvas=fakeCanvas(),raster=createRasterResources({cpuBytes:0,gpuBytes:rasterBytes(8,8,true)});
     const textures=[new THREE.Texture({width:8,height:8} as any),new THREE.Texture({width:8,height:8} as any),new THREE.Texture({width:9000,height:1} as any)],released=vi.fn();

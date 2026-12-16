@@ -13668,7 +13668,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
 
         cache.demand!([model]);
         await cache.idle();
-        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(bitmap).toHaveBeenCalledTimes(1);
         expect(reads).toHaveBeenCalledTimes(2);
         expect(cache.state(model)).toEqual({ phase: 'ready' });
         const surface = cache.create(model);
@@ -13685,6 +13685,77 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
         await resources.dispose();
       }
       expect(resources.snapshot().cpuBytes).toBe(0);
+    });
+
+    it('checks the real visible image against the private dimensions before admitting it', async () => {
+      const source = await inspectValidationGlb(glb(() => {}, true), rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmap, bitmaps } = stubBitmaps(shape.width + 1, shape.height);
+      const resources = createRasterResources({ cpuBytes: 64_000, gpuBytes: 0 });
+      try {
+        await expect(decodeValidationModel(source, undefined, resources, false, false, new WeakSet())).rejects.toThrow();
+        expect(bitmap).toHaveBeenCalledTimes(1);
+        expect(bitmaps[0]!.close).toHaveBeenCalledTimes(1);
+      } finally { await resources.dispose(); }
+    });
+
+    it('waits for every sampler of a shared image, including a disposed upload', async () => {
+      const source = await inspectValidationGlb(glb(json => {
+        json.samplers = [{ wrapS: 33071 }];
+        json.textures.push({ source: 0, sampler: 0 });
+        json.materials[0].normalTexture = { index: 1 };
+      }, true), rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmaps } = stubBitmaps(shape.width, shape.height);
+      const resources = createRasterResources({ cpuBytes: 64_000, gpuBytes: 0 });
+      const uploaded = new WeakSet<THREE.Texture>();
+      const model = await decodeValidationModel(source, undefined, resources, false, false, uploaded);
+      try {
+        const [material] = model.materialLocators.keys() as IterableIterator<THREE.MeshStandardMaterial>;
+        const a = material!.map!, b = material!.normalMap!;
+        expect(a).not.toBe(b);
+        expect(a.image).toBe(b.image);
+        expect(bitmaps).toHaveLength(1);
+        a.onUpdate!(a);
+        a.dispose();
+        b.onUpdate!(b);
+        expect(bitmaps[0]!.close).not.toHaveBeenCalled();
+        a.onUpdate!(a);
+        expect(uploaded.has(a) && uploaded.has(b)).toBe(true);
+        expect(bitmaps[0]!.close).toHaveBeenCalledTimes(1);
+      } finally { model.dispose(); await resources.dispose(); }
+      expect(bitmaps[0]!.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('retires uploaded images once, retains the same texture across surface rebuilds and reloads it after release', async () => {
+      const bytes = glb(() => {}, true);
+      const source = await inspectValidationGlb(bytes, rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmaps } = stubBitmaps(shape.width, shape.height);
+      const model = renderModelFor('visible', 'visible', bytes.length, source.bounds);
+      const resources = createRasterResources({ cpuBytes: 64_000 + 8 * bytes.length, gpuBytes: 0 });
+      const cache = await prepareReadonlyResidents([model], { modelContent: async () => source }, decodeValidationModel, false, resources, undefined, [model]);
+      try {
+        const first = cache.create(model);
+        const texture = first.gpuTextures![0]!;
+        expect(cache.isGpuOnly(texture)).toBe(false);
+        expect(bitmaps[0]!.close).not.toHaveBeenCalled();
+        texture.onUpdate!(texture);
+        expect(cache.isGpuOnly(texture)).toBe(true);
+        expect(bitmaps[0]!.close).toHaveBeenCalledTimes(1);
+        first.dispose();
+        const next = cache.create(model);
+        expect(next.gpuTextures![0]).toBe(texture);
+        cache.demand!([]);
+        next.dispose();
+        cache.demand!([model]);
+        await cache.idle();
+        const reloaded = cache.create(model);
+        expect(reloaded.gpuTextures![0]).not.toBe(texture);
+        expect(bitmaps).toHaveLength(2);
+        reloaded.dispose();
+      } finally { cache.dispose(); await cache.idle(); await resources.dispose(); }
+      for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledTimes(1);
     });
 
     it('preserves Pass 1 validation failures on proofOnly with zero ImageBitmap allocations', async () => {
@@ -13762,7 +13833,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
         await cache.idle();
 
         expect(cache.state(model)).toEqual({ phase: 'ready' });
-        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(bitmap).toHaveBeenCalledTimes(1);
         const surface = cache.create(model);
         let foundRealBitmap = false;
         surface.mesh.traverse(node => {
@@ -13798,7 +13869,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       try {
         await singleCache.idle();
         expect(singleReads).toHaveBeenCalledTimes(1);
-        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(bitmap).toHaveBeenCalledTimes(1);
         expect(singleCache.state(single)).toEqual({ phase: 'ready' });
       } finally {
         singleCache.dispose();
@@ -13807,7 +13878,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       }
       expect(singleRes.snapshot().cpuBytes).toBe(0);
 
-      // Multi-model (initialDemand = [m0, m1]): m0 uses proofOnly in Pass 1 (0 bitmaps), m1 full decodes (2 bitmaps), Pass 2 decodes m0 (2 bitmaps) => 4 total instead of 6.
+      // Multi-model (initialDemand = [m0, m1]): m0 uses proofOnly in Pass 1 (0 bitmaps), m1 and the second pass for m0 each need just the display bitmap.
       bitmap.mockClear();
       bitmaps.length = 0;
       const m0 = renderModelFor('multi-0', '3a_m0', bytes.length, source.bounds);
@@ -13817,7 +13888,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       const multiCache = await prepareReadonlyResidents([m0, m1], { modelContent: multiReads }, decodeValidationModel, false, multiRes, undefined, [m0, m1]);
       try {
         await multiCache.idle();
-        expect(bitmap).toHaveBeenCalledTimes(4);
+        expect(bitmap).toHaveBeenCalledTimes(2);
         expect(multiCache.state(m0)).toEqual({ phase: 'ready' });
         expect(multiCache.state(m1)).toEqual({ phase: 'ready' });
       } finally {
@@ -13854,7 +13925,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
         await pcCache.idle();
 
         expect(pcReads).toHaveBeenCalledTimes(1);
-        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(bitmap).toHaveBeenCalledTimes(1);
         expect(pcCache.state(pcModel)).toEqual({ phase: 'ready' });
         const surface = pcCache.create(pcModel);
         let hasCloseableBitmap = false;
@@ -13908,7 +13979,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
         touchCache.demand!([touchModel]);
         await touchCache.idle();
         expect(touchReads).toHaveBeenCalledTimes(2);
-        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(bitmap).toHaveBeenCalledTimes(1);
         expect(touchCache.state(touchModel)).toEqual({ phase: 'ready' });
       } finally {
         touchCache.dispose();
@@ -13949,11 +14020,11 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
         expect(bitmap).not.toHaveBeenCalled();
         expect(compactReads).toHaveBeenCalledTimes(1);
 
-        // User opens 3D tab -> decodes once (180 proof + 186 display).
+        // User opens 3D tab -> decodes once (180 shapes + 186 display).
         cache.demand!([compactModel]);
         await cache.idle();
         expect(calls).toBe(2);
-        expect(bitmap).toHaveBeenCalledTimes(2);
+        expect(bitmap).toHaveBeenCalledTimes(1);
         expect(cache.state(compactModel)).toEqual({ phase: 'ready' });
 
         // Returning to captions releases decoded bitmaps back to 0.

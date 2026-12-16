@@ -1,7 +1,7 @@
 import type { GsDemand } from '../viewer/gsDecodeQueue';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { disposeModelResources } from '../viewer/loaders';
+import { closeBitmapOnce, disposeModelResources } from '../viewer/loaders';
 import { isPointModel, isGsModel, isMeshSourceModel, type ValidatedModel, type ValidatedPoint } from '../projectFiles/pointPly';
 import { decodeMeshSource } from '../projectFiles/meshDecode';
 import { meshSourceFormat } from '../domain/meshSource';
@@ -35,6 +35,8 @@ function measureResident<T>(timing: ResidentTiming | undefined, stage: string, a
 export interface SavedModelResidentPort {
   idle?(): Promise<void>;
   readonly rasterResources?: RasterResources;
+  /** A released source must stay on this renderer until its template is retired. */
+  isGpuOnly?(texture: THREE.Texture): boolean;
   demand?(models: readonly (ValidationModelClosure | ReadonlyRenderModel)[], photo?: { representationId: string; signal: AbortSignal }): void;
   retry?(): void;
   state?(model: ValidationModelClosure | ReadonlyRenderModel): { phase:'loading'|'ready'|'failed'; issue?:string };
@@ -47,16 +49,57 @@ export interface ValidationResidentCache extends SavedModelResidentPort { prepar
   validate(c: ValidationModelClosure, effects?: ValidationMaterialEffects): void }
 export interface DecodedValidationModel { readonly raster?: ModelRasterFacts; point?: ValidatedPoint; gs?: ValidatedGs; proxy?:DecodedValidationModel; proxyIssue?:string; root: THREE.Object3D; materialLocators: ReadonlyMap<THREE.Material, JsonObject>; occurrenceSlots?: readonly DecodedOccurrenceSlot[]; dispose(): void }
 
+// The same image can back several samplers. A notification for just one of
+// them is insufficient. If any never uploads, leave cleanup to the template.
+function releaseUploadedImages(root: THREE.Object3D, owned: Set<ImageBitmap>, gpuOnly: WeakSet<THREE.Texture>) {
+  const groups = new Map<ImageBitmap, Set<THREE.Texture>>();
+  root.traverse(node => {
+    if (!(node instanceof THREE.Mesh)) return;
+    for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
+      for (const field of Object.values(material)) {
+        if (!(field instanceof THREE.Texture)) continue;
+        const image = field.source.data as ImageBitmap;
+        if (!owned.has(image)) continue;
+        const textures = groups.get(image) ?? new Set<THREE.Texture>();
+        textures.add(field);
+        groups.set(image, textures);
+      }
+    }
+  });
+  for (const [image, textures] of groups) {
+    if ([...textures].some(texture => texture.onUpdate)) continue;
+    const pending = new Set(textures);
+    for (const texture of textures) {
+      const reset = () => { pending.add(texture); };
+      texture.addEventListener('dispose', reset);
+      texture.onUpdate = () => {
+        pending.delete(texture);
+        if (pending.size) return;
+        for (const alias of textures) {
+          gpuOnly.add(alias);
+          alias.onUpdate = null;
+        }
+        closeBitmapOnce(image);
+      };
+    }
+  }
+}
+
 /** No arbitrary URL/path input. The caller supplies already inspected, owned GLB bytes. */
-export async function decodeValidationModel(source: ValidatedGlb, signal?: AbortSignal, resources?: RasterResources, reviewTextureFrames = false, proofOnly = false): Promise<DecodedValidationModel> {
+export async function decodeValidationModel(source: ValidatedGlb, signal?: AbortSignal, resources?: RasterResources, reviewTextureFrames = false, proofOnly = false,
+  gpuOnly?: WeakSet<THREE.Texture>): Promise<DecodedValidationModel> {
   signal?.throwIfAborted();
   if (reviewTextureFrames && proofOnly) throw Error('テクスチャの検証方針が一致しません。');
   if (source.occurrences) return decodeOccurrenceGlb(source, signal, resources);
-  const proofImages = proofOnly && resources && source.raster?.images.length ? source.raster.images : undefined;
   const { bytes, ...metadata } = source;
   const ownedBytes = bytes.slice();
   source = { ...structuredClone(metadata), bytes: ownedBytes };
-  const legacy = await readOwnedGlbProof(ownedBytes, { signal, rasterResources: resources }, reviewTextureFrames, proofImages);
+  const shapes = resources && source.raster?.images.length ? source.raster.images : undefined;
+  const proofImages = proofOnly ? shapes : undefined;
+  // Only the old material table can use dimensions on a visible model.
+  // The real display loader below must still decode and match every bound image.
+  const legacyImages = gpuOnly ? shapes : proofImages;
+  const legacy = await readOwnedGlbProof(ownedBytes, { signal, rasterResources: resources }, reviewTextureFrames && !legacyImages, legacyImages);
   signal?.throwIfAborted();
   const manager = new THREE.LoadingManager(), owned = new Set<ImageBitmap>();
   const native = createRasterLoadScope(resources, signal);
@@ -159,6 +202,7 @@ export async function decodeValidationModel(source: ValidatedGlb, signal?: Abort
     if (triangles !== expected || actual.some((v, i) => !Number.isFinite(v) ||
       Math.abs(v - [...source.bounds.min, ...source.bounds.max][i]!) > 1e-6 * Math.max(1, Math.abs(v))))
       throw Error('保存したモデルと描画した形状が一致しません。');
+    if (gpuOnly && shapes && !proofOnly) releaseUploadedImages(all, owned, gpuOnly);
     return { root, materialLocators, dispose };
   } catch (error) { dispose(); throw error; } finally { await native.dispose(); }
 }
@@ -180,6 +224,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
   decode: (source: ValidatedGlb, signal?: AbortSignal) => Promise<DecodedValidationModel> = decodeValidationModel, progressive = false, resources?: RasterResources, timing?: ResidentTiming,
   initialDemand?: readonly ReadonlyRenderModel[]) {
   const lifetime = new AbortController();
+  const gpuOnly = new WeakSet<THREE.Texture>();
   const templates = new Map<string, { record: string; model: DecodedValidationModel }>();
   type Checked = { record: string; point: boolean; classes: { locator: JsonObject; kind: 'basic' | 'standard' | 'phong' | 'unsupported' }[] };
   const checked = new Map<string, Checked>();
@@ -215,9 +260,10 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
         const proofOnly = !proxy && !photoSignal && Boolean(canDeferBitmaps?.()) && !isMeshSourceModel(source) && !source.occurrences &&
           Boolean(resources && source.raster?.images.length) && decode === decodeValidationModel;
         if (proofOnly) markDeferred?.();
+        const reloadable = resources && content.modelContent && !proxy ? gpuOnly : undefined;
         const model = await measureResident<DecodedValidationModel>(timing, 'render.model.decode', () => isMeshSourceModel(source) ? decodeMeshSource(source, lifetime.signal, resources) :
-          photoSignal ? measureResident(timing, 'render.model.photo-return', () => decodeValidationModel(source, photoSignal, resources, true)) :
-          decode === decodeValidationModel ? decodeValidationModel(source, lifetime.signal, resources, false, proofOnly) : decode(source, lifetime.signal));
+          photoSignal ? measureResident(timing, 'render.model.photo-return', () => decodeValidationModel(source, photoSignal, resources, true, false, reloadable)) :
+          decode === decodeValidationModel ? decodeValidationModel(source, lifetime.signal, resources, false, proofOnly, reloadable) : decode(source, lifetime.signal));
         return source.raster ? { ...model, raster: source.raster } : model;
       }));
   };
@@ -317,7 +363,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
     const ready=prepare(progressive?[...initial].sort((a,b)=>bytes(a)-bytes(b)):initial,progressive);void ready.catch(()=>{});
     if(!progressive)await ready;
     if (resources && initialDemand) demand(initialDemand);
-    return { dispose, prepare, validate, ready, async idle() {
+    return { dispose, prepare, validate, ready, isGpuOnly: (texture: THREE.Texture) => gpuOnly.has(texture), async idle() {
       if (cleanupFailure) throw cleanupFailure;
       while (preparations.size || demandTask || demandQueued) { await Promise.allSettled([...preparations, ...(demandTask ? [demandTask] : [])]); await Promise.resolve(); }
       if (cleanupFailure) throw cleanupFailure;

@@ -3,6 +3,7 @@ import { readOwnedLegacyModelTargets, modelInputKey } from './compat180/proof';
 import { snapshotTargets, assertTargetTables } from './compat180/sceneProof';
 
 export type { ModelFormat, MaterialEntry, ModelStats, LoadedModel, LoadDeps, GltfTexturePolicy } from './modelLoader';
+export { closeBitmapOnce } from './compat180/resources';
 export { detectFormat, disposeModelResources, disposeMaterialResources, uploadModelTexturesAndReleaseBitmaps,
   decodeImageBitmapWithinMaxEdge } from './modelLoader';
 

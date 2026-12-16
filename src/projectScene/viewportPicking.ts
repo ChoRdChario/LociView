@@ -13,7 +13,7 @@ export interface PinSurfaceTarget {
 }
 export interface ResidentPoints { readonly positions: Float32Array; readonly representationId: string; readonly object: THREE.Object3D; project(camera: THREE.Camera, depthBits: number): { readonly centersCss: Float32Array; readonly depths: Float32Array; readonly eligible: Uint8Array; readonly depthBits: number }; diameter: number; issue: string | null; configure(view: PointViewport, diameter: number): string | null }
 export interface ResidentSurface { readonly gs?: GsDisplayResident; readonly interaction?:THREE.Object3D;readonly interactionIssue?:string|null;readonly points?: ResidentPoints;readonly materialNotices?:readonly string[];
-  /** Template-owned source maps only. GPU disposal preserves the CPU image. */
+  /** Template-owned source maps. Some are GPU-only after upload. */
   readonly gpuTextures?:readonly THREE.Texture[];
   /** Synchronous material-only transaction; admission runs before any node swap. */
   setMaterialEffects?(effects: ValidationMaterialEffects, admitTextures: (next: readonly THREE.Texture[]) => void): void;

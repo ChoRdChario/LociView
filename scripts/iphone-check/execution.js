@@ -1,9 +1,10 @@
-import { details, recoveryCodes, restorePhases } from './diagnostics.js?v=9';
+import { details, recoveryCodes, restorePhases, drawPhases } from './diagnostics.js?v=10';
 
 // Positional IDs are part of the schema. Do not reorder or reinterpret them.
 const schema = 'lociview.safari-check.trace/1';
 const limit = 192, head = 8, maxTime = 86_400_000, maxDoc = 30;
-const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen', 'restore_phase'];
+const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen', 'restore_phase', 'draw_phase'];
+export const drawing = ['stage', 'return', 'camera', 'check3d'];
 const stages = ['', 'clean', 'storage', 'load', 'inspect', 'restore', 'stage', 'photo', 'return', 'save',
   'camera', 'reload', 'reopen', 'check3d', 'readback', 'cleanup'];
 const phase3d = ['view_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'pin_available', 'webgl_context_lost'];
@@ -17,7 +18,7 @@ const marks = {
   photo: ['pin_selected', 'photo_open_requested', 'image_complete', 'image_decode_completed'],
   return: ['return_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'same_pin_visible', 'webgl_context_lost'],
   save: ['body_control_ready', 'edit_input_sent', 'save_pending_seen', 'body_saved_equal'],
-  camera: ['view_requested', 'view_already_selected', 'axis_requested', 'axis_changed'],
+  camera: ['view_requested', 'view_already_selected', 'axis_requested', 'axis_changed', 'webgl_context_lost'],
   reopen: ['app_imported', 'project_controls_ready'],
   readback: ['same_pin_selected', 'body_control_ready', 'saved_body_equal'],
 };
@@ -42,6 +43,7 @@ const readRow = (row, reasons) => {
     : event === 'internal_error' ? internal.includes(value)
     : event === 'stop' ? known(reasons, value)
     : event === 'restore_phase' ? name === 'restore' && inRange(value, restorePhases.length - 1)
+    : event === 'draw_phase' ? drawing.includes(name) && inRange(value, drawPhases.length - 1)
     : inRange(value, navigation.length - 1);
   if (valid) return [doc, ms, type, stage, value];
 };
@@ -67,6 +69,14 @@ export function appendTrace(trace, clock, event, stage, value, reasons) {
   const ms = Math.min(maxTime, Math.max(last?.[1] ?? 0, clock.ms + Math.floor(performance.now() - clock.start)));
   const row = readRow([clock.doc, ms, events.indexOf(event), Math.max(0, stages.indexOf(stage)), value], reasons);
   if (!row) return trace;
+  // Preserve the initial 3D pass and a complete interrupted step. For later
+  // successful redraws only the final native boundary adds new information.
+  if (event === 'stage_complete' && drawing.includes(stage) && stage !== 'stage') {
+    const start = trace.rows.findLastIndex(item => events[item[2]] === 'stage_start');
+    const end = trace.rows.findLastIndex(item => events[item[2]] === 'draw_phase');
+    if (end > start) trace = { ...trace, rows: trace.rows.filter((item, index) =>
+      index <= start || index >= end || events[item[2]] !== 'draw_phase') };
+  }
   const full = trace.rows.length === limit;
   const rows = full ? [...trace.rows.slice(0, head), ...trace.rows.slice(head + 1), row] : [...trace.rows, row];
   return { schema, rows, dropped: trace.dropped + Number(full) };
@@ -77,9 +87,15 @@ export function lastRestorePhase(report, reasons) {
   const last = rows.findLast(row => events[row[2]] === 'restore_phase');
   if (last) return restorePhases[last[4]][1];
 }
+export function lastDrawPhase(report, reasons) {
+  if (!drawing.includes(report?.current)) return;
+  const rows = readTrace(report.trace, reasons)?.rows ?? [];
+  const last = rows.findLast(row => events[row[2]] === 'draw_phase' || events[row[2]] === 'stage_start');
+  if (last && events[last[2]] === 'draw_phase' && stages[last[3]] === report.current) return drawPhases[last[4]][1];
+}
 export function executionLog(report, { asset, reasons, startError }) {
   const trace = readTrace(report?.trace, reasons);
-  const match = /^([^ ]+) · (検証[1-9])$/.exec(typeof report?.build === 'string' ? report.build : '');
+  const match = /^([^ ]+) · (検証(?:[1-9]|10))$/.exec(typeof report?.build === 'string' ? report.build : '');
   const build = { module: match?.[1] === asset ? asset : null, checker: match?.[2] ?? null };
   const bytes = report?.backupBytes;
   const source = report ? { type: report.sample === true ? 'sample' : 'backup',
@@ -93,6 +109,6 @@ export function executionLog(report, { asset, reasons, startError }) {
       reason: known(reasons, startError ?? report?.reason) ? (startError ?? report.reason) : null,
       stage: stages.includes(report?.current) ? report.current : null },
     encoding: { columns: ['document_seq', 'elapsed_ms', 'event_id', 'stage_id', 'value'], events, stages, milestones: marks, lifecycle: life, navigation,
-      restorePhases: restorePhases.map(([name]) => name) },
+      restorePhases: restorePhases.map(([name]) => name), drawPhases: drawPhases.map(([name]) => name) },
   });
 }

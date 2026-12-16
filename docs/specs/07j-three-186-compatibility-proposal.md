@@ -83,6 +83,10 @@ exportしない。別版のinstanceofを通すcast、prototype付替え、共用
 
 ## 4. 0.180 proof capsule
 
+2026-12-16 検証10。01i の可視通常 GLB に限り、直前に検証した原寸と画像 index を使う
+180 の照合を認める。180 の実 loader と前後の同一性検査、原寸を実デコードする 186 との
+対象表照合は必須。画像参照・寸法の不一致を拒否し、保存値・互換キーを変更しない。
+
 原本の許可範囲・検査順を広げない。`glb.ts`が計算するdecompose/recompose、world行列、
 boundsもimmutable recordやrecipeに入るため、旧GLB検査のmathは実際の0.180へ固定する。
 Floatやepsilon、selected-scene、未使用内容の検査、PNG/JPEGのorientationとdecode規則、

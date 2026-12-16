@@ -1,10 +1,10 @@
-import { clearCheck, isolate, probe, withOwner } from './storage.js?v=9';
-import { exercise, cancelExercise } from './exercise.js?v=9';
-import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=9';
-import { appendTrace, executionLog, externalKind, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=9';
+import { clearCheck, isolate, probe, withOwner } from './storage.js?v=10';
+import { exercise, cancelExercise } from './exercise.js?v=10';
+import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=10';
+import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=10';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証9';
+const revision = '検証10';
 document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
@@ -37,6 +37,7 @@ const reasons = {
   resources: '表示用のメモリをアプリの設定範囲内で確保できませんでした。',
   webgl: '3D描画を開始できませんでした（WebGL）。',
   contextLost: '3D描画が途中で中断されました（WebGL）。',
+  transfer: 'GPUへの画像転送処理でエラーが発生しました。',
   render: '3D画面に再試行の案内が出ています。',
   record: '同じピンと記録の内容を確認できませんでした。',
   noPhoto: '表示中のピンに添付が見つかりません。写真付きのバックアップでお試しください。',
@@ -211,7 +212,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証[1-9])$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|10))$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -277,6 +278,48 @@ function observeRestore() {
   } catch { observer?.disconnect(); }
 }
 
+// In this isolated document, persist the boundaries of native calls immediately.
+// A page replacement can prevent queued PerformanceObserver callbacks.
+function observeDrawing(stage, failed) {
+  const undo = [];
+  let active = true;
+  const note = id => {
+    if (!active || !running || leaving || report.current !== stage) return;
+    try { traceOnly('draw_phase', id); } catch { /* Diagnostics are optional. */ }
+  };
+  function watch(owner, key, before, after, enabled = () => true) {
+    try {
+      const original = owner?.[key];
+      if (typeof original !== 'function') return;
+      function wrapped(...args) {
+        if (!enabled(args)) return Reflect.apply(original, this, args);
+        if (before !== null) note(before);
+        let result;
+        try { result = Reflect.apply(original, this, args); }
+        catch (error) {
+          if (owner === gl) { note(9); failed(); }
+          throw error;
+        }
+        if (key === 'createImageBitmap') result.then(() => note(after), () => {});
+        else note(after);
+        return result;
+      }
+      owner[key] = wrapped;
+      undo.push(() => { if (owner[key] === wrapped) owner[key] = original; });
+    } catch { /* Some browsers expose read-only methods. */ }
+  }
+  watch(window, 'createImageBitmap', 0, 1);
+  watch(window.ImageBitmap?.prototype, 'close', null, 2);
+  const gl = window.WebGL2RenderingContext?.prototype;
+  watch(gl, 'texStorage2D', 3, 4, args => args[1] > 1);
+  watch(gl, 'texSubImage2D', 5, 6, args => typeof ImageBitmap === 'function' && args.at(-1) instanceof ImageBitmap);
+  watch(gl, 'generateMipmap', 7, 8);
+  return () => {
+    active = false;
+    for (const restore of undo) try { restore(); } catch { /* Isolated document. */ }
+  };
+}
+
 async function step(stage, work, deadline) {
   if (leaving || document.hidden) throw Error('hidden');
   report.current = stage;
@@ -285,10 +328,13 @@ async function step(stage, work, deadline) {
   const start = performance.now();
   // Also covers hangs outside DOM polling (image.decode, OPFS and module loading).
   const timeout = deadline === undefined ? (stage === 'photo' ? 60000 : 240000) : deadline - start;
+  let graphicsFailure = false;
+  const unwatch = !report.sample && drawing.includes(stage) ? observeDrawing(stage, () => { graphicsFailure = true; }) : undefined;
   let value;
   try {
     if (timeout <= 0) throw Error('timeout');
     value = await bounded(work, timeout);
+    if (graphicsFailure) throw Error('transfer');
   } catch (error) {
     if (!leaving) {
       report.stoppedAfter = Math.round(performance.now() - start);
@@ -300,6 +346,7 @@ async function step(stage, work, deadline) {
     }
     throw error;
   } finally {
+    unwatch?.();
     if (stage === 'inspect' && inspection.previous) report.previousListing = true;
   }
   if (leaving || document.hidden) throw Error('hidden');
@@ -483,7 +530,7 @@ el('copy').onclick = async () => {
     }
   }
   const options = { stages, reasons, titles, checkpoints, asset: entry.split('/').pop(), freshNavigation, startError,
-    lastRestore: lastRestorePhase(copy, reasons) };
+    lastRestore: lastRestorePhase(copy, reasons), lastDraw: lastDrawPhase(copy, reasons) };
   const text = '要約\n' + diagnosticReport(copy, options) + '\n\n実行ログ（JSON）\n' + executionLog(copy, options);
   try { await navigator.clipboard.writeText(text); el('copied').textContent = 'コピーしました'; }
   catch { el('copied').textContent = text; }
@@ -499,9 +546,9 @@ window.addEventListener('pagehide', () => {
   release();
 });
 document.addEventListener('webglcontextlost', event => {
-  if (['stage', 'return', 'check3d'].includes(report?.current) &&
+  if (drawing.includes(report?.current) &&
       event.target instanceof HTMLCanvasElement &&
-      event.target.getAttribute('aria-label') === '3Dモデルの表示' && el('app').contains(event.target)) mark(6);
+      event.target.getAttribute('aria-label') === '3Dモデルの表示' && el('app').contains(event.target)) mark(report.current === 'camera' ? 4 : 6);
 }, true);
 // This document only ever contains a disposable copy. Its in-progress picker
 // must not block the check's own cancel/cleanup navigation.
