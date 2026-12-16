@@ -278,6 +278,31 @@ describe('window DOM ownership, not rendered GPU acceptance', () => {
     expect(tiny.height).toBeGreaterThan(0);
   });
 
+  it('keeps the front window accessible above another record while retry and position controls are shown', () => {
+    const document = new RecordedDocument(), stage = document.createElement('div');
+    const node = (left: number, top: number, width: number, height: number) =>
+      ({ getBoundingClientRect: () => ({ left, top, width, height }) });
+    Object.assign(stage, node(0, 0, 720, 311), {
+      querySelectorAll: (selector: string) => selector === '.lv-project-camera'
+        ? [node(602, 8, 110, 204)] : [node(332, 16, 240, 126), node(140, 150, 440, 149)],
+    });
+    const controls = createCaptionWindowControls(document.asDocument(), () => true, () => {});
+    stage.append(record(controls.root));
+    const preferred = { left: 510, top: 720, width: 280, height: 200 };
+    let memory = run(newCaptionWindowMemory(sceneA), a, { kind: 'open', captionId: a });
+    memory = run(memory, a, { kind: 'place', captionId: a, rect: { ...preferred, left: 36, top: 16 } });
+    memory = run(memory, b, { kind: 'open', captionId: b });
+    memory = run(memory, b, { kind: 'place', captionId: b, rect: preferred });
+    controls.project({ ready: false, width: 720, height: 311, sourceToken: source.token, sceneId: sceneA, pins: [] });
+    controls.render({ source, memory, selectedId: a, moveBlock: null });
+    const windows = record(controls.root).children.filter(n => n.className === 'lv-caption-window');
+    expect(windows).toHaveLength(2);
+    const front = windows.find(n => n.dataset.active === 'true')!;
+    expect([front.style.left, front.style.top, front.style.height]).toEqual(['0px', '0px', '200px']);
+    expect(controls.placement(b)).toEqual(preferred);
+    controls.dispose();
+  });
+
   it('avoids mounted stage camera gizmo on short resize without mutating saved placements or querying on every frame', () => {
     const document = new RecordedDocument();
     const stage = document.createElement('div');

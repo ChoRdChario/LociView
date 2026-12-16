@@ -33,6 +33,7 @@ export function avoidStageCameraOverlap(
   height: number,
   cameraBox: WindowRect | null,
   otherObstacles: readonly WindowRect[],
+  behind: readonly WindowRect[] = [],
 ): WindowRect {
   if (!cameraBox) return rect;
   const baseCamOverlap = overlap(rect, cameraBox);
@@ -79,6 +80,8 @@ export function avoidStageCameraOverlap(
       closeOv += overlap(closeRect, obs);
       otherOv += overlap(candidate, obs);
     }
+    // Keep comparisons apart, but a rear window cannot block the front close button.
+    for (const rear of behind) otherOv += overlap(candidate, rear);
     const areaLoss = origArea - (candidate.width * candidate.height);
     const disp = Math.abs(candidate.left - rect.left) + Math.abs(candidate.top - rect.top);
     const score: readonly [number, number, number, number, number] = [camOv, closeOv, areaLoss, otherOv, disp];
@@ -373,8 +376,11 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
       }
       const preferred = context.memory.placements.find(p => p.captionId === id)?.rect ?? card.initial;
       const clamped = displayedWindowRect(drag?.id === id ? drag.rect : preferred, projection.width, projection.height);
+      const frontDuringRecovery = !projection.ready && nextActive === 'true';
       card.rect = drag?.id !== id && cameraBox
-        ? avoidStageCameraOverlap(clamped, projection.width, projection.height, cameraBox, otherControls.concat(placedRects))
+        ? avoidStageCameraOverlap(clamped, projection.width, projection.height, cameraBox,
+          frontDuringRecovery ? otherControls : otherControls.concat(placedRects),
+          frontDuringRecovery ? placedRects : undefined)
         : clamped;
       placedRects.push(card.rect);
       const nextLeft = `${card.rect.left}px`, nextTop = `${card.rect.top}px`;
