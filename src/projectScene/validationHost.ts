@@ -295,10 +295,13 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
     }
     return opened;
   };
-  const runJob = async (job: BackupRestoreJob, prepare: FirstRestoreDisplay) => {
+  const runJob = async (job: BackupRestoreJob, prepare: FirstRestoreDisplay, attempt: 'fresh' | 'retry') => {
     const staging = await measure('open-staging', () => job.openStaging(databases)), service = validationGenerationService(staging, options);
     try {
-      const read = await measure('initialize', () => service.session.initializeBackup(job)), next = await measure('projection', () => validationProjectFrom(read, service.content, undefined, options.lazyImages));
+      const initialize = () => service.session.initializeBackup(job);
+      const read = await measure('initialize', () => attempt === 'fresh'
+        ? service.content.withFirstRestoreTextures(initialize) : initialize());
+      const next = await measure('projection', () => validationProjectFrom(read, service.content, undefined, options.lazyImages));
       if (!next) throw Error('復元先の表示を確認できません。');
       await measure('display', () => prepare(next, service.content));
       if (closed) throw Error('画面を閉じました。復元記録は保持しています。');
@@ -323,7 +326,7 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
         seed = seedPreview(prepared.inspection, inspected, prepared.id);
       } catch { /* A second attempt derives fresh optional text. */ }
       publishPreview(seed, preview);
-      const job = await measure('persist', () => prepared!.persist(null, databases)); prepared = undefined; return runJob(job, prepare);
+      const job = await measure('persist', () => prepared!.persist(null, databases)); prepared = undefined; return runJob(job, prepare, 'fresh');
     }),
     retry: (prepare, preview, observer) => execute(async () => {
       progress = observer;
@@ -338,7 +341,7 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
         const inspected = await job.inspection.source.inspectOriginal({ maxNodes: PACKAGE_LIMITS.inspectionNodes, maxWork: PACKAGE_LIMITS.inspectionWork });
         publishPreview(seedPreview(job.inspection, inspected, job.id), preview);
       } catch { /* Fresh optional text only; all restore checks still run. */ }
-      return runJob(job, prepare);
+      return runJob(job, prepare, 'retry');
     }),
     takePreview(value, opened) {
       const current = witness;

@@ -60,7 +60,7 @@ type TraceRow = [number, number, number, number, number | string | null];
 function execution(text: string): {
   schema:string; build:{checker:string}; interDocumentGapMeasured:boolean; captured:boolean; dropped:number; truncated:boolean;
   rows:TraceRow[]; last:TraceRow|null; outcome:{state:string;reason:string;stage:string};
-  encoding:{events:string[];stages:string[];lifecycle:string[]};
+  encoding:{events:string[];stages:string[];lifecycle:string[];restorePhases:string[]};
 } {
   const marker = '\n\n実行ログ（JSON）\n';
   expect(text).toContain('要約\n');
@@ -129,7 +129,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証8');
+    expect(log.build.checker).toBe('検証9');
     expect(log.rows.filter(row => log.encoding.events[row[2]] === 'lifecycle' &&
       log.encoding.lifecycle[row[4] as number] === 'app_storage_verified').map(row => row[0])).toEqual([0, 1]);
     expect(log.rows.at(-1)![0]).toBe(2);
@@ -474,6 +474,35 @@ test('A downloaded backup is checked, restored and reopened using the file selec
   await expect(page.locator('#steps')).toContainText('バックアップの復元');
   await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
   await expect(page.locator('#screen')).toContainText(buffer.length.toLocaleString('ja-JP') + ' バイト');
+  const report = await copyOnce(page);
+  const log = execution(report);
+  const phases = log.rows.filter(row => log.encoding.events[row[2]] === 'restore_phase');
+  expect(phases.every(row => row[0] === 0 && log.encoding.stages[row[3]] === 'restore')).toBe(true);
+  const names = phases.map(row => log.encoding.restorePhases[row[4] as number]);
+  expect(names).toEqual(expect.arrayContaining(['metadata.restore.input', 'metadata.resume.model-stage',
+    'metadata.resume.restore-bodies', 'metadata.resume.published-readback']));
+  expect(new Set(names).size).toBe(names.length);
+  expect(report).not.toMatch(/private\.zip|private-restore-error|\?timings|io\.opfs/);
+  expect(await page.evaluate(key => localStorage.getItem(key)!.length, storageKey)).toBeLessThan(8192);
+});
+
+test('An interrupted backup shows the last observed restore phase without trusting stored fields', async ({page}) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({
+      nonce:'01234567-0123-0123-0123-0123456789ab', created:Date.now(), sample:false, backupBytes:7,
+      build:'private-entry · 検証9', rounds:1, dirty:true, state:'running', current:'restore', steps:[['inspect',12]],
+      trace:{schema:'lociview.safari-check.trace/1', rows:[
+        [0,12,0,5,null], [0,15,7,5,4], [0,16,7,5,999], [0,17,7,5,'sensitive-name'], [0,18,7,6,5],
+      ]},
+    }));
+  },storageKey);
+  await page.goto(server.url + path);
+  await expect(page.locator('#report')).toHaveAttribute('data-state','stopped');
+  const report = await copyOnce(page, true);
+  expect(report).toContain('復元中に最後に観測した処理：保存したモデルの検査');
+  expect(report).toContain('バックアップの復元  未完了');
+  expect(report).not.toMatch(/private-entry|sensitive-name/);
+  expect(execution(report).rows.filter(row => row[2] === 7)).toEqual([[0,15,7,5,4]]);
 });
 
 test('A renderer loss leaves one bounded copy of already recorded progress', async ({ page, context }) => {

@@ -1,9 +1,9 @@
-import { details, recoveryCodes } from './diagnostics.js?v=8';
+import { details, recoveryCodes, restorePhases } from './diagnostics.js?v=9';
 
 // Positional IDs are part of the schema. Do not reorder or reinterpret them.
 const schema = 'lociview.safari-check.trace/1';
 const limit = 192, head = 8, maxTime = 86_400_000, maxDoc = 30;
-const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen'];
+const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen', 'restore_phase'];
 const stages = ['', 'clean', 'storage', 'load', 'inspect', 'restore', 'stage', 'photo', 'return', 'save',
   'camera', 'reload', 'reopen', 'check3d', 'readback', 'cleanup'];
 const phase3d = ['view_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'pin_available', 'webgl_context_lost'];
@@ -23,7 +23,7 @@ const marks = {
 };
 const life = ['hidden', 'unexpected_pagehide', 'verify_reload_requested', 'verify_handoff_accepted',
   'cleanup_reload_requested', 'cleanup_started', 'cleanup_calls_returned', 'cleanup_handoff_accepted', 'cleanup_rejected',
-  'app_storage_verified'];
+  'app_storage_verified', 'persisted_pageshow'];
 const navigation = ['unknown', 'navigate', 'reload', 'back_forward', 'invalid_handoff'];
 const internal = recoveryCodes.map(code => 'restore-' + code);
 if (Object.entries(marks).some(([stage, codes]) => codes.length !== details[stage].length))
@@ -41,6 +41,7 @@ const readRow = (row, reasons) => {
     : event === 'lifecycle' ? inRange(value, life.length - 1)
     : event === 'internal_error' ? internal.includes(value)
     : event === 'stop' ? known(reasons, value)
+    : event === 'restore_phase' ? name === 'restore' && inRange(value, restorePhases.length - 1)
     : inRange(value, navigation.length - 1);
   if (valid) return [doc, ms, type, stage, value];
 };
@@ -71,9 +72,14 @@ export function appendTrace(trace, clock, event, stage, value, reasons) {
   return { schema, rows, dropped: trace.dropped + Number(full) };
 }
 export function externalKind(value) { return Math.max(0, navigation.indexOf(value)); }
+export function lastRestorePhase(report, reasons) {
+  const rows = readTrace(report?.trace, reasons)?.rows ?? [];
+  const last = rows.findLast(row => events[row[2]] === 'restore_phase');
+  if (last) return restorePhases[last[4]][1];
+}
 export function executionLog(report, { asset, reasons, startError }) {
   const trace = readTrace(report?.trace, reasons);
-  const match = /^([^ ]+) · (検証[1-8])$/.exec(typeof report?.build === 'string' ? report.build : '');
+  const match = /^([^ ]+) · (検証[1-9])$/.exec(typeof report?.build === 'string' ? report.build : '');
   const build = { module: match?.[1] === asset ? asset : null, checker: match?.[2] ?? null };
   const bytes = report?.backupBytes;
   const source = report ? { type: report.sample === true ? 'sample' : 'backup',
@@ -86,6 +92,7 @@ export function executionLog(report, { asset, reasons, startError }) {
     outcome: { state: startError ? 'start_failed' : ['running','finishing','passed','stopped','failed'].includes(report?.state) ? report.state : null,
       reason: known(reasons, startError ?? report?.reason) ? (startError ?? report.reason) : null,
       stage: stages.includes(report?.current) ? report.current : null },
-    encoding: { columns: ['document_seq', 'elapsed_ms', 'event_id', 'stage_id', 'value'], events, stages, milestones: marks, lifecycle: life, navigation },
+    encoding: { columns: ['document_seq', 'elapsed_ms', 'event_id', 'stage_id', 'value'], events, stages, milestones: marks, lifecycle: life, navigation,
+      restorePhases: restorePhases.map(([name]) => name) },
   });
 }

@@ -4,7 +4,7 @@ import { GLTFLoader, type GLTFParser } from 'three/addons/loaders/GLTFLoader.js'
 import type { JsonObject } from '../domain/values';
 import { canonical } from '../domain/projectGraphSupport';
 import { disposeModelResources, disposeMaterialResources } from '../viewer/loaders';
-import { inspectValidationGlb, inspectValidationJpegGlb, validationGlbParts, type ValidatedGlb } from './glb';
+import { inspectValidationGlb, inspectValidationJpegGlb, validationGlbParts, type ValidatedGlb, type RestoredTextureChecks } from './glb';
 import type { PngDecoder } from './png';
 import type { JpegDecoder } from './jpeg';
 import { fileError, type FileValidationLimits } from './validation';
@@ -34,11 +34,13 @@ export async function decodeOccurrenceGlb(source: ValidatedGlb, signal?: AbortSi
   } catch(error) { display.dispose(); throw error; }
 }
 
-export async function inspectOccurrenceGlb(bytes: Uint8Array, limits: FileValidationLimits, decode?: PngDecoder): Promise<ValidatedGlb> {
-  return occurrenceCatalog(await inspectValidationGlb(bytes, limits, decode), limits);
+export async function inspectOccurrenceGlb(bytes: Uint8Array, limits: FileValidationLimits, decode?: PngDecoder,
+  _jpeg?: JpegDecoder, signal?: AbortSignal, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+  return occurrenceCatalog(await inspectValidationGlb(bytes, limits, decode, undefined, signal, restored), limits);
 }
-export async function inspectOccurrenceJpegGlb(bytes: Uint8Array, limits: FileValidationLimits, png?: PngDecoder, jpeg?: JpegDecoder): Promise<ValidatedGlb> {
-  return occurrenceCatalog(await inspectValidationJpegGlb(bytes, limits, png, jpeg), limits);
+export async function inspectOccurrenceJpegGlb(bytes: Uint8Array, limits: FileValidationLimits, png?: PngDecoder, jpeg?: JpegDecoder,
+  signal?: AbortSignal, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+  return occurrenceCatalog(await inspectValidationJpegGlb(bytes, limits, png, jpeg, signal, restored), limits);
 }
 function occurrenceCatalog(base: ValidatedGlb, limits: FileValidationLimits): ValidatedGlb {
   const j = validationGlbParts(base.bytes, limits).json;

@@ -17,7 +17,7 @@ import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import type { MetadataMediaPort } from '../projectMetadata/session';
 import { digest, newId, runBoundedWorkers, textPreparationFS, type MetadataReadPorts } from '../projectMetadata/persistence';
 import type { StoredBlobRef } from '../projectMetadata/blobStore';
-import { inspectValidationGlb, inspectValidationJpegGlb, inspectFreshValidationGlb, type ValidatedGlb } from './glb';
+import { inspectValidationGlb, inspectValidationJpegGlb, inspectFreshValidationGlb, RestoredTextureChecks, type ValidatedGlb } from './glb';
 import { inspectOccurrenceGlb, inspectOccurrenceJpegGlb } from './glbOccurrences';
 import { nativePointSourceProfile, nativeProxySourceProfile, nativeSpatialModelBounds } from './nativeSpatial';
 import { meshSourceDeclarations, meshSourceFormat, type MeshSourceFormat } from '../domain/meshSource';
@@ -54,6 +54,16 @@ export async function readValidationBody(file: WorkspaceReadableFile, maxBytes: 
 
 /** Actual saved-content executor. A fixture/native profile cannot authorize this path. */
 export class ValidationContent implements MetadataMediaPort {
+  private restoredTextures?: RestoredTextureChecks;
+  /** Called only on the private staging service of a newly confirmed first restore.
+   * Input planning uses inspectModel separately. Discard before display or recovery. */
+  async withFirstRestoreTextures<T>(initialize: () => Promise<T>): Promise<T> {
+    if (this.restoredTextures) throw Error('復元の処理が進行中です。');
+    this.restoredTextures = new RestoredTextureChecks(this.decode, this.jpeg);
+    try { return await initialize(); }
+    finally { this.restoredTextures = undefined; }
+  }
+
   get rasterResources() { return this.decode?.rasterResources; }
   displayDimensions(bytes:Uint8Array,mime:string){return mediaDisplayDimensions(bytes,mime,this.limits,this.rasterResources);}
   private readonly preparedImages = new Map<string, Awaited<ReturnType<typeof prepareValidationMedia>>>();
@@ -150,7 +160,8 @@ export class ValidationContent implements MetadataMediaPort {
       const file = await (readOnly ? this.store.openReadOnly(blob) : this.store.open(blob));
       model = record.contentKind === 'gaussianSplat' && file.blob ? await inspectDeclaredValidationBlob(record, await file.blob(), this.policy) :
         await inspectDeclaredValidationModel(record, await readValidationBody(file, this.limits.maxFileBytes, signal),
-          this.policy, this.decode, this.jpeg, 'saved', signal, readOnly ? undefined : photoReturnJpeg);
+          this.policy, this.decode, this.jpeg, 'saved', signal, readOnly ? undefined : photoReturnJpeg,
+          readOnly || signal ? undefined : this.restoredTextures);
     }
     signal?.throwIfAborted();
     await this.checkRead?.();
@@ -345,7 +356,7 @@ export class ValidationContent implements MetadataMediaPort {
       }
       const bytes = await readValidationBody(file, this.limits.maxFileBytes);
       if (projectMediaKind(blob.mediaType)) await this.inspectImage(bytes, blob);
-      else if (blob.mediaType === 'model/gltf-binary') await inspectFreshValidationGlb(bytes, this.limits, this.decode, this.jpeg);
+      else if (blob.mediaType === 'model/gltf-binary') await inspectFreshValidationGlb(bytes, this.limits, this.decode, this.jpeg, this.restoredTextures);
       else if (blob.mediaType === pointSourceMediaType) await (hasGsPlySignature(bytes) ? inspectGsPly(bytes, this.policy.gs) : classifyMeshSource(bytes)==='ply'?inspectMeshSource('ply',bytes,this.limits,this.decode,this.jpeg):inspectPointPly(bytes, this.limits));
       else if(['model/stl','text/plain','model/gltf+json'].includes(blob.mediaType as string)){const format=(Object.keys(meshSourceDeclarations) as MeshSourceFormat[]).find(f=>meshSourceDeclarations[f].mediaType===blob.mediaType)!;await inspectMeshSource(format,bytes,this.limits,this.decode,this.jpeg);}
       else return fileError('追加する本体形式が不正です。');
@@ -442,7 +453,8 @@ export async function validationModelDeclaration(record: JsonObject, use: 'saved
   return blob;
 }
 export async function inspectDeclaredValidationModel(record: JsonObject, bytes: Uint8Array, budget: ProjectFilePolicyInput,
-  png?: PngDecoder, jpeg?: JpegDecoder, use: 'saved' | 'review' = 'saved', signal?: AbortSignal, photoReturnJpeg?: JpegDecoder): Promise<ValidatedModel> {
+  png?: PngDecoder, jpeg?: JpegDecoder, use: 'saved' | 'review' = 'saved', signal?: AbortSignal, photoReturnJpeg?: JpegDecoder,
+  restored?: RestoredTextureChecks): Promise<ValidatedModel> {
   const policy=projectFilePolicy(budget), limits=policy.nonGs;
   if(bytes.length>limits.maxFileBytes)return fileError('大きなGSは元ファイルから選択してください。');
   await validationModelDeclaration(record, use);
@@ -450,12 +462,12 @@ export async function inspectDeclaredValidationModel(record: JsonObject, bytes: 
   const mesh=meshSourceFormat(record.formatProfile);if(mesh)return inspectMeshSource(mesh,bytes,limits,png,jpeg);
   if (same(record.formatProfile, await pointSourceProfile()) || same(record.formatProfile, await nativePointSourceProfile())) return inspectPointPly(bytes, limits);
   if (same(record.formatProfile, await gsSourceProfile())) return inspectGsPly(bytes, policy.gs, { representationToAsset: record.representationToAsset as JsonObject, logicalBoundsAsset: record.logicalBoundsAsset as JsonObject });
-  if (same(record.formatProfile, await nativeProxySourceProfile())) return (validationGlbUsesJpeg(bytes, limits) ? inspectValidationJpegGlb : inspectValidationGlb)(bytes, limits, png, jpeg);
+  if (same(record.formatProfile, await nativeProxySourceProfile())) return (validationGlbUsesJpeg(bytes, limits) ? inspectValidationJpegGlb : inspectValidationGlb)(bytes, limits, png, jpeg, undefined, restored);
   const inspect = same(record.formatProfile, await occurrenceJpegGlbProfile()) ? inspectOccurrenceJpegGlb :
     same(record.formatProfile, await jpegGlbProfile()) ? inspectValidationJpegGlb :
     same(record.formatProfile, await occurrenceGlbProfile()) ? inspectOccurrenceGlb : inspectValidationGlb;
   const returnTexture = use === 'saved' && signal && record.role === 'meshPrimary' && inspect === inspectValidationJpegGlb ? photoReturnJpeg : undefined;
-  return inspect(bytes, limits, png, returnTexture ?? jpeg, signal);
+  return inspect(bytes, limits, png, returnTexture ?? jpeg, signal, restored);
 }
 
 /** Exact checked immutable snapshot for GS; other formats retain their byte path. */

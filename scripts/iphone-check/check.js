@@ -1,10 +1,10 @@
-import { clearCheck, isolate, probe, withOwner } from './storage.js?v=8';
-import { exercise, cancelExercise } from './exercise.js?v=8';
-import { addMark, addLifecycle, diagnosticReport, recoveryCodes } from './diagnostics.js?v=8';
-import { appendTrace, executionLog, externalKind, newTrace, readTrace, traceClock } from './execution.js?v=8';
+import { clearCheck, isolate, probe, withOwner } from './storage.js?v=9';
+import { exercise, cancelExercise } from './exercise.js?v=9';
+import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=9';
+import { appendTrace, executionLog, externalKind, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=9';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証8';
+const revision = '検証9';
 document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
@@ -211,7 +211,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証[1-8])$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証[1-9])$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -254,6 +254,27 @@ async function bounded(work, ms) {
       timer = setTimeout(() => reject(Error('timeout')), ms);
     })]);
   } finally { clearTimeout(timer); }
+}
+
+// Enable the existing app measurements on the isolated backup document only.
+// Keep no raw names, detail objects or duplicate notifications in the report.
+function observeRestore() {
+  let observer;
+  try {
+    const phases = new Map(restorePhases.map(([name], index) => ['lociview.' + name, index]));
+    observer = new PerformanceObserver(list => {
+      for (const { name } of list.getEntries()) {
+        if (report?.current === 'restore' && phases.has(name)) {
+          traceOnly('restore_phase', phases.get(name));
+          phases.delete(name);
+        }
+        if (name.startsWith('lociview.')) performance.clearMeasures(name);
+      }
+    });
+    observer.observe({ entryTypes: ['measure'] });
+    history.replaceState(history.state, '', '?timings=1');
+    return observer;
+  } catch { observer?.disconnect(); }
 }
 
 async function step(stage, work, deadline) {
@@ -396,7 +417,9 @@ async function run(handoff, file) {
       scope.verify();
       traceOnly('lifecycle', 9);
     };
-    const target = await exercise({ step, entry, file, resume: handoff?.target, report, mark, verifyStorage });
+    const observer = file ? observeRestore() : undefined;
+    const target = await exercise({ step, entry, file, resume: handoff?.target, report, mark, verifyStorage })
+      .finally(() => observer?.disconnect());
     if (leaving) return;
     report.current = handoff ? 'cleanup' : 'reload';
     if (handoff) report.state = 'finishing';
@@ -459,13 +482,17 @@ el('copy').onclick = async () => {
       } catch { /* A failed storage read is not a report. */ }
     }
   }
-  const options = { stages, reasons, titles, checkpoints, asset: entry.split('/').pop(), freshNavigation, startError };
+  const options = { stages, reasons, titles, checkpoints, asset: entry.split('/').pop(), freshNavigation, startError,
+    lastRestore: lastRestorePhase(copy, reasons) };
   const text = '要約\n' + diagnosticReport(copy, options) + '\n\n実行ログ（JSON）\n' + executionLog(copy, options);
   try { await navigator.clipboard.writeText(text); el('copied').textContent = 'コピーしました'; }
   catch { el('copied').textContent = text; }
 };
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && running && !leaving) { life(0); stop('hidden'); }
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted && running && !leaving) traceOnly('lifecycle', 10);
 });
 window.addEventListener('pagehide', () => {
   if (running && !leaving) life(1);

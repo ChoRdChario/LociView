@@ -582,6 +582,45 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     await expect(inspectValidationGlb(bytes, budget, decode)).rejects.toThrow();
     expect((await inspectValidationJpegGlb(bytes, budget, decode, decodeJpeg)).jpeg).toBe(true);
   });
+  it('reuses only successful texture decodes within a first restore and rechecks every stored GLB', async () => {
+    const { fs, store } = firstWorkspaceRecipient();
+    const pngDecoder = vi.fn(decodeImplementation), jpegDecoder = vi.fn(decodeJpeg);
+    const content = new ValidationContent(fs, store, { ...budget, ...desktopStaticRasterLimits }, pngDecoder, undefined, jpegDecoder);
+    const models = [glb(undefined, true), glb(j => { j.images[0].mimeType = 'image/jpeg'; }, true, jpegBytes('rgb-progressive'))];
+    const refs: JsonObject[] = [];
+    for (const bytes of models) refs.push({ ...await store.put(new Blob([bytes.slice().buffer]).stream(), 'model/gltf-binary') });
+    const open = vi.spyOn(store, 'open');
+    await content.withFirstRestoreTextures(async () => {
+      await content.verify(refs);
+      await content.verify(refs);
+      expect(open).toHaveBeenCalledTimes(4);
+      expect(pngDecoder).toHaveBeenCalledOnce();
+      expect((await pngDecoder.mock.results[0]!.value).close).toHaveBeenCalledOnce();
+      expect(jpegDecoder).toHaveBeenCalledOnce();
+    });
+    await content.verify(refs);
+    expect(pngDecoder).toHaveBeenCalledTimes(2);
+    expect(jpegDecoder).toHaveBeenCalledTimes(2);
+    const badClose = vi.fn(() => { throw Error('failed to close'); });
+    pngDecoder.mockImplementationOnce(async bytes => ({ ...await fixturePngDecoder(bytes), close: badClose }));
+    await expect(content.withFirstRestoreTextures(() => content.verify(refs))).rejects.toThrow('failed to close');
+    await content.withFirstRestoreTextures(() => content.verify(refs));
+    expect(pngDecoder).toHaveBeenCalledTimes(4);
+    expect(jpegDecoder).toHaveBeenCalledTimes(3);
+  });
+  it.each(['same length', 'missing'])('rejects %s damage after a stored GLB texture passed', async damage => {
+    const { fs, store } = firstWorkspaceRecipient(), bytes = glb(undefined, true);
+    const ref = await store.put(new Blob([bytes.slice().buffer]).stream(), 'model/gltf-binary');
+    const receipt = JSON.parse((await fs.readText(`v2/cas/sha256/${ref.digest.slice(0, 2)}/${ref.digest.slice(2)}.json`))!);
+    const path = `v2/cas/objects/${receipt.objectId}.bin`;
+    const content = new ValidationContent(fs, store, { ...budget, ...desktopStaticRasterLimits }, decode);
+    await content.withFirstRestoreTextures(async () => {
+      await content.verify([{...ref}]);
+      if (damage === 'missing') await fs.remove(path);
+      else { bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1; await fs.writeBytes(path, bytes); }
+      await expect(content.verify([{...ref}])).rejects.toThrow();
+    });
+  });
   it('cancels a pending photo-return stream without accepting partial bytes or locking the next read', async () => {
     const cancel = vi.fn();
     const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(Uint8Array.of(1)); }, cancel });

@@ -424,7 +424,7 @@ describe('disconnected Scene domain (pure portions of SCN-DOM-01–09, not devic
           avcMedia: ['./validation'],
           hevcMedia: ['./validation'],
           heic: ['./mediaContainer','./validation','./hevcMedia','../viewer/rasterResources'],
-          glb: ['three-compat-180', '../domain/values', './png', './glbMaterials', './validation', './jpeg', '../viewer/rasterResources'],
+          glb: ['three-compat-180', '../nativeGs/sha256', '../domain/values', './png', './glbMaterials', './validation', './jpeg', '../viewer/rasterResources'],
           glbMaterials: ['../domain/values', './validation'],
           gsPly: ['../nativeGs/sha256', '../../docs/specs/profiles/gs-ply-f32le-sh0-4-1.profile.json?raw', '../../docs/specs/profiles/gs-ply-f32le-sh0-4-1.goldens.json?raw', '../domain/gsSource', '../domain/projectRecordFields', '../domain/values', './validation'],
           pointPly: ['./meshSource', './gsPly', '../../docs/specs/profiles/point-ply-rgb-1.profile.json?raw', '../domain/values', './validation', './glb', '../domain/pointPresentation'],

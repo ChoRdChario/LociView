@@ -95,6 +95,13 @@ check does not demonstrate a native Files download or measure peak memory.
 
 ## One-copy check report
 
+Check 9 can record the last observed restore substep in a foreground run that
+was interrupted. Use only fixed event IDs and observed document time. Keep
+the previous event IDs, row and report limits. A measurement callback is not
+proof of success. No raw timing details or project fields may enter the log.
+An absent observer must not change storage, navigation or the test outcome.
+Test the packaged happy path, interrupted visit and report sanitization.
+
 Copy one result from the explicit test, including after an interrupted visit.
 The normal outcome and per-stage durations remain available. The copied
 report adds only fixed observations from the real check controls: preparation

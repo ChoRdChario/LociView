@@ -45,14 +45,35 @@ export function addLifecycle(report, signal) {
   report.life = mask | (1 << signal);
   return true;
 }
+// Ordered numeric IDs. Timing callbacks also run on failure, so these are observations only.
+export const restorePhases = [
+  ['restore.first.initialize.start', '保存先の初期化'],
+  ['metadata.restore.input', '復元元の読み取り'],
+  ['metadata.restore.namespace', '保存先の確認'],
+  ['metadata.restore.inspect-input', '元の記録と素材の検査'],
+  ['metadata.models.fact.representation.executor', '保存したモデルの検査'],
+  ['metadata.models.fact.family-envelope.executor', 'モデルの範囲の検査'],
+  ['metadata.resume.model-stage', '記録と素材の保存'],
+  ['metadata.resume.before-journal-bodies', '履歴記録前の素材照合'],
+  ['metadata.resume.journal-stage', '復旧用の履歴の記録'],
+  ['metadata.resume.prepared-bodies', '履歴記録後の素材照合'],
+  ['metadata.resume.restore-journal', '復旧用の履歴の照合'],
+  ['metadata.resume.restore-bodies', '全素材の照合'],
+  ['metadata.resume.persist-readback', '記録の読み戻し'],
+  ['metadata.resume.publish', '復元内容の確定'],
+  ['metadata.resume.published-readback', '確定後の照合'],
+  ['restore.first.display.start', '表示の準備'],
+  ['restore.first.select.start', '復元先の選択'],
+  ['restore.first.adopt.start', 'プロジェクトの切り替え'],
+];
 const duration = ms => Number.isFinite(ms) && ms >= 0 && ms < 86_400_000 ? (ms / 1000).toFixed(2) + ' 秒' : null;
 
-export function diagnosticReport(report, { stages, reasons, titles, checkpoints, asset, freshNavigation, startError }) {
+export function diagnosticReport(report, { stages, reasons, titles, checkpoints, asset, freshNavigation, startError, lastRestore }) {
   // Never serialize a stored object or copy DOM output. Build from finite static labels and validated scalars.
   const known = (map, code, fallback = '') => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : fallback;
   if (startError && !report) return ['LociView · Safari', '検証を開始できません',
     known(reasons, startError, reasons.error), '観測：実行を開始できませんでした。'].join('\n');
-  const revision = /^[^ ]+ · (検証[1-8])$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
+  const revision = /^[^ ]+ · (検証[1-9])$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
   const build = revision ? (report.build.startsWith(asset + ' · ') ? asset + ' · ' : '') + revision : '版番号なし';
   const width = /^(\d{2,4}) × \d{2,4}$/.exec(typeof report.size === 'string' ? report.size : '');
   const layout = width ? Number(width[1]) < 680 ? '狭い画面' : '広い画面' : '画面幅未記録';
@@ -84,6 +105,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
       ?? ((elapsed === null ? duration(report.stoppedAfter) : null) || '未完了'))
       + (observed.length ? ' ｜観測：' + observed.join('、') : ''));
   }
+  if (phase && report.current === 'restore' && lastRestore) lines.push('復元中に最後に観測した処理：' + lastRestore);
   const events = list(lifecycle, report.life);
   if (events.length) lines.push('ページの観測：' + events.join('、'));
   if (report.dirty === true) lines.push('検証用コピー：後片付けの完了は未確認。');
