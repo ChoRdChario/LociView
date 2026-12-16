@@ -128,3 +128,14 @@ no fabricated rows or timestamps. A small local trace keeps the first eight
 and newest 184 rows on overflow and reports the dropped count. The copier
 revalidates fixed row shapes and scalars rather than serializing saved objects.
 The same output is available for manual selection if the browser denies copy.
+
+### Check document binding
+
+The check document must keep its storage and lock bindings in place through
+asynchronous Desktop startup. Do not rely on a method override on a temporary
+StorageManager wrapper. Before handing over an input, verify that Desktop
+opened the per-run directory. Verify the same binding on intentional reload.
+If binding or verification fails, stop the check. No fallback to the ordinary
+root or filtering of restore errors is permitted. Test changing manager
+references during startup, a rejected binding, preservation of ordinary data,
+and the normal photo, save and reload journey.

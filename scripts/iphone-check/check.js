@@ -1,10 +1,10 @@
-import { clearCheck, isolate, probe, withOwner } from './storage.js';
-import { exercise, cancelExercise } from './exercise.js';
-import { addMark, addLifecycle, diagnosticReport, recoveryCodes } from './diagnostics.js';
-import { appendTrace, executionLog, externalKind, newTrace, readTrace, traceClock } from './execution.js';
+import { clearCheck, isolate, probe, withOwner } from './storage.js?v=8';
+import { exercise, cancelExercise } from './exercise.js?v=8';
+import { addMark, addLifecycle, diagnosticReport, recoveryCodes } from './diagnostics.js?v=8';
+import { appendTrace, executionLog, externalKind, newTrace, readTrace, traceClock } from './execution.js?v=8';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証7';
+const revision = '検証8';
 document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
@@ -211,7 +211,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証[1-7])$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証[1-8])$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -385,12 +385,18 @@ async function run(handoff, file) {
   void screenOn();
   try {
     if (!handoff) await step('clean', () => clearCheck(mark));
-    await step('storage', async () => {
-      const directory = await isolate(!!handoff, report.nonce, file ? inspection : undefined);
+    const scope = await step('storage', async () => {
+      const isolated = await isolate(!!handoff, report.nonce, file ? inspection : undefined);
+      if (typeof isolated?.verify !== 'function') throw Error('isolation');
       mark(0);
-      await probe(directory, mark);
+      await probe(isolated.directory, mark);
+      return isolated;
     });
-    const target = await exercise({ step, entry, file, resume: handoff?.target, report, mark });
+    const verifyStorage = () => {
+      scope.verify();
+      traceOnly('lifecycle', 9);
+    };
+    const target = await exercise({ step, entry, file, resume: handoff?.target, report, mark, verifyStorage });
     if (leaving) return;
     report.current = handoff ? 'cleanup' : 'reload';
     if (handoff) report.state = 'finishing';

@@ -1,4 +1,4 @@
-import { details, recoveryCodes } from './diagnostics.js';
+import { details, recoveryCodes } from './diagnostics.js?v=8';
 
 // Positional IDs are part of the schema. Do not reorder or reinterpret them.
 const schema = 'lociview.safari-check.trace/1';
@@ -22,7 +22,8 @@ const marks = {
   readback: ['same_pin_selected', 'body_control_ready', 'saved_body_equal'],
 };
 const life = ['hidden', 'unexpected_pagehide', 'verify_reload_requested', 'verify_handoff_accepted',
-  'cleanup_reload_requested', 'cleanup_started', 'cleanup_calls_returned', 'cleanup_handoff_accepted', 'cleanup_rejected'];
+  'cleanup_reload_requested', 'cleanup_started', 'cleanup_calls_returned', 'cleanup_handoff_accepted', 'cleanup_rejected',
+  'app_storage_verified'];
 const navigation = ['unknown', 'navigate', 'reload', 'back_forward', 'invalid_handoff'];
 const internal = recoveryCodes.map(code => 'restore-' + code);
 if (Object.entries(marks).some(([stage, codes]) => codes.length !== details[stage].length))
@@ -72,7 +73,7 @@ export function appendTrace(trace, clock, event, stage, value, reasons) {
 export function externalKind(value) { return Math.max(0, navigation.indexOf(value)); }
 export function executionLog(report, { asset, reasons, startError }) {
   const trace = readTrace(report?.trace, reasons);
-  const match = /^([^ ]+) · (検証[1-7])$/.exec(typeof report?.build === 'string' ? report.build : '');
+  const match = /^([^ ]+) · (検証[1-8])$/.exec(typeof report?.build === 'string' ? report.build : '');
   const build = { module: match?.[1] === asset ? asset : null, checker: match?.[2] ?? null };
   const bytes = report?.backupBytes;
   const source = report ? { type: report.sample === true ? 'sample' : 'backup',

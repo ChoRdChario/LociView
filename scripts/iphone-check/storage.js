@@ -36,13 +36,14 @@ export async function clearCheck(note = () => {}) {
 }
 
 function bind(object, key, value) {
-  Object.defineProperty(object, key, { value });
+  try { Object.defineProperty(object, key, { value, configurable: false, writable: false }); }
+  catch { throw Error('isolation'); }
   if (object[key] !== value) throw Error('isolation');
 }
 
 export async function isolate(resume, nonce, inspection) {
   if (!/^[a-f0-9-]{36}$/.test(nonce)) throw Error('isolation');
-  const storage = navigator.storage, locks = navigator.locks, databases = window.indexedDB;
+  const browser = window.navigator, storage = browser.storage, locks = browser.locks, databases = window.indexedDB;
   const root = await storage.getDirectory();
   // The reserved parent is the existing cleanup boundary, not an app workspace.
   // Match the OPFS generation to the already validated IndexedDB nonce.
@@ -64,13 +65,28 @@ export async function isolate(resume, nonce, inspection) {
   // it a restore target. Reload keeps this run's nonce. Cleanup still owns
   // every check database, including names from older builds.
   const runPrefix = prefix + nonce + ':';
-  const request = locks.request.bind(locks);
+  // Pin the document's entry points, not methods on transient native wrappers.
+  // Desktop obtains its own references after asynchronous module initialization.
+  let opened = false;
+  const scopedStorage = Object.freeze({
+    getDirectory: async () => { opened = true; return directory; },
+    estimate: typeof storage.estimate === 'function' ? storage.estimate.bind(storage) : undefined,
+  });
+  const scopedLocks = Object.freeze({
+    request(name, ...options) {
+      if (inspection?.active) { inspection.requested = true; inspection.note(2); }
+      return locks.request(prefix + name, ...options);
+    },
+  });
+  bind(window, 'navigator', browser);
+  bind(browser, 'storage', scopedStorage);
+  bind(browser, 'locks', scopedLocks);
   const settings = new Map();
   bind(window, 'localStorage', {
     getItem: key => settings.get(key) ?? null,
     setItem: (key, value) => settings.set(key, String(value)),
   });
-  bind(window, 'indexedDB', {
+  const scopedDatabases = Object.freeze({
     databases: async () => {
       let entries;
       try { entries = await databases.databases(); }
@@ -90,14 +106,16 @@ export async function isolate(resume, nonce, inspection) {
     open: (name, ...options) => databases.open(runPrefix + name, ...options),
     cmp: databases.cmp.bind(databases),
   });
-  bind(locks, 'request', (name, ...options) => {
-    if (inspection?.active) { inspection.requested = true; inspection.note(2); }
-    return request(prefix + name, ...options);
-  });
-  bind(storage, 'getDirectory', async () => directory);
-  if (navigator.locks !== locks || indexedDB === databases ||
-      await navigator.storage.getDirectory() !== directory) throw Error('isolation');
-  return directory;
+  bind(window, 'indexedDB', scopedDatabases);
+  // Probe the handle directly. Only a subsequent request by the application
+  // may satisfy the mount check; the probe itself must not count.
+  return {
+    directory,
+    verify() {
+      if (!opened || navigator !== browser || navigator.storage !== scopedStorage ||
+          navigator.locks !== scopedLocks || indexedDB !== scopedDatabases) throw Error('isolation');
+    },
+  };
 }
 
 export async function probe(directory, note) {

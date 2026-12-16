@@ -129,7 +129,9 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証7');
+    expect(log.build.checker).toBe('検証8');
+    expect(log.rows.filter(row => log.encoding.events[row[2]] === 'lifecycle' &&
+      log.encoding.lifecycle[row[4] as number] === 'app_storage_verified').map(row => row[0])).toEqual([0, 1]);
     expect(log.rows.at(-1)![0]).toBe(2);
     expect(log.dropped).toBe(0);
     expect(log.interDocumentGapMeasured).toBe(false);
@@ -149,6 +151,20 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     expect(ordinary.url()).toBe(project);
     expect({violations, remote, errors}).toEqual({violations:[],remote:[],errors:[]});
   } finally { await ctx.close(); }
+});
+
+test('A check that cannot pin storage stops before importing Desktop', async ({page}) => {
+  const imports: string[] = [];
+  page.on('request', r => { if (/\/assets\/main-.*\.js/.test(r.url())) imports.push(r.url()); });
+  await page.goto(server.url + path);
+  await page.evaluate(() => {
+    const manager = navigator.storage;
+    Object.defineProperty(navigator, 'storage', { configurable: false, get: () => manager });
+  });
+  await page.locator('#start').click();
+  await cleanResult(page, 'failed');
+  await expect(page.locator('#message')).toContainText('検証用の保存領域を分けられません');
+  expect(imports).toEqual([]);
 });
 
 test('Zero-byte readback stops before starting the app and preserves unrelated OPFS data', async ({page}) => {
@@ -437,6 +453,15 @@ test('A downloaded backup is checked, restored and reopened using the file selec
   await expect(page.locator('#message')).toContainText('バックアップの復元で停止');
   expect(await page.evaluate(key => localStorage.getItem(key), storageKey)).not.toContain('private-restore-error');
   await listing('previous');
+  // Only the checker may access the original manager. A new wrapper returned
+  // during Desktop startup would otherwise bypass an instance-method override.
+  await page.evaluate(key => {
+    const store = localStorage, manager = navigator.storage;
+    const other = { getDirectory: async () => { throw Error('ordinary root requested'); } };
+    Object.defineProperty(navigator, 'storage', { configurable:true, get() {
+      return JSON.parse(store.getItem(key) ?? 'null')?.current === 'inspect' ? other : manager;
+    } });
+  }, storageKey);
   await select(buffer);
   // Simulate an emptied picker during asynchronous setup. Never substitute the sample.
   await page.evaluate(() => {

@@ -202,12 +202,13 @@ async function turnCamera(note) {
   note(3);
 }
 
-export async function exercise({ step, file, resume, entry, report, mark }) {
+export async function exercise({ step, file, resume, entry, report, mark, verifyStorage }) {
   const expected = '自動検証 ' + report.nonce;
   if (resume) history.replaceState(null, '', '?run=' + resume.run);
   const home = async () => {
     await import(entry);
     const sample = await until(() => button('サンプルで試す'));
+    verifyStorage();
     mark(0);
     return sample;
   };
@@ -234,6 +235,7 @@ export async function exercise({ step, file, resume, entry, report, mark }) {
         throw Error(backupFailure(status, 'restore', report));
       return button('閲覧する');
     }, 240000);
+    if (resume) verifyStorage();
     if (!/^[0-9a-f]{32}$/.test(project()) || resume && project() !== resume.run) throw Error('record');
     mark(resume ? 1 : file ? 5 : 2);
   }, openDeadline);
