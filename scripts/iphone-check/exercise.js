@@ -73,7 +73,7 @@ async function waitForPins(selected) {
 
 // Details can contain project data. Match known conditions locally and keep
 // only the fixed reason, never the application's text or the selected name.
-function backupFailure(status, fallback) {
+function backupFailure(status, fallback, report) {
   if (status.textContent.startsWith('保存容量が不足しています。')) return 'quota';
   if (status.textContent === 'バックアップと開く場所が一致しません。') return 'changed';
   const detail = app.querySelector('.lv-validation-status + .lv-failure-details:not([hidden]) pre, ' +
@@ -83,7 +83,8 @@ function backupFailure(status, fallback) {
   if (/^Invalid package control \((?:zip-crc|checksum|entry-table)\)$/.test(detail)) return 'fileMismatch';
   if (/^Metadata source invalid \(full-source-(?:invalid|budget|dependencies)\)$/.test(detail)) return 'history';
   if (/^Invalid package control \(backup-[a-z-]+\)$/.test(detail)) return 'inventory';
-  if (/^Metadata source invalid \(restore-(?:orphan-database|database-missing|database-list|absence-history)\)$/.test(detail)) return 'unmatched';
+  const recovery = /^Metadata source invalid \(restore-(orphan-database|database-missing|database-list|absence-history)\)$/.exec(detail);
+  if (recovery) { report.recoveryDetail = recovery[1]; return 'unmatched'; }
   if (/^Metadata source invalid \(restore-(?:original-not-absent|absence-provenance)\)$/.test(detail)) return 'destination';
   if (detail.startsWith('Metadata source invalid (')) return 'savedState';
   if (/^(?:Out of memory|Not enough memory)\.?$/i.test(detail)) return 'memory';
@@ -92,7 +93,7 @@ function backupFailure(status, fallback) {
 
 const idleStatus = () => app.querySelector('.lv-validation-status[aria-busy="false"]');
 
-async function prepareBackup(file) {
+async function prepareBackup(file, report) {
   if (!file.size) throw Error('fileEmpty');
   const picker = app.querySelector('input[type="file"][aria-label="ファイルを選択"]');
   try {
@@ -109,13 +110,13 @@ async function prepareBackup(file) {
     const restore = actions.find(el => el.textContent === 'このファイルから再開');
     if (restore) return restore;
     if (actions.some(el => el.textContent === '編集する')) throw Error('readOnly');
-    if (actions.length) throw Error(backupFailure(status, 'destination'));
+    if (actions.length) throw Error(backupFailure(status, 'destination', report));
     if (shown('.lv-conversion-choice').length) throw Error('conversion');
     if (shown('.lv-home-create, .lv-update-destination, .lv-review-workspace, .lv-review-opening').length)
       throw Error('format');
-    if (app.querySelector('.lv-home-picker[data-reselect="true"]')) throw Error(backupFailure(status, 'fileCheck'));
+    if (app.querySelector('.lv-home-picker[data-reselect="true"]')) throw Error(backupFailure(status, 'fileCheck', report));
     if (button('選択を取り消す') || shown('.lv-recovery-refusal').length)
-      throw Error(backupFailure(status, 'preparation'));
+      throw Error(backupFailure(status, 'preparation', report));
   }, 180000);
 }
 
@@ -194,7 +195,7 @@ export async function exercise({ step, file, resume, entry, report }) {
   const openDeadline = resume ? undefined : performance.now() + 420000;
   const restore = file && await step('inspect', async () => {
     await home();
-    return prepareBackup(file);
+    return prepareBackup(file, report);
   }, openDeadline);
   await step(resume ? 'reopen' : file ? 'restore' : 'load', async () => {
     if (resume) await import(entry);
@@ -204,7 +205,7 @@ export async function exercise({ step, file, resume, entry, report }) {
       if (modelFailed()) throw Error('model');
       const status = file && idleStatus();
       if (status && shown('.lv-first-restore-panel, .lv-recovery-refusal').length)
-        throw Error(backupFailure(status, 'restore'));
+        throw Error(backupFailure(status, 'restore', report));
       return button('閲覧する');
     }, 240000);
     if (!/^[0-9a-f]{32}$/.test(project()) || resume && project() !== resume.run) throw Error('record');

@@ -2,7 +2,7 @@ import { clearCheck, isolate, probe, withOwner } from './storage.js';
 import { exercise, cancelExercise } from './exercise.js';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証4';
+const revision = '検証5';
 document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
@@ -96,6 +96,10 @@ function display() {
     : report.state === 'passed' ? '再読み込み後も同じピンに保存した本文が残っています。' : incomplete + reasons[report.reason];
   if (!checking && Object.hasOwn(checkpoints, report.checkpoint))
     el('message').textContent += '（' + checkpoints[report.checkpoint] + '）';
+  // The text is fixed, never copy the DOM detail or database/project identifiers.
+  const recoveryDetail = ['orphan-database', 'database-missing', 'database-list', 'absence-history'].indexOf(report.recoveryDetail);
+  if (!checking && report.reason === 'unmatched' && recoveryDetail !== -1)
+    el('message').textContent += '［診断 R' + (1 + recoveryDetail) + '］';
   if (!checking && report.previousListing === true)
     el('message').textContent += '一覧に残っていた別の検証データは分けて扱いました。';
   const when = new Date(report.created).toLocaleString('ja-JP');
