@@ -56,8 +56,8 @@ export function sourceMaterialPanelsGlb(change?:(json:any)=>void,vertexAlpha=.8)
 }
 
 /** Embedded owned texture plus UVs; exercises bitmap lifetime on GPU recovery. */
-export function texturedTriangleGlb() {
-  const image=smallPng(), bin=new Uint8Array(60+image.length);
+export function texturedTriangleGlb(image=smallPng()) {
+  const bin=new Uint8Array(60+image.length);
   new Float32Array(bin.buffer,0,9).set([-1,0,0,1,0,0,0,2,0]);
   new Float32Array(bin.buffer,36,6).set([0,0,1,0,.5,1]);bin.set(image,60);
   return Buffer.from(serializeGlb({asset:{version:'2.0'},scene:0,scenes:[{nodes:[0]}],nodes:[{name:'Panel',mesh:0}],

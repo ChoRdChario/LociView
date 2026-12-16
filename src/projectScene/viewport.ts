@@ -2,6 +2,7 @@ import type { GsResidency,GsViewIntent } from '../viewer/gsDecodeQueue';
 import { pointVisibility } from './validationPointCoverage';
 import { pickPointAwareCreation } from './viewportPointPicking';
 import * as THREE from 'three';
+import { createTextureDetail } from './textureDetail';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { defaultPose, fittedPose, placementMatrix, projectBounds, switchProjection, type CameraPose, type RenderDisplay, type EditableDisplay } from './viewportModel';
 import { renderOwner, renderPlacement, isReadonlyModel, isSavedModel } from './modelTypes';
@@ -41,6 +42,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     for (const texture of [...rendererTextures]) if (!used.has(texture) && !saved.isGpuOnly?.(texture)) texture.dispose();
   };
   let rendererTarget: RasterLease | undefined;
+  let detail: ReturnType<typeof createTextureDetail> | undefined;
   let detachUpload: (() => void) | undefined;
   const fileModels=(rows:readonly RenderDisplay['models'][number][])=>rows.flatMap(m=>isReadonlyModel(m)||isSavedModel(m)?[m]:[]);
   const wantedModels = (next: RenderDisplay) => fileModels(saved.demand ? next.models.filter(m => !next.hiddenAssetIds?.includes(renderOwner(m))) : next.models);
@@ -61,6 +63,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     if (next && active) { released = false; saved.demand?.(wantedModels(next), photo); }
   };
   const trackTexture = (texture: THREE.Texture) => {
+    if (texture instanceof THREE.ExternalTexture) return;
     if (!renderer || !saved.rasterResources) { rendererTextures.add(texture); return; }
     if (rendererTextures.has(texture)) return;
     const image = texture.source.data as { width?: number; height?: number } | null;
@@ -121,7 +124,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     }
     renderer.setDrawingBufferSize(w, h, 1);
   }
-  let pickEpoch = 0;
+  let pickEpoch = 0, textureSwap = false;
   let coverageProbe: ReturnType<typeof createValidationCoverage> | null = null, coverageIssue: string | null = null;
   let gsRender:GsRenderPort|null=null,gsGeneration=0,gsPreparing=false,gsIssue:string|null=null,gsPreparationAbort:AbortController|null=null;
   let gizmo: ReturnType<typeof createPinGizmo<PinSurfaceTarget | ModelPlacementTarget>> | null = null;
@@ -210,6 +213,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     // Retire demand and surfaces before disposing their renderer. A new
     // renderer obtains fresh images from the checked source.
     detachUpload?.(); detachUpload = undefined;
+    textureSwap = false;
+    if (detail) { trackRetirement(detail.dispose()); detail = undefined; }
     const textures=[...rendererTextures],leases=[...textureLeases.values()];rendererTextures.clear();textureLeases.clear();
     cleanup([()=>saved.demand?.([]),()=>endNavigation(undefined,false),()=>oldGizmo?.dispose(),()=>oldControls?.dispose(),clearModels,
       ...textures.map(texture=>()=>texture.dispose()),...leases.map(lease=>()=>lease.release()),()=>oldRenderer?.dispose(),()=>oldTarget?.release()]);
@@ -245,7 +250,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         const newlyTracked: THREE.Texture[] = [];
         try {
           surface.setMaterialEffects(display.savedMaterials?.[id] ?? {},textures=>{
-            for(const texture of textures)if(!rendererTextures.has(texture)){trackTexture(texture);newlyTracked.push(texture);}
+            for(const texture of textures)if(!(texture instanceof THREE.ExternalTexture)&&!rendererTextures.has(texture)){trackTexture(texture);newlyTracked.push(texture);}
           });
           residentKeys.set(id,nextKey);
         } catch (error) {
@@ -419,6 +424,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     const before=()=>{for (const surface of resident.values()) if (surface.points) { const gl=renderer!.getContext(); surface.points.project(camera!,gsRender?.depthBits??gl.getParameter(gl.DEPTH_BITS) as number); }};
     if(gsRender){try{if(presentation&&smooth.length&&smoothLayout&&!smoothIssue)gsRender.render(scene,camera,before,frame=>drawSmooth(smooth,before,frame));else hideSmooth(smooth,()=>gsRender!.render(scene,camera!,before));}catch(e){gsIssue=errorText(e);clearSmooth();const failed=gsRender;gsRender=null;try{retireGs(failed);}catch(cleanup){gsIssue+=` ${errorText(cleanup)}`;}for(const s of sources){s.ready=false;s.issue=gsIssue;}pickEpoch++;serial++;notify();hideSmooth(smooth,()=>{before();renderer!.render(scene,camera!);});}}
     else if(presentation&&smooth.length)drawSmooth(smooth,before);else{before();renderer.render(scene,camera);}
+    textureSwap = false;
+    detail?.frame(models, camera, modelKey);
     if(presentation)canvas.dataset.compositionDocumentBytes=String(presentation.budget.used);
     // New draw owners have acquired their program refs before the old source table retires.
     for(const surface of resident.values())surface.materialFrameSeen?.();
@@ -487,14 +494,20 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
           gpuBytes: presentation.budget.available + presentation.budget.used + 1 }, '透過表示の資源');
         renderer = new THREE.WebGLRenderer({ canvas, antialias: true }); renderer.outputColorSpace = THREE.SRGBColorSpace;renderer.toneMapping=THREE.NoToneMapping;
         const owner = renderer;
-        detachUpload = saved.bindTextureUpload?.(texture => {
+        if (saved.rasterResources && saved.bindTextureUpload) {
+          detail = createTextureDetail(owner, saved.rasterResources, swapped => {
+            if (swapped) { pickEpoch++; textureSwap = true; }
+            visualDirty = true;
+          }, fail);
+        }
+        detachUpload = saved.bindTextureUpload?.(Object.assign((texture: THREE.Texture) => {
           if (renderer !== owner || owner.getContext().isContextLost()) throw Error('描画環境の復旧後に再試行してください。');
           trackTexture(texture);
           owner.initTexture(texture);
           const gl = owner.getContext();
           if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR)
             throw Error('モデルの原寸画像を転送できません。3D表示を再試行してください。');
-        });
+        }, detail ? { install: detail.install } : {}));
         if (entryPending) enterScene();
         else { pose = poses.get(display.sceneId) ?? pose; background = backgrounds.get(display.sceneId) ?? background; }
         installPose(); buildModels(); previewModels();
@@ -620,14 +633,14 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     },
     setPinPointerActive(next) { pinPointerActive = next; syncOrbit(); },
     pick(target, x, y) {
-      if (!active || disposed || !renderer || !camera || issue || contextLost || dragging || navigation || gizmo?.dragging || !display || display.readOnly || display.materialPreview) return null;
+      if (textureSwap || !active || disposed || !renderer || !camera || issue || contextLost || dragging || navigation || gizmo?.dragging || !display || display.readOnly || display.materialPreview) return null;
       try { if ([...resident.values()].some(s => s.points&&s.asset.visible&&s.points.object.visible)) { const hit = pointPick([target], x, y); reportPickIssue(); return coverageIssue ? null : hit?.position ?? null; }
         const sample = pickSample(x, y); if (!sample) return null;
         const current=display,currentCamera=camera;const result = presentedPick(()=>pickResidentSurface(current, target, resident, currentCamera, sample.ndc, sample.coverage)); reportPickIssue(); return coverageIssue ? null : result;
       } catch (error) { coverageIssue = errorText(error); reportPickIssue(); return null; }
     },
     pickCreation(targets, x, y) {
-      if (!active || disposed || !renderer || !camera || issue || contextLost || dragging || navigation || gizmo?.dragging || !display || display.readOnly || display.materialPreview) return null;
+      if (textureSwap || !active || disposed || !renderer || !camera || issue || contextLost || dragging || navigation || gizmo?.dragging || !display || display.readOnly || display.materialPreview) return null;
       try { if ([...resident.values()].some(s => s.points&&s.asset.visible&&s.points.object.visible)) { const hit = pointPick(targets, x, y); reportPickIssue(); return coverageIssue ? null : hit; }
         const sample = pickSample(x, y); if (!sample) return null;
         const current=display,currentCamera=camera;const result = presentedPick(()=>pickResidentCreation(current, targets, resident, currentCamera, sample.ndc, sample.coverage)); reportPickIssue(); return coverageIssue ? null : result;
@@ -649,7 +662,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       const loading=Boolean(smoothPending||pendingGsTarget&&!blockedFailures.length||!issue&&(!renderer||!camera)||pending.length&&display?.models.some(model=>loadState(model)?.phase==='loading')||gsPreparing||[...resident.values()].some(s=>s.asset.visible&&s.gs&&!s.gs.ready&&(!s.gs.issue||s.gs.preparing||s.gs.issue==='GSの表示を準備しています。')));
       return { token: JSON.stringify([serial, display?.sceneId, display?.projectFrameId, display?.bounds, width, height, pose, background]),
         display: display ?? undefined,
-        pickToken: display?.materialPreview ? undefined : String(pickEpoch),
+        pickToken: textureSwap || display?.materialPreview ? undefined : String(pickEpoch),
         placementNotice: alphaPicking && !display?.readOnly ? presentation ? '透過の面は位置指定に使えません。座標で調整できます。' : '半透明・切り抜きの面は位置指定に使えません。座標で調整できます。' : null,
         ready: Boolean(active && renderer && camera && !issue&&!capacityIssue&&!pendingGsTarget&&!pending.length), cameraReady:Boolean(active&&renderer&&camera&&controls&&!issue&&!contextLost&&display), loading, issue,retryAvailable:failedResident||!!blockedFailures.length||!!modelFailures.size||!!capacityIssue||!!gsIssue||!!smoothIssue||[...resident.values()].some(s=>s.gs?.issue!==null&&s.gs?.issue!==undefined&&!s.gs.preparing&&s.gs.issue!=='GSの表示を準備しています。'),
         drawingNotice: smoothPresented ? (smoothLayout && smoothLayout.renderScale < Math.min(1, 2 / (rawPixelRatio || 1))

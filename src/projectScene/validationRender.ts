@@ -48,7 +48,10 @@ export interface SavedModelResidentPort {
 export interface ValidationResidentCache extends SavedModelResidentPort { prepare(versions: readonly DisplayModelVersion[]): Promise<void>;
   readonly ready:Promise<void>;
   validate(c: ValidationModelClosure, effects?: ValidationMaterialEffects): void }
-type TextureUpload = (texture: THREE.Texture) => void;
+type TextureUpload = ((texture: THREE.Texture) => void) & {
+  install?: (root: THREE.Object3D, textures: Set<THREE.Texture>, image: Blob, bitmap: ImageBitmap,
+    current: () => boolean) => Promise<boolean>;
+};
 interface PendingImage {
   readonly data: ArrayBuffer;
   readonly type: 'image/png' | 'image/jpeg';
@@ -109,7 +112,7 @@ export async function decodeValidationModel(source: ValidatedGlb, signal?: Abort
   source = { ...structuredClone(metadata), bytes: ownedBytes };
   const shapes = resources && source.raster?.images.length ? source.raster.images : undefined;
   // Each binding has a distinct identity, even when several images have the same size.
-  const staged = serial && gpuOnly && !proofOnly && shapes && shapes.length > 1;
+  const staged = serial && gpuOnly && !proofOnly && shapes && (shapes.length > 1 || shapes.some(s => s.width * s.height > 1024 * 1024));
   const proofImages = proofOnly || staged ? shapes?.map(({ width, height }) => ({ width, height })) : undefined;
   // Only the old material table can use dimensions on a visible model.
   // The real display loader below must still decode and match every bound image.
@@ -336,12 +339,17 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
           const image = images.pop()!;
           await resources.decode('retry', async signal => {
             if (!current()) return;
-            const bitmap = await createImageBitmap(new Blob([image.data], { type: image.type }),
-              { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+            const source = new Blob([image.data], { type: image.type });
+            // Opaque JPEG has no alpha to preserve. Avoid a full-surface
+            // premultiplication conversion on WebKit's first band draw.
+            const opaqueBands = send.install && image.type === 'image/jpeg' && image.width * image.height > 1024 * 1024;
+            const bitmap = await createImageBitmap(source,
+              { premultiplyAlpha: opaqueBands ? 'default' : 'none', colorSpaceConversion: 'none' });
             try {
               signal.throwIfAborted();
               if (!current()) return;
               if (bitmap.width !== image.width || bitmap.height !== image.height) throw Error('保存した画像の寸法が一致しません。');
+              if (send.install && await send.install(model.root, image.textures, source, bitmap, () => current() && !signal.aborted)) return;
               // GLTFLoader clones can share one Source. Set all aliases before initializing any of them.
               for (const texture of image.textures) texture.source.data = bitmap;
               for (const texture of image.textures) {

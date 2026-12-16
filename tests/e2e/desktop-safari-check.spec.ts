@@ -82,6 +82,21 @@ test('Only private packaging adds the check and the root stays byte identical', 
   expect(html).not.toContain('src="/assets/main-');
 });
 
+test('A mismatched check module cannot start, resume or overwrite the previous result', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(key => localStorage.setItem(key, 'previous'), storageKey);
+  await page.route('**/execution.js?*', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replace(/13-[a-f0-9]{16}/, 'stale') });
+  });
+  await page.goto(server.url + path);
+  await expect(page.locator('#check-loading')).toContainText('検証ページが更新されました');
+  await expect(page.locator('#start')).toBeDisabled();
+  expect(await page.evaluate(key => localStorage.getItem(key), storageKey)).toBe('previous');
+  expect(errors).toEqual(['Safari check version mismatch']);
+});
+
 for (const touch of [false, true]) test('Private Safari check works alongside ordinary work ' + (touch ? 'touch' : 'PC'), async ({ browser }, info) => {
   const ctx = await browser.newContext({ viewport: touch ? { width:390, height:664 } : { width:1280, height:720 },
     isMobile:touch, hasTouch:touch, serviceWorkers:'block' });
@@ -111,13 +126,16 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const page = await ctx.newPage();
     await page.goto(server.url + path + '?mode=native-gs&run=00000000000000000000000000000000#start');
     await expect(page.locator('#start')).toBeEnabled();
-    expect(page.url()).toBe(server.url + path);
+    const stamp = await page.locator('script[data-desktop]').getAttribute('data-version');
+    expect(stamp).toMatch(/^13-[a-f0-9]{16}$/);
+    expect(page.url()).toBe(server.url + path + '?v=' + stamp);
     await expect(page.locator('#app')).toBeEmpty();
     await page.screenshot({path:info.outputPath('start.png')});
     await page.getByRole('radio', { name:touch ? '8回' : '1回' }).check();
     const start = page.getByRole('button', {name:'自動検証を開始'});
     if (touch) await start.tap(); else await start.press('Enter');
     await cleanResult(page, 'passed');
+    expect(page.url()).toBe(server.url + path + '?v=' + stamp);
     await expect(page.locator('#steps li').filter({hasText:'同じピンに戻る'})).toHaveCount(touch ? 8 : 1);
     await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
     const oneCopy = await copyOnce(page, touch);
@@ -129,7 +147,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証12');
+    expect(log.build.checker).toBe('検証13');
     expect(log.rows.filter(row => log.encoding.events[row[2]] === 'lifecycle' &&
       log.encoding.lifecycle[row[4] as number] === 'app_storage_verified').map(row => row[0])).toEqual([0, 1]);
     expect(log.rows.at(-1)![0]).toBe(2);
@@ -287,12 +305,12 @@ for (const action of ['cancel', 'timeout', 'hide']) test('A stalled photo remain
   expect(dialogs).toEqual([]);
 });
 
-for (const fault of ['revision', 'hidden'] as const) test('Final cleanup cannot pass after ' + fault, async ({page}) => {
+for (const fault of ['revision', 'stamp', 'hidden'] as const) test('Final cleanup cannot pass after ' + fault, async ({page}) => {
   await page.addInitScript(({key, fault}) => {
     const handoff = JSON.parse(sessionStorage.getItem(key) ?? 'null');
     if (handoff?.next !== 'cleanup') return;
-    if (fault === 'revision') {
-      delete handoff.revision;
+    if (fault !== 'hidden') {
+      delete handoff[fault];
       sessionStorage.setItem(key, JSON.stringify(handoff));
     } else {
       const list = indexedDB.databases.bind(indexedDB);
@@ -624,17 +642,24 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
     let restore = api.newTrace();
     for (let i=0;i<300;i++)
       restore = api.appendTrace(restore, {start:performance.now(), doc:0, ms:i*100}, 'restore_image', 'restore', i%3, reasons);
+    let bands = api.newTrace();
+    for (let i=0;i<800;i++)
+      bands = api.appendTrace(bands, {start:performance.now(), doc:0, ms:i*100}, 'draw_phase', 'stage', i%9, reasons);
     const recorded = {sample:true, state:'failed', reason:'storage', trace};
     const output = api.executionLog(recorded, {asset:'main-DK3HUzcU.js', reasons});
     const oldOutput = api.executionLog({sample:true, state:'failed', reason:'storage'}, {asset:'main-DK3HUzcU.js', reasons});
     const interrupted = api.appendTrace(api.readTrace(restore, reasons), {start:performance.now(), doc:1, ms:30000}, 'restore_image', 'restore', 0, reasons);
     const report = {current:'restore', trace:interrupted};
     const failed = api.appendTrace(interrupted, {start:performance.now(), doc:1, ms:31000}, 'restore_image', 'restore', 10, reasons);
-    return {trace, output, oldOutput, restore, last:api.lastDrawPhase(report, reasons),
+    return {trace, output, oldOutput, restore, bands:api.readTrace(bands, reasons), last:api.lastDrawPhase(report, reasons),
       count:JSON.parse(api.executionLog(report, {asset:'a', reasons})).restoreImageRequests,
       failure:api.lastDrawPhase({...report,trace:failed}, reasons),
       invalid:api.readTrace({...restore,restoreImageRequests:'private-data'}, reasons).restoreImageRequests};
   }, server.url+'safari-check/execution.js');
+  expect(result.bands.rows).toHaveLength(24);
+  expect(result.bands.drawEventsSampled).toBe(true);
+  expect(result.bands.rows[0][1]).toBe(0);
+  expect(result.bands.rows.at(-1)[1]).toBe(79900);
   expect(result.count).toBe(101);
   expect(result.last).toContain('画像の展開を開始（展開要求の観測 101 回）');
   expect(result.failure).toContain('画像の展開に失敗');

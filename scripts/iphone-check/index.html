@@ -8,8 +8,8 @@
   <meta name="robots" content="noindex,nofollow">
   <title>Safari 自動検証 · LociView</title>
   <!-- app style -->
-  <link rel="stylesheet" href="./check.css">
-  <script type="module" src="./check.js?v=12" data-desktop="__APP_ENTRY__"></script>
+  <link rel="stylesheet" href="./check.css?v=__CHECK_VERSION__">
+  <script type="module" src="./check.js?v=__CHECK_VERSION__" data-version="__CHECK_VERSION__" data-desktop="__APP_ENTRY__"></script>
 </head>
 <body>
   <div id="app" inert></div>
@@ -24,6 +24,7 @@
         <span>非公開テスト</span>
       </header>
       <h1>Safari 自動検証</h1>
+      <p id="check-loading" role="status">検証ページの準備中です。進まない場合は最新のリンクから開き直してください。</p>
       <div id="report" hidden>
         <h2 id="outcome" role="status"></h2>
         <p id="message"></p>

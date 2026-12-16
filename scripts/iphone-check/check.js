@@ -1,10 +1,13 @@
-import { clearCheck, isolate, probe, withOwner } from './storage.js?v=12';
-import { exercise, cancelExercise } from './exercise.js?v=12';
-import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=12';
-import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=12';
+import { clearCheck, isolate, probe, withOwner } from './storage.js?v=__CHECK_VERSION__';
+import { exercise, cancelExercise } from './exercise.js?v=__CHECK_VERSION__';
+import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=__CHECK_VERSION__';
+import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=__CHECK_VERSION__';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証12';
+const revision = '検証13';
+const stamp = '__CHECK_VERSION__';
+const checkPath = location.pathname + '?v=' + stamp;
+document.getElementById('check-loading').hidden = true;
 document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
@@ -212,7 +215,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[012]))$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[0123]))$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -273,7 +276,7 @@ function observeRestore() {
       }
     });
     observer.observe({ entryTypes: ['measure'] });
-    history.replaceState(history.state, '', '?timings=1');
+    history.replaceState(history.state, '', checkPath + '&timings=1');
     return observer;
   } catch { observer?.disconnect(); }
 }
@@ -313,7 +316,7 @@ function observeDrawing(stage, failed) {
   watch(window.ImageBitmap?.prototype, 'close', null, 2);
   const gl = window.WebGL2RenderingContext?.prototype;
   watch(gl, 'texStorage2D', 3, 4, args => args[1] > 1);
-  watch(gl, 'texSubImage2D', 5, 6, args => typeof ImageBitmap === 'function' && args.at(-1) instanceof ImageBitmap);
+  watch(gl, 'texSubImage2D', 5, 6, args => (typeof ImageBitmap === 'function' && args.at(-1) instanceof ImageBitmap) || args.at(-1) instanceof ImageData);
   watch(gl, 'generateMipmap', 7, 8);
   return () => {
     active = false;
@@ -361,8 +364,8 @@ async function step(stage, work, deadline) {
 function navigate(next, target) {
   const ticket = crypto.randomUUID();
   try {
-    sessionStorage.setItem(key, JSON.stringify({ next, target, nonce: report.nonce, ticket, entry, revision, at: Date.now() }));
-    history.replaceState({ ticket }, '', location.pathname);
+    sessionStorage.setItem(key, JSON.stringify({ next, target, nonce: report.nonce, ticket, entry, revision, stamp, at: Date.now() }));
+    history.replaceState({ ticket }, '', checkPath);
   }
   catch { storageFailure(); return; }
   life(next === 'verify' ? 2 : 4);
@@ -429,9 +432,9 @@ async function run(handoff, file) {
     if (handoff.next === 'cleanup' && ['finishing', 'failed', 'stopped'].includes(report.state)) {
       clock = traceClock(report.trace);
       traceOnly('lifecycle', 7);
-      return cleanup(handoff.revision === revision);
+      return cleanup(handoff.revision === revision && handoff.stamp === stamp);
     }
-    if (handoff.revision !== revision || handoff.next !== 'verify' || report.state !== 'running' || report.current !== 'reload' ||
+    if (handoff.stamp !== stamp || handoff.revision !== revision || handoff.next !== 'verify' || report.state !== 'running' || report.current !== 'reload' ||
         !/^[a-f0-9]{32}$/.test(handoff.target?.run) || typeof handoff.target.pin !== 'string' ||
         !handoff.target.pin || handoff.target.pin.length > 256) throw Error('interrupted');
     clock = traceClock(report.trace);
@@ -567,7 +570,7 @@ new MutationObserver(() => {
 
 try {
   const ticket = history.state?.ticket;
-  history.replaceState(null, '', location.pathname);
+  history.replaceState(null, '', checkPath);
   store = window.localStorage;
   if (!navigator.locks || !navigator.storage?.getDirectory || !window.indexedDB?.databases) throw Error('isolation');
   const handoff = JSON.parse(sessionStorage.getItem(key) ?? 'null');

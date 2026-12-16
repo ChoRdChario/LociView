@@ -5,7 +5,7 @@ const button = text => shown('button').find(el => !el.disabled && (el.getAttribu
 const pins = () => shown('.lv-project-stage button[data-caption-id]').filter(el => !el.disabled);
 const active = id => pins().find(pin => pin.dataset.captionId === id && pin.getAttribute('aria-pressed') === 'true');
 const stageCanvas = () => shown('canvas[aria-label="3Dモデルの表示"]')[0];
-const ready = () => stageCanvas()?.getAttribute('aria-busy') === 'false';
+const ready = (canvas = stageCanvas()) => canvas?.getAttribute('aria-busy') === 'false' && canvas.dataset.textureDetail !== 'pending';
 const modelFailed = () => app.querySelector('.lv-validation-content > button:not([hidden])')?.textContent === 'モデルを再読み込み';
 const body = () => shown('.lv-caption-detail textarea').find(el => !el.disabled && !el.readOnly);
 const saveState = () => app.querySelector('.lv-caption-detail [data-save-state]')?.dataset.saveState;
@@ -59,7 +59,7 @@ async function waitForPins(selected, note) {
     if (selected && app.querySelector('dialog[open]')) { waiting = 'photoOpen'; return false; }
     const canvas = stageCanvas();
     const busy = canvas?.getAttribute('aria-busy');
-    const prepared = busy === 'false';
+    const prepared = ready(canvas);
     if (canvas) note(2);
     if (busy === 'true') note(3);
     if (prepared) note(4);
@@ -198,13 +198,14 @@ async function turnCamera(note) {
   const before = geometry();
   note(2);
   axis.click();
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   await until(() => ready() && axis.getAttribute('aria-pressed') === 'true' && geometry() !== before);
   note(3);
 }
 
 export async function exercise({ step, file, resume, entry, report, mark, verifyStorage }) {
   const expected = '自動検証 ' + report.nonce;
-  if (resume) history.replaceState(null, '', '?run=' + resume.run);
+  if (resume) history.replaceState(null, '', '?v=__CHECK_VERSION__&run=' + resume.run);
   const home = async () => {
     await import(entry);
     const sample = await until(() => button('サンプルで試す'));

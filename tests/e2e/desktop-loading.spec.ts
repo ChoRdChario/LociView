@@ -8,6 +8,67 @@ import {BackupArchive} from '../../src/projectPackage/backupArchive';
 import {validationMetadataLimits} from '../../src/projectFiles/validation';
 import {smallPng,texturedTriangleGlb} from './fixtures';
 
+
+test('A single large PNG streams in bounded bands and releases the close-up on zoom out', async ({ page }) => {
+  const server = await ownedServer('desktop-dist');
+  const errors: string[] = [];
+  page.on('pageerror', e => errors.push(e.message));
+  try {
+    await page.goto(server.url);
+    const png = await page.evaluate(() => {
+      const gl = WebGL2RenderingContext.prototype;
+      const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, retired: 0 };
+      const upload = gl.texSubImage2D, allocate = gl.texStorage2D, free = gl.deleteTexture;
+      const large = new Set<WebGLTexture>();
+      gl.texSubImage2D = function (this: WebGL2RenderingContext, ...args: any[]) {
+        const pixels = args.at(-1);
+        if (pixels instanceof ImageBitmap || pixels instanceof ImageData) {
+          state.max = Math.max(state.max, pixels.width * pixels.height * 4);
+          state.transfers++;
+        }
+        return Reflect.apply(upload, this, args);
+      };
+      gl.texStorage2D = function (target, levels, format, width, height) {
+        if (width === 2048 && height === width && levels === 12) {
+          state.full++;
+          large.add(this.getParameter(this.TEXTURE_BINDING_2D));
+        }
+        return allocate.call(this, target, levels, format, width, height);
+      };
+      gl.deleteTexture = function (texture) {
+        if (texture && large.delete(texture)) state.retired++;
+        return free.call(this, texture);
+      };
+      const image = document.createElement('canvas');
+      image.width = image.height = 2048;
+      const ctx = image.getContext('2d')!;
+      ctx.fillStyle = '#187ba5'; ctx.fillRect(0, 0, 2048, 2048);
+      ctx.fillStyle = '#feb721'; ctx.fillRect(0, 1001, 2048, 46);
+      return image.toDataURL().split(',')[1]!;
+    });
+    await chooseHomeFiles(page, { name:'帯.glb', mimeType:'model/gltf-binary', buffer:texturedTriangleGlb(Buffer.from(png,'base64')) });
+    await page.getByLabel('プロジェクト名',{exact:true}).fill('画像の細部');
+    await page.getByRole('button',{name:'プロジェクトを作成',exact:true}).click();
+    const canvas = page.locator('canvas[aria-label="3Dモデルの表示"]');
+    await expect(canvas).toHaveAttribute('aria-busy','false');
+    await lookAlongFront(page);
+    await expect.poll(() => page.evaluate(() => (window as any).uploads.transfers)).toBeGreaterThanOrEqual(4);
+    await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
+    const before = await canvas.screenshot();
+    await canvas.hover();
+    await page.mouse.wheel(0,-2000);
+    await expect.poll(() => page.evaluate(() => (window as any).uploads.full)).toBeGreaterThan(0);
+    await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
+    expect(await canvas.screenshot()).not.toEqual(before);
+    await page.mouse.wheel(0,2400);
+    await expect.poll(() => page.evaluate(() => (window as any).uploads.retired)).toBeGreaterThan(0);
+    await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
+    await expect(canvas).toHaveAttribute('aria-busy','false');
+    expect(await page.evaluate(() => (window as any).uploads.max)).toBeLessThanOrEqual(4*1024*1024);
+    expect(errors).toEqual([]);
+  } finally { await server.stop(); }
+});
+
 const ply=Buffer.from('ply\nformat ascii 1.0\nelement vertex 5\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n0 0 0 255 0 0\n-1 -1 0 0 255 0\n1 -1 0 0 0 255\n-1 1 0 255 255 0\n1 1 0 255 0 255\n');
 async function backup(page:Page,info:TestInfo,name:string){
  const menu=page.locator('details.lv-project-files');if(!await menu.evaluate(n=>(n as HTMLDetailsElement).open))await menu.locator(':scope > summary').click();

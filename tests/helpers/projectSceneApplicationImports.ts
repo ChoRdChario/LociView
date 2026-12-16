@@ -645,7 +645,10 @@ export const projectSceneApplicationImports:Readonly<Record<string,readonly stri
     "./displayCells",
     "./displaySupport"
   ],
+  "src/projectScene/textureBands.ts": ["three", "../viewer/rasterResources"],
+  "src/projectScene/textureDetail.ts": ["three", "../viewer/rasterResources", "./textureBands"],
   "src/projectScene/viewport.ts": [
+    "./textureDetail",
     "../viewer/rasterResources",
     "../domain/pointPresentation",
     "../viewer/gsDecodeQueue",
