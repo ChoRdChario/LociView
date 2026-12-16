@@ -22,13 +22,17 @@ function removeDatabase(name) {
 }
 
 // Only in a fresh document, never while this document has mounted the app.
-export async function clearCheck() {
+export async function clearCheck(note = () => {}) {
   const root = await navigator.storage.getDirectory();
-  for (const { name } of await indexedDB.databases()) {
+  const entries = await indexedDB.databases();
+  note(0);
+  for (const { name } of entries) {
     if (name?.startsWith(prefix)) await removeDatabase(name);
   }
+  note(1);
   try { await root.removeEntry(folder, { recursive: true }); }
   catch (error) { if (error.name !== 'NotFoundError') throw error; }
+  note(2);
 }
 
 function bind(object, key, value) {
@@ -61,6 +65,7 @@ export async function isolate(resume, nonce, inspection) {
       }
       if (inspection?.active && inspection.requested) {
         inspection.lists++;
+        inspection.note(Math.min(inspection.lists, 3) + 2);
         if (entries.some(db => db.name?.startsWith(prefix) && !db.name.startsWith(runPrefix)))
           inspection.previous = true;
       }
@@ -71,7 +76,7 @@ export async function isolate(resume, nonce, inspection) {
     cmp: databases.cmp.bind(databases),
   });
   bind(locks, 'request', (name, ...options) => {
-    if (inspection?.active) inspection.requested = true;
+    if (inspection?.active) { inspection.requested = true; inspection.note(2); }
     return request(prefix + name, ...options);
   });
   bind(storage, 'getDirectory', async () => directory);
@@ -80,15 +85,17 @@ export async function isolate(resume, nonce, inspection) {
   return directory;
 }
 
-export async function probe(directory) {
+export async function probe(directory, note) {
   const file = await directory.getFileHandle('readback', { create: true });
   const text = '{"item":"サンプル"}';
   const writer = await file.createWritable();
   await writer.write(text);
   await writer.close();
+  note(1);
   const expected = new TextEncoder().encode(text);
   const actual = new Uint8Array(await (await file.getFile()).arrayBuffer());
   if (actual.length === 0) throw Error('empty');
   if (actual.length !== expected.length || !actual.every((v, i) => v === expected[i])) throw Error('bytes');
+  note(2);
   await directory.removeEntry('readback');
 }

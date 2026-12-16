@@ -1,0 +1,93 @@
+// This module describes observations, never authority to start, resume, or clean a check.
+export const maxRows = 30;
+export const details = {
+  clean: ['保存先の一覧', '検証用DBを削除', '専用フォルダを整理'],
+  storage: ['専用領域に接続', '少量の書き込みを完了', '同じバイトを読み戻した'],
+  load: ['ホームの操作を確認', 'サンプルを開く操作', 'プロジェクト画面を確認'],
+  inspect: ['ホームの操作を確認', 'ZIPをアプリへ渡した', '保存先へのアクセスを要求', '保存先の一覧1回', '保存先の一覧2回', '保存先の一覧3回以上', '復元確認ボタンを確認'],
+  restore: ['復元開始を選択', '復元先の準備を表示', '記録・素材の保存照合を表示', '記録または3Dの準備を表示', '復元先の確定または編集準備を表示', 'プロジェクト画面を確認'],
+  stage: ['3Dを選ぶ操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '操作できるピン', 'WebGLコンテキスト消失通知'],
+  photo: ['ピンを選択', '添付を開く操作', '画像が読み込み済み', '画像デコード完了'],
+  return: ['3Dへ戻る操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '同じピンを確認', 'WebGLコンテキスト消失通知'],
+  save: ['記録の本文を確認', 'テスト編集を入力', '保存中の表示', '保存済みと本文一致'],
+  camera: ['3Dを選ぶ操作', '既に3Dを選択済み', 'カメラ切替を操作', 'カメラ切替後の表示'],
+  reload: [],
+  reopen: ['アプリの読み込み完了', 'プロジェクト画面を確認'],
+  check3d: ['3Dを選ぶ操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '操作できるピン', 'WebGLコンテキスト消失通知'],
+  readback: ['同じピンを確認', '記録の本文を確認', '保存済み本文が一致'],
+  cleanup: [],
+};
+export const lifecycle = [
+  '画面が非表示になった', '予定外のページ離脱通知', '照合のための再読み込みを要求',
+  '再読み込み後に同じ検証を引き継いだ', '後片付けのための再読み込みを要求',
+  '検証用コピーの後片付けを開始', '検証用コピーの後片付け完了',
+];
+export const navigationKinds = { navigate: 'ページ表示', reload: '再読み込み', back_forward: '履歴からの表示' };
+export const recoveryCodes = ['orphan-database', 'database-missing', 'database-list', 'absence-history'];
+const list = (labels, mask) => Number.isSafeInteger(mask) && mask >= 0 && mask < 2 ** labels.length
+  ? labels.filter((_, index) => mask & (1 << index)) : [];
+export function addMark(report, slot, signal) {
+  const labels = Object.hasOwn(details, report.current) ? details[report.current] : [];
+  if (slot < 0 || slot >= maxRows || !Number.isInteger(signal) || signal < 0 || signal >= labels.length) return false;
+  const prior = Array.isArray(report.observed) ? report.observed : [];
+  const value = prior[slot];
+  const mask = Number.isSafeInteger(value) && value >= 0 && value < 2 ** labels.length ? value : 0;
+  if (mask & (1 << signal)) return false;
+  const data = prior.slice(0, maxRows).map(bitset => Number.isSafeInteger(bitset) && bitset >= 0 && bitset < 128 ? bitset : 0);
+  data[slot] = mask | (1 << signal);
+  report.observed = data;
+  return true;
+}
+export function addLifecycle(report, signal) {
+  if (!Number.isInteger(signal) || signal < 0 || signal >= lifecycle.length) return false;
+  const mask = Number.isSafeInteger(report.life) && report.life >= 0 && report.life < 2 ** lifecycle.length ? report.life : 0;
+  if (mask & (1 << signal)) return false;
+  report.life = mask | (1 << signal);
+  return true;
+}
+const duration = ms => Number.isFinite(ms) && ms >= 0 && ms < 86_400_000 ? (ms / 1000).toFixed(2) + ' 秒' : null;
+
+export function diagnosticReport(report, { stages, reasons, titles, checkpoints, asset, freshNavigation, startError }) {
+  // Never serialize a stored object or copy DOM output. Build from finite static labels and validated scalars.
+  const known = (map, code, fallback = '') => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : fallback;
+  if (startError && !report) return ['LociView · Safari', '検証を開始できません',
+    known(reasons, startError, reasons.error), '観測：実行を開始できませんでした。'].join('\n');
+  const revision = /^[^ ]+ · (検証[1-6])$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
+  const build = revision ? (report.build.startsWith(asset + ' · ') ? asset + ' · ' : '') + revision : '版番号なし';
+  const width = /^(\d{2,4}) × \d{2,4}$/.exec(typeof report.size === 'string' ? report.size : '');
+  const layout = width ? Number(width[1]) < 680 ? '狭い画面' : '広い画面' : '画面幅未記録';
+  const round = [1, 3, 8].includes(report.rounds) ? report.rounds + '回' : '回数未記録';
+  const bytes = Number.isSafeInteger(report.backupBytes) && report.backupBytes >= 0 && report.backupBytes < 10 ** 12
+    ? '（' + report.backupBytes.toLocaleString('ja-JP') + ' バイト）' : '';
+  const source = report.sample === true ? '内蔵サンプル' : 'バックアップ' + bytes;
+  const started = Number.isSafeInteger(report.created) && report.created >= 0 && report.created < 4.2e12
+    ? new Date(report.created).toISOString().slice(0, 19) + 'Z' : '開始時刻未記録';
+  const passed = report.state === 'passed';
+  const phase = known(stages, report.current);
+  const result = passed ? '再読み込み後も同じピンに保存した本文が残っています。'
+    : (phase ? phase + 'で停止。' : '') + known(reasons, report.reason, reasons.error);
+  const detail = recoveryCodes.indexOf(report.recoveryDetail);
+  const checkpoint = known(checkpoints, report.checkpoint);
+  const lines = ['LociView · Safari', [source, round, started, layout, build].join(' · '),
+    startError ? '中断時の最後の保存記録：' + known(reasons, startError, reasons.error) : known(titles, report.state, titles.failed),
+    result + (checkpoint ? '（' + checkpoint + '）' : '')
+      + (!passed && report.reason === 'unmatched' && detail !== -1 ? '［診断 R' + (detail + 1) + '］' : '')
+      + (report.previousListing === true ? '一覧に残っていた別の検証データは分けて扱いました。' : ''), '工程：'];
+  const steps = Array.isArray(report.steps) ? report.steps.slice(0, maxRows) : [];
+  if (phase && steps.length < maxRows) steps.push([report.current, null]);
+  const marks = Array.isArray(report.observed) ? report.observed : [];
+  for (const [index, row] of steps.entries()) {
+    if (!Array.isArray(row) || !known(stages, row[0])) continue;
+    const [stage, elapsed] = row;
+    const observed = list(known(details, stage, []), marks[index]);
+    lines.push(stages[stage] + '  ' + (duration(elapsed)
+      ?? ((elapsed === null ? duration(report.stoppedAfter) : null) || '未完了'))
+      + (observed.length ? ' ｜観測：' + observed.join('、') : ''));
+  }
+  const events = list(lifecycle, report.life);
+  if (events.length) lines.push('ページの観測：' + events.join('、'));
+  if (report.dirty === true) lines.push('検証用コピー：後片付けの完了は未確認。');
+  if (freshNavigation) lines.push('再表示：引き継ぎなし（' + known(navigationKinds, freshNavigation, '表示方法不明') + '）。');
+  lines.push('観測は記録できたものだけです。未記録の操作・ブラウザ終了やメモリの原因は、この結果だけでは判断できません。');
+  return lines.join('\n');
+}

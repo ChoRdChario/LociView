@@ -14,9 +14,11 @@ const project = () => new URL(location.href).searchParams.get('run');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const photoButton = () => shown('.lv-caption-window[data-active="true"] .lv-media-thumbnails button, .lv-caption-detail .lv-media-thumbnails button')
   .find(el => !el.disabled && el.textContent === '画像を表示' && el.hasAttribute('aria-describedby'));
-const stage = () => {
+const stage = (note) => {
   const view = button('3D');
-  if (view && view.getAttribute('aria-pressed') !== 'true') view.click();
+  if (!view) return;
+  if (view.getAttribute('aria-pressed') === 'true') note?.(1);
+  else { note?.(0); view.click(); }
 };
 let cancelled = false;
 export function cancelExercise() { cancelled = true; }
@@ -51,13 +53,17 @@ function stageFailure() {
   }
 }
 
-async function waitForPins(selected) {
+async function waitForPins(selected, note) {
   let waiting = 'stageHidden';
   await until(() => {
     if (selected && app.querySelector('dialog[open]')) { waiting = 'photoOpen'; return false; }
     const canvas = stageCanvas();
-    const prepared = canvas?.getAttribute('aria-busy') === 'false';
-    if (prepared && (selected ? active(selected) : pins().length)) return true;
+    const busy = canvas?.getAttribute('aria-busy');
+    const prepared = busy === 'false';
+    if (canvas) note(2);
+    if (busy === 'true') note(3);
+    if (prepared) note(4);
+    if (prepared && (selected ? active(selected) : pins().length)) { note(5); return true; }
     const failure = stageFailure();
     // A generic retry also appears for partial rendering while other models load.
     if (failure && failure !== 'render') throw Error(failure);
@@ -93,7 +99,7 @@ function backupFailure(status, fallback, report) {
 
 const idleStatus = () => app.querySelector('.lv-validation-status[aria-busy="false"]');
 
-async function prepareBackup(file, report) {
+async function prepareBackup(file, report, note) {
   if (!file.size) throw Error('fileEmpty');
   const picker = app.querySelector('input[type="file"][aria-label="ファイルを選択"]');
   try {
@@ -102,13 +108,14 @@ async function prepareBackup(file, report) {
     picker.files = transfer.files;
   } catch { throw Error('fileTransfer'); }
   if (picker.files.length !== 1 || picker.files[0].size !== file.size) throw Error('fileTransfer');
+  note(1);
   picker.dispatchEvent(new Event('change', { bubbles: true }));
   return until(() => {
     const status = idleStatus();
     if (!status) return;
     const actions = shown('.lv-first-restore-actions button').filter(el => !el.disabled);
     const restore = actions.find(el => el.textContent === 'このファイルから再開');
-    if (restore) return restore;
+    if (restore) { note(6); return restore; }
     if (actions.some(el => el.textContent === '編集する')) throw Error('readOnly');
     if (actions.length) throw Error(backupFailure(status, 'destination', report));
     if (shown('.lv-conversion-choice').length) throw Error('conversion');
@@ -146,79 +153,102 @@ async function openDetails(id) {
   return text;
 }
 
-async function photograph(id, sample) {
+async function photograph(id, sample, note) {
   const text = await openDetails(id);
   if (sample && !text.value.includes('右側に細い傷')) throw Error('record');
   const photo = await until(photoButton);
+  note(1);
   photo.click();
   const image = await until(() => shown('dialog.lv-media-viewer[open] img')
     .find(img => img.complete && img.naturalWidth && img.naturalHeight));
+  note(2);
   await image.decode();
+  note(3);
   if (sample && (image.naturalWidth !== 320 || image.naturalHeight !== 240)) throw Error('image');
 }
 
-async function returnToPin(id) {
-  (await until(() => button('3Dでピンを見る'))).click();
-  await waitForPins(id);
+async function returnToPin(id, note) {
+  const control = await until(() => button('3Dでピンを見る'));
+  note(0);
+  control.click();
+  await waitForPins(id, note);
 }
 
-async function edit(id, expected) {
+async function edit(id, expected, note) {
   await choosePin(id, false);
   const text = await openDetails(id);
   if (text.value === expected) throw Error('record');
+  note(0);
   text.value = expected;
+  note(1);
   text.dispatchEvent(new Event('input', { bubbles: true }));
   await until(() => ['pending', 'saving'].includes(saveState()), 3000);
+  note(2);
   await until(() => {
     if (saveState() === 'failed') throw Error('save');
     return saveState() === 'saved' && body()?.value === expected;
   }, 90000);
+  note(3);
 }
 
-async function turnCamera() {
+async function turnCamera(note) {
   const axis = await until(() => shown('.lv-project-camera button[data-axis]')
     .find(el => !el.disabled && el.dataset.sign === '1' && el.getAttribute('aria-pressed') === 'false'));
   const geometry = () => shown('.lv-project-camera button[data-axis]').map(el => [el.style.left, el.style.top]).join();
   const before = geometry();
+  note(2);
   axis.click();
   await until(() => ready() && axis.getAttribute('aria-pressed') === 'true' && geometry() !== before);
+  note(3);
 }
 
-export async function exercise({ step, file, resume, entry, report }) {
+export async function exercise({ step, file, resume, entry, report, mark }) {
   const expected = '自動検証 ' + report.nonce;
   if (resume) history.replaceState(null, '', '?run=' + resume.run);
   const home = async () => {
     await import(entry);
-    return until(() => button('サンプルで試す'));
+    const sample = await until(() => button('サンプルで試す'));
+    mark(0);
+    return sample;
   };
   // Keep the original open deadline across both measurements.
   const openDeadline = resume ? undefined : performance.now() + 420000;
   const restore = file && await step('inspect', async () => {
     await home();
-    return prepareBackup(file, report);
+    return prepareBackup(file, report, mark);
   }, openDeadline);
   await step(resume ? 'reopen' : file ? 'restore' : 'load', async () => {
-    if (resume) await import(entry);
-    else if (file) restore.click();
-    else (await home()).click();
+    if (resume) { await import(entry); mark(0); }
+    else if (file) { mark(0); restore.click(); }
+    else { const sample = await home(); mark(1); sample.click(); }
     await until(() => {
       if (modelFailed()) throw Error('model');
+      if (file) {
+        // Existing numbered progress is a presentation signal, never proof a write completed.
+        const counter = app.querySelector('.lv-restore-progress .lv-restore-counter:not([hidden])');
+        const phase = /^工程 ([1-4]) \/ 4$/.exec(counter?.textContent ?? '');
+        if (phase) mark(Number(phase[1]));
+      }
       const status = file && idleStatus();
       if (status && shown('.lv-first-restore-panel, .lv-recovery-refusal').length)
         throw Error(backupFailure(status, 'restore', report));
       return button('閲覧する');
     }, 240000);
     if (!/^[0-9a-f]{32}$/.test(project()) || resume && project() !== resume.run) throw Error('record');
+    mark(resume ? 1 : file ? 5 : 2);
   }, openDeadline);
   await step(resume ? 'check3d' : 'stage', async () => {
-    stage();
-    await waitForPins();
+    stage(mark);
+    await waitForPins(undefined, mark);
   });
   if (resume) {
     await step('readback', async () => {
       const id = await choosePin(resume.pin, report.sample);
+      mark(0);
       const text = await openDetails(id);
+      mark(1);
       if (text.value !== expected || saveState() !== 'saved') throw Error('record');
+      mark(2);
     });
     return;
   }
@@ -227,16 +257,17 @@ export async function exercise({ step, file, resume, entry, report }) {
   for (let i = 0; i < report.rounds; i++) {
     await step('photo', async () => {
       pin = await choosePin(pin, report.sample);
-      await photograph(pin, report.sample);
+      mark(0);
+      await photograph(pin, report.sample, mark);
     });
-    await step('return', () => returnToPin(pin));
+    await step('return', () => returnToPin(pin, mark));
   }
-  await step('save', () => edit(pin, expected));
+  await step('save', () => edit(pin, expected, mark));
   if (project() !== run) throw Error('record');
   await step('camera', async () => {
-    stage();
+    stage(mark);
     await until(ready, 120000);
-    await turnCamera();
+    await turnCamera(mark);
   });
   return { run, pin };
 }

@@ -92,3 +92,19 @@ check does not demonstrate a native Files download or measure peak memory.
   ordinary data alongside it and repeat with failure and interruption. Results
   describe scripted in-page actions only. Native touches, iOS file dialogs,
   memory pressure and offline cold starts require separate evidence.
+
+## One-copy check report
+
+Copy one result from the explicit test, including after an interrupted visit.
+The normal outcome and per-stage durations remain available. The copied
+report adds only fixed observations from the real check controls: preparation
+and restore progress, renderer/pins, photo return, save, handoff, and cleanup.
+Already observed milestones are not written again by the polling loop. Optional
+observations never start an action, authorize a handoff, or alter a refusal.
+Duration is per stage; observed substeps are not timestamps and may be absent.
+An intended, validated reload differs from a fresh page unable to resume. Missing
+callbacks or an incomplete stage do not establish a browser crash or memory limit.
+Copy uses only allowed labels and bounded scalars (no exact screen size, source
+name, URL/query, identifiers, raw exceptions, or user content), also when clipboard
+access fails and the same text is displayed for manual selection. No transmission
+or second run is automatic.

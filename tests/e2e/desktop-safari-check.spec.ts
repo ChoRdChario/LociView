@@ -33,9 +33,32 @@ async function cleanResult(page: Page, state: string) {
   }, { storageKey, prefix })).toEqual({ absent: true, DBs: [], handoff: null, dirty: false });
 }
 
+// Observe exactly the value sent to the clipboard, even when the browser denies the write.
+async function copyOnce(page: Page, denied = false): Promise<string> {
+  await page.evaluate(denied => {
+    const copies: string[] = [];
+    const copy = Object.assign(document.getElementById('copy')!, { copies });
+    Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+      async writeText(text: string) {
+        copy.copies.push(text);
+        if (denied) throw Error('sensitive-clipboard-error');
+      },
+    }});
+  }, denied);
+  await page.locator('#copy').click();
+  await expect(page.locator('#copied')).toContainText(denied ? 'LociView · Safari' : 'コピーしました');
+  const result = await page.locator('#copy').evaluate(e => (e as HTMLElement & { copies: string[] }).copies);
+  expect(result).toHaveLength(1);
+  const value = result[0]!;
+  expect(value.length).toBeLessThan(8200);
+  expect(value).not.toContain('sensitive-clipboard-error');
+  if (denied) expect(await page.locator('#copied').textContent()).toBe(value);
+  return value;
+}
+
 test('Only private packaging adds the check and the root stays byte identical', async () => {
   expect(await readFile(preview + '/index.html')).toEqual(await readFile('desktop-dist/index.html'));
-  expect((await readdir(preview + '/safari-check')).sort()).toEqual(['check.css','check.js','exercise.js','index.html','storage.js']);
+  expect((await readdir(preview + '/safari-check')).sort()).toEqual(['check.css','check.js','diagnostics.js','exercise.js','index.html','storage.js']);
   expect(await readdir('desktop-dist')).not.toContain('safari-check');
   const html = await readFile(preview + '/' + path, 'utf8');
   expect(html).toContain('frame-src \'none\'');
@@ -80,6 +103,17 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     await cleanResult(page, 'passed');
     await expect(page.locator('#steps li').filter({hasText:'同じピンに戻る'})).toHaveCount(touch ? 3 : 1);
     await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
+    const oneCopy = await copyOnce(page, touch);
+    expect(oneCopy).toContain('保存済み本文が一致');
+    expect(oneCopy).toContain('再読み込み後に同じ検証を引き継いだ');
+    expect(oneCopy).toContain('検証用コピーの後片付け完了');
+    expect(oneCopy).toContain(touch ? '狭い画面' : '広い画面');
+    expect(oneCopy).not.toContain(' × ');
+    const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
+    expect(saved.length).toBeLessThan(4096);
+    const nonce = JSON.parse(saved).nonce as string;
+    expect(oneCopy).not.toContain(nonce);
+    expect(oneCopy).not.toContain(new URL(project).searchParams.get('run')!);
     await page.screenshot({path:info.outputPath('finished.png')});
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.reload();
@@ -391,4 +425,73 @@ test('A downloaded backup is checked, restored and reopened using the file selec
   await expect(page.locator('#steps')).toContainText('バックアップの復元');
   await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
   await expect(page.locator('#screen')).toContainText(buffer.length.toLocaleString('ja-JP') + ' バイト');
+});
+
+test('A renderer loss leaves one bounded copy of already recorded progress', async ({ page, context }) => {
+  await page.addInitScript(key => {
+    const store = localStorage;
+    const root = window as typeof window & { diagnosticTestStage?: () => boolean };
+    root.diagnosticTestStage = () => {
+      const r = JSON.parse(store.getItem(key) ?? 'null');
+      return r?.current === 'stage' && Boolean((r?.observed?.[r.steps.length] ?? 0) & 8);
+    };
+    const attr = HTMLCanvasElement.prototype.getAttribute;
+    HTMLCanvasElement.prototype.getAttribute = function(name) {
+      const value = attr.call(this, name);
+      if (name === 'aria-busy' && attr.call(this, 'aria-label') === '3Dモデルの表示') return 'true';
+      return value;
+    };
+  }, storageKey);
+  await page.goto(server.url + path);
+  await page.locator('#start').click();
+  await page.waitForFunction(() => (window as typeof window & { diagnosticTestStage: () => boolean }).diagnosticTestStage(), undefined, { timeout: 45000 });
+  const cdp = await context.newCDPSession(page);
+  const crashed = page.waitForEvent('crash');
+  void cdp.send('Page.crash').catch(() => {});
+  await crashed;
+  const fresh = await context.newPage();
+  await fresh.goto(server.url + path);
+  await expect(fresh.locator('#report')).toHaveAttribute('data-state', 'stopped');
+  await expect(fresh.locator('#app')).toBeEmpty();
+  const report = await copyOnce(fresh, true);
+  expect(report).toContain('3Dとピンの表示  未完了');
+  expect(report).toContain('表示されたキャンバス');
+  expect(report).toContain('描画準備中の表示');
+  expect(report).not.toContain('再読み込み後に同じ検証を引き継いだ');
+  expect(report).not.toContain('予定外のページ離脱通知');
+  expect(report).toContain('引き継ぎなし');
+  expect(report).toContain('後片付けの完了は未確認');
+  expect(report).not.toMatch(/automerge|[a-f0-9]{8}-[a-f0-9-]{27,}|\?run=/);
+  await fresh.locator('#clean').click();
+  await cleanResult(fresh, 'stopped');
+});
+
+test('An invalid handoff and adversarial previous report do not leak fields in one copy', async ({ page }) => {
+  await page.addInitScript(key => {
+    const nonce = '01234567-0123-0123-0123-0123456789ab';
+    const ticket = 'not-a-valid-restore-grant';
+    if (sessionStorage.getItem('diagnosticSeeded')) return;
+    sessionStorage.setItem('diagnosticSeeded', 'yes');
+    sessionStorage.setItem(key, JSON.stringify({ next:'verify', nonce, ticket, entry:'/secret-source', revision:'検証5', at:1,
+      target:{ run:'sensitive-project-id', pin:'sensitive-pin' } }));
+    history.replaceState({ticket}, '', location.href);
+    localStorage.setItem(key, JSON.stringify({
+      nonce, created:Date.now(), sample:false, backupBytes:7, size:'sensitive-device-identifier',
+      build:'sensitive-root-path · 検証5', reason:'sensitive-reason', recoveryDetail:'sensitive-database-name',
+      rounds:8, dirty:true, state:'running', current:'stage', sensitive:'sensitive-user-text',
+      observed: [...Array(48).fill('sensitive-extra-field')], life: 'sensitive-event',
+      steps: Array.from({length:29}, () => ['photo',12]),
+    }));
+  }, storageKey);
+  await page.goto(server.url + path + '?run=sensitive-query');
+  await expect(page.locator('#report')).toHaveAttribute('data-state', 'stopped');
+  await expect(page.locator('#app')).toBeEmpty();
+  const text = await copyOnce(page, true);
+  expect(text).toContain('検証5');
+  expect(text).toContain('引き継ぎなし');
+  expect(text).not.toMatch(/sensitive|01234567|restore-grant|後片付け完了/);
+  expect(text.split('\n').filter(line => line.startsWith('ピンから写真を表示'))).toHaveLength(29);
+  expect(text).toContain('3Dとピンの表示  未完了');
+  await page.locator('#clean').click();
+  await cleanResult(page, 'stopped');
 });

@@ -1,8 +1,9 @@
 import { clearCheck, isolate, probe, withOwner } from './storage.js';
 import { exercise, cancelExercise } from './exercise.js';
+import { addMark, addLifecycle, diagnosticReport, recoveryCodes } from './diagnostics.js';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証5';
+const revision = '検証6';
 document.querySelector('#lv-check header span').textContent = '非公開 · ' + revision;
 const key = 'lociview.safari-check.v1';
 const el = id => document.getElementById(id);
@@ -69,10 +70,12 @@ const reasons = {
 const titles = { passed: '検証が完了しました', stopped: '検証を中断しました', failed: '検証が止まりました', finishing: '検証用のコピーを削除中' };
 const picker = el('archive');
 let store, running = false, report, wake, leaving = false;
+let startError, freshNavigation, observationsPaused = false;
 // Observe the existing checks only. No extra storage requests or project data.
 const inspection = {
   get active() { return !leaving && report.current === 'inspect'; },
   lists: 0,
+  note: mark,
 };
 const checkpoints = {
   archive: '保存先の確認前', lock: '保存先へのアクセスを要求',
@@ -97,7 +100,7 @@ function display() {
   if (!checking && Object.hasOwn(checkpoints, report.checkpoint))
     el('message').textContent += '（' + checkpoints[report.checkpoint] + '）';
   // The text is fixed, never copy the DOM detail or database/project identifiers.
-  const recoveryDetail = ['orphan-database', 'database-missing', 'database-list', 'absence-history'].indexOf(report.recoveryDetail);
+  const recoveryDetail = recoveryCodes.indexOf(report.recoveryDetail);
   if (!checking && report.reason === 'unmatched' && recoveryDetail !== -1)
     el('message').textContent += '［診断 R' + (1 + recoveryDetail) + '］';
   if (!checking && report.previousListing === true)
@@ -124,17 +127,46 @@ function failure(reason) {
   el('report').hidden = false;
   el('report').dataset.state = 'failed';
   el('outcome').textContent = '検証を開始できません';
-  el('message').textContent = reasons[reason] ?? reasons.error;
+  startError = Object.hasOwn(reasons, reason) ? reason : 'error';
+  el('message').textContent = reasons[startError];
   el('steps').replaceChildren();
   el('breakdown').hidden = true;
   el('screen').textContent = '';
-  el('stop').hidden = el('copy').hidden = el('clean').hidden = true;
+  el('stop').hidden = el('clean').hidden = true;
+  el('copy').hidden = false;
+  el('copied').textContent = '';
   el('options').hidden = false;
 }
 
 function persist() {
   try { store.setItem(key, JSON.stringify(report)); }
   catch { storageFailure(); throw Error('result'); }
+  display();
+}
+
+// Best effort only; don't redraw, grant authority or add I/O to storage recovery.
+function observe(change) {
+  if (!report || leaving || observationsPaused) return;
+  const { observed, life } = report;
+  if (!change()) return;
+  try { store.setItem(key, JSON.stringify(report)); }
+  catch {
+    report.observed = observed; report.life = life; observationsPaused = true;
+  }
+}
+function mark(signal) {
+  if (running) observe(() => addMark(report, report.steps.length, signal));
+}
+function life(signal) {
+  observe(() => addLifecycle(report, signal));
+}
+
+function interrupted(last) {
+  report = last;
+  const navigation = performance.getEntriesByType?.('navigation')?.[0]?.type;
+  freshNavigation = navigation || 'unknown';
+  report.state = 'stopped';
+  report.reason = 'interrupted';
   display();
 }
 
@@ -149,11 +181,34 @@ function requireReload(reason) {
 function storageFailure() { requireReload('result'); }
 
 function readLast() {
-  const last = JSON.parse(store.getItem(key) ?? 'null');
+  const stored = store.getItem(key);
+  if (!stored || stored.length > 8192) return;
+  const last = JSON.parse(stored);
   if (!last || !Array.isArray(last.steps) || last.steps.length > 30 || ![1, 3, 8].includes(last.rounds) ||
-      !/^[a-f0-9-]{36}$/.test(last.nonce) || !last.steps.every(item => Array.isArray(item) &&
-        Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]))) return;
-  return last;
+      typeof last.nonce !== 'string' || !/^[a-f0-9-]{36}$/.test(last.nonce) ||
+      !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
+        Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
+  const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証[1-6])$/.exec(last.build)?.[1] : undefined;
+  const bundle = entry.split('/').pop();
+  const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
+  return {
+    nonce: last.nonce, rounds: last.rounds, build,
+    steps: last.steps.map(([stage, ms]) => [stage, ms]),
+    created: Number.isSafeInteger(last.created) && last.created >= 0 && last.created < 4.2e12 ? last.created : undefined,
+    size: typeof last.size === 'string' && /^\d{2,4} × \d{2,4}$/.test(last.size) ? last.size : '画面幅未記録',
+    sample: last.sample === true, backupBytes: Number.isSafeInteger(last.backupBytes) &&
+      last.backupBytes >= 0 && last.backupBytes < 10 ** 12 ? last.backupBytes : undefined,
+    state: last.state === 'running' ? 'running' : known(titles, last.state),
+    dirty: typeof last.dirty === 'boolean' ? last.dirty : undefined, current: known(stages, last.current) ?? null,
+    reason: known(reasons, last.reason), checkpoint: known(checkpoints, last.checkpoint),
+    recoveryDetail: recoveryCodes.includes(last.recoveryDetail) ? last.recoveryDetail : undefined,
+    previousListing: last.previousListing === true,
+    stoppedAfter: Number.isFinite(last.stoppedAfter) && last.stoppedAfter >= 0 ? last.stoppedAfter : undefined,
+    observed: Array.isArray(last.observed) ? last.observed.slice(0, 30)
+      .map(value => Number.isSafeInteger(value) && value >= 0 && value < 128 ? value : 0) : undefined,
+    life: Number.isSafeInteger(last.life) && last.life >= 0 && last.life < 128 ? last.life : undefined,
+  };
 }
 
 async function screenOn() {
@@ -216,6 +271,7 @@ function navigate(next, target) {
     history.replaceState({ ticket }, '', location.pathname);
   }
   catch { storageFailure(); return; }
+  life(next === 'verify' ? 2 : 4);
   leaving = true;
   release();
   location.reload();
@@ -234,11 +290,13 @@ async function cleanup(sameRevision = true) {
   // The previous document released the app. Always finish the reserved cleanup,
   // even if the foreground check can no longer be credited.
   let hidden = document.hidden;
-  const observe = () => { hidden ||= document.hidden; };
+  const observe = () => { if (document.hidden) { hidden = true; life(0); } };
   document.addEventListener('visibilitychange', observe);
   try {
+    life(5);
     await bounded(clearCheck, 30000);
     report.dirty = false;
+    life(6);
     if (report.state === 'finishing') {
       if (!sameRevision || hidden || document.hidden) {
         report.state = 'stopped';
@@ -273,6 +331,7 @@ async function run(handoff, file) {
     if (handoff.revision !== revision || handoff.next !== 'verify' || report.state !== 'running' || report.current !== 'reload' ||
         !/^[a-f0-9]{32}$/.test(handoff.target?.run) || typeof handoff.target.pin !== 'string' ||
         !handoff.target.pin || handoff.target.pin.length > 256) throw Error('interrupted');
+    life(3);
     report.steps.push(['reload', Date.now() - handoff.at]);
   } else {
     if (document.hidden) throw Error('hidden');
@@ -282,17 +341,20 @@ async function run(handoff, file) {
       steps: [], dirty: true, state: 'running' };
   }
   running = true;
+  startError = freshNavigation = undefined;
+  observationsPaused = false;
   el('copied').textContent = '';
   el('lv-check').scrollTop = 0;
   el('breakdown').open = true;
   void screenOn();
   try {
-    if (!handoff) await step('clean', clearCheck);
+    if (!handoff) await step('clean', () => clearCheck(mark));
     await step('storage', async () => {
       const directory = await isolate(!!handoff, report.nonce, file ? inspection : undefined);
-      await probe(directory);
+      mark(0);
+      await probe(directory, mark);
     });
-    const target = await exercise({ step, entry, file, resume: handoff?.target, report });
+    const target = await exercise({ step, entry, file, resume: handoff?.target, report, mark });
     if (leaving) return;
     report.current = handoff ? 'cleanup' : 'reload';
     if (handoff) report.state = 'finishing';
@@ -344,13 +406,34 @@ picker.onchange = () => {
   el('pick').textContent = file ? '内蔵サンプルに戻す' : 'バックアップを選ぶ';
 };
 el('copy').onclick = async () => {
-  const text = ['LociView · Safari', el('screen').textContent, el('outcome').textContent, el('message').textContent,
-    ...Array.from(el('steps').children, row => row.firstChild.textContent + '  ' + row.lastChild.textContent)].join('\n');
+  let copy = report;
+  if (startError) {
+    copy = undefined;
+    if (['result', 'cleanup'].includes(startError)) {
+      try {
+        const last = readLast();
+        if (last && last.nonce === report?.nonce)
+          copy = { ...last, state: 'stopped', reason: 'interrupted' };
+      } catch { /* A failed storage read is not a report. */ }
+    }
+  }
+  const text = diagnosticReport(copy, { stages, reasons, titles, checkpoints,
+    asset: entry.split('/').pop(), freshNavigation, startError });
   try { await navigator.clipboard.writeText(text); el('copied').textContent = 'コピーしました'; }
   catch { el('copied').textContent = text; }
 };
-document.addEventListener('visibilitychange', () => { if (document.hidden) stop('hidden'); });
-window.addEventListener('pagehide', release);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && running && !leaving) { life(0); stop('hidden'); }
+});
+window.addEventListener('pagehide', () => {
+  if (running && !leaving) life(1);
+  release();
+});
+document.addEventListener('webglcontextlost', event => {
+  if (['stage', 'return', 'check3d'].includes(report?.current) &&
+      event.target instanceof HTMLCanvasElement &&
+      event.target.getAttribute('aria-label') === '3Dモデルの表示' && el('app').contains(event.target)) mark(6);
+}, true);
 // This document only ever contains a disposable copy. Its in-progress picker
 // must not block the check's own cancel/cleanup navigation.
 window.addEventListener('beforeunload', event => {
@@ -375,15 +458,19 @@ try {
   // A fresh link has no matching history state. Navigation Timing may be
   // unavailable, so it is not the source of permission to resume.
   if (handoff && typeof ticket === 'string' && ticket === handoff.ticket) {
-    exclusively(() => run(handoff));
+    exclusively(async () => {
+      try { await run(handoff); }
+      catch (error) {
+        if (error?.message !== 'interrupted' || !report) throw error;
+        // A stale or invalid ticket is not permission to resume or to credit this check.
+        interrupted(report);
+      }
+    });
   } else {
     report = readLast();
     if (report) {
-      if (['running', 'finishing'].includes(report.state)) {
-        report.state = 'stopped';
-        report.reason = 'interrupted';
-      }
-      display();
+      if (['running', 'finishing'].includes(report.state)) interrupted(report);
+      else display();
     }
     el('start').disabled = false;
   }
