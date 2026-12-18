@@ -1595,7 +1595,9 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       const selectedPinId = locatableCaption(selectedCaption) ? selectedCaption?.id : undefined;
       const viewportInput:WorkspaceViewportState={ token: p.token, sceneId, selectedId: selected, pin, choosing,
         ...(compactLayout() && task === 'captions' && ports.mode === 'edit' && document.hidden !== true && selectedCaption?.pin === 'visible' &&
-          (fieldValue(selectedCaption?.mediaCount) ?? 0) > 0 ?
+          !mediaWork.exclusive && !pin && !choosing && !busy && !deletion &&
+          (captionSurface === 'detail' || stageVisible()) && (fieldValue(selectedCaption.mediaCount) ?? 0) > 0 &&
+          !dirty() && mediaManager?.photosOnly(selectedCaption.id) ?
           { photoContext: pinReturn?.displayedPhoto && pinReturn.token === p.token && pinReturn.sceneId === sceneId && pinReturn.captionId === selected ? 'return' : 'record' } : {}),
         pinColors: memory().pinColors, hiddenAssetIds: models!.hidden(), model: models!.proposal(), windowMoving,
         available: resolved?.kind === 'ready', visible: stageVisible() && document.hidden !== true && !mediaWork.active, readOnly: !!blocked || resolved?.kind !== 'ready', comparison: recovery!.comparison(), material: materials.proposal() };

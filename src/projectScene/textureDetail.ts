@@ -319,5 +319,6 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
     for (const texture of entries.keys()) texture.dispose();
     return pending ?? Promise.resolve();
   }
-  return { install, frame, dispose };
+  return { install, frame, dispose,
+    get settled() { return !closed && !pending && !ready && !finishing && canvas.dataset.textureDetail !== 'pending'; } };
 }

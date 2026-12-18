@@ -62,12 +62,12 @@ async function waitForPins(selected, note) {
     const prepared = ready(canvas);
     if (canvas) note(2);
     if (busy === 'true') note(3);
-    if (prepared) note(4);
-    if (prepared && (selected ? active(selected) : pins().length)) { note(5); return true; }
     const failure = stageFailure();
     // A generic retry also appears for partial rendering while other models load.
     if (failure && failure !== 'render') throw Error(failure);
     if (modelFailed()) throw Error('model');
+    // Loss and failure also clear aria-busy. Require the actual pin.
+    if (prepared && (selected ? active(selected) : pins().length)) { note(4); note(5); return true; }
     if (failure) waiting = failure;
     else if (!canvas) waiting = 'stageHidden';
     else if (!prepared) waiting = 'stageBusy';

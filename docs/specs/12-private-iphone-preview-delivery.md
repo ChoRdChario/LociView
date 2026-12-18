@@ -136,6 +136,15 @@ and newest 184 rows on overflow and reports the dropped count. The copier
 revalidates fixed row shapes and scalars rather than serializing saved objects.
 The same output is available for manual selection if the browser denies copy.
 
+### Check 16 — Photo return
+
+Record context loss as a terminal failure for the current run even if the
+loading indicator clears or the browser later restores the context. During
+3D waits, require an interactive pin before reporting a ready canvas. Do not
+infer failure order from a list of milestone names. Retain chronological
+event rows, old version identifiers, isolated cleanup and the mixed-build
+guard. Verify loss during return and normal repeated photo trips.
+
 ### Check document binding
 
 The check document must keep its storage and lock bindings in place through

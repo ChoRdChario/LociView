@@ -49,6 +49,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   let painted: RenderDisplay | null = null;
   let paintedModelKey: string | undefined;
   let photoWitness: { target: PhotoPinTarget; modelKey: string } | undefined;
+  let photoPaused = false;
   let photoRequest: AbortController | undefined;
   const forgetPhoto = () => { photoWitness = undefined; photoRequest?.abort(); photoRequest = undefined; };
   const samePin = (a: PhotoPinTarget, b?: PhotoPinTarget) => a.token === b?.token && a.sceneId === b.sceneId &&
@@ -60,7 +61,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     if (model?.shape === 'saved-glb' && !model.proxy && model.binding.assetId === target.assetId && model.assetFrame.id === target.assetFrameId) return model;
   }
   const requestModels = (next: RenderDisplay | null, photo?: { representationId: string; signal: AbortSignal }) => {
-    if (next && active) { released = false; saved.demand?.(wantedModels(next), photo); }
+    if (next && active && !contextLost && !cleanupFailure) { released = false; saved.demand?.(wantedModels(next), photo); }
   };
   const trackTexture = (texture: THREE.Texture) => {
     if (texture instanceof THREE.ExternalTexture) return;
@@ -133,7 +134,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   let composite:SmoothComposite|null=null,smoothLayout:TargetLayout|null=null,smoothGeneration=0,smoothPending=false,smoothIssue:string|null=null,smoothPresented=false,waitingBudget=false,refusedAvailable=0,smoothAbort:AbortController|null=null;
   const overlayScene=new THREE.Scene();
   function syncOrbit(manipulating = Boolean(gizmo?.dragging)) {
-    if (controls) controls.enabled = !pinPointerActive && !manipulating && !navigation;
+    if (controls) controls.enabled = !photoPaused && !pinPointerActive && !manipulating && !navigation;
   }
   function endNavigation(id?:string,shouldNotify=true){
     if(!navigation||id!==undefined&&navigation.id!==id)return false;
@@ -203,7 +204,48 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       finally { models.remove(child); }
     })]);
   }
+  // Eviction hints for one settled viewport, never source admission limits.
+  function canPausePhoto() {
+    const resources = saved.rasterResources;
+    if (!canvas.ownerDocument.defaultView?.matchMedia?.('(pointer: coarse)').matches ||
+        !renderer || !camera || !controls || !resources || !modelKey || !detail?.settled ||
+        textureSwap || cleanupFailure || blockedNext || capacityIssue || retiring.size ||
+        dragging || navigation || gizmo?.dragging || renderer.getContext().isContextLost()) return false;
+    const usage = resources.snapshot();
+    // The renderer reserves the whole composition pool. Its lease stays live,
+    // but only count the current layout against the pause threshold.
+    const bytes = usage.gpuBytes - (rendererTarget?.intent.gpuBytes ?? 0) + (smoothLayout?.bytes ?? 0);
+    const limit = 64 * 1024 * 1024;
+    if (usage.closed || usage.active || usage.queued || bytes > limit ||
+        canvas.width * canvas.height > 2_073_600) return false;
+    let geometryBytes = 0;
+    const seen = new Set<THREE.BufferGeometry>();
+    models.traverse(node => {
+      if (!(node instanceof THREE.Mesh) || seen.has(node.geometry)) return;
+      const geometry: THREE.BufferGeometry = node.geometry;
+      seen.add(geometry);
+      geometryBytes += geometry.index?.array.byteLength ?? 0;
+      for (const attribute of Object.values(geometry.attributes)) geometryBytes += attribute.array.byteLength;
+    });
+    return geometryBytes <= limit;
+  }
+  function matchesPausedPhoto(next: RenderDisplay) {
+    if (!photoWitness || !display || !modelKey || !renderer || renderer.getContext().isContextLost()) return false;
+    const target = photoWitness.target;
+    const model = photoModel(next, target);
+    if (!model || next.selectedId !== target.captionId || display.projectFrameId !== next.projectFrameId ||
+        loadState(model)?.phase !== 'ready' || residentModelKey(model) !== photoWitness.modelKey) return false;
+    const key = (view: RenderDisplay) => JSON.stringify([view.materials, view.savedMaterials, view.bounds,
+      view.pins.find(p => p.id === target.captionId)?.position]);
+    return key(display) === key(next);
+  }
+  function retirePhoto() {
+    forgetPhoto();
+    try { release(); return true; }
+    catch (error) { cleanupFailure ??= error; active = false; issue = errorText(error); return false; }
+  }
   function release() {
+    photoPaused = false;
     if (released) return;
     frameGeneration++;
     pickEpoch++;
@@ -574,6 +616,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   const viewport:ReturnType<ViewportFactory>={
     observePresentation(listener) { if(disposed)return()=>{};presentationListeners.add(listener);return()=>{presentationListeners.delete(listener);}; },
     update(next) {
+      if (photoPaused && !matchesPausedPhoto(next) && !retirePhoto()) return;
       requestModels(next);
       if(!admitDisplay(next))return;
       if(next!==display){frameGeneration++;semanticRevision++;endNavigation(undefined,false);}
@@ -599,6 +642,10 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if (diameter === (pointDiameters.get(assetId) ?? 3)) return;
       pointDiameters.set(assetId, diameter); configurePoints(); pickEpoch++; serial++; notify(); },
     setActive(next, photo) {
+      if (cleanupFailure) {
+        if (photoPaused) retirePhoto();
+        active = false; issue = errorText(cleanupFailure); return;
+      }
       if (photoWitness && !samePin(photoWitness.target, photo)) forgetPhoto();
       if (photoRequest && photoWitness && active && next) {
         const model = photoModel(display, photoWitness.target);
@@ -611,19 +658,37 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         const modelKey = model && residentModelKeys.get(model.binding.assetId);
         const pin = photo && painted?.pins.find(row => row.id === photo.captionId);
         if (photo && modelKey && modelKey === paintedModelKey && pin && projectPosition(pin.position).visible && !issue && !contextLost &&
-          !modelFailures.has(photo.assetId) && !smoothIssue && !smoothPending && !waitingBudget)
+          !modelFailures.has(photo.assetId) && !smoothIssue && !smoothPending && !waitingBudget) {
           photoWitness = { target: photo, modelKey };
+          if (display && canPausePhoto() && matchesPausedPhoto(display)) {
+            photoPaused = true;
+            frameGeneration++; pickEpoch++;
+            observePose();
+            cancelAnimationFrame(raf); raf = 0;
+            syncOrbit();
+          }
+        }
         painted = null;
       } else if (!active && next) {
+        if (photoPaused && photoWitness && display && matchesPausedPhoto(display)) {
+          photoPaused = false;
+          forgetPhoto();
+          active = true;
+          syncOrbit();
+          visualDirty = true;
+          ensure();
+          return;
+        }
+        if (photoPaused && !retirePhoto()) return;
         const model = photo?.returning && photoModel(display, photo);
         if (photoWitness && model && display?.selectedId === photo?.captionId && residentModelKey(model) === photoWitness.modelKey) {
           photoRequest = new AbortController();
           inspection = { representationId: model.representation.id, signal: photoRequest.signal };
         } else forgetPhoto();
       }
-      if (cleanupFailure) { active=false;issue=errorText(cleanupFailure);return; }
       const activating=next&&!active,retained=Boolean(next&&active&&renderer&&camera&&!issue);
       active = next;
+      if (!next && photoPaused && photoWitness) return;
       if (!next) try { release(); } catch(error) { cleanupFailure??=error;issue=errorText(error);return; }
       requestModels(blockedNext ?? display, inspection);
       if(activating&&blockedNext)viewport.update(blockedNext);
@@ -750,7 +815,10 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       canvas.removeEventListener('webglcontextlost', lost); canvas.removeEventListener('webglcontextrestored', restored); } },
   };
   const unsubscribeResidents=saved.subscribe?.(()=>{if(disposed||!display&&!blockedNext)return;
-    if(!active){modelKey='';serial++;notify();return;}
+    if(!active){
+      if (photoPaused) retirePhoto();
+      modelKey='';serial++;notify();return;
+    }
     try{viewport.update(blockedNext??display!);configurePoints();ensure();serial++;notify();}catch(error){fail(error);}});
   return viewport;
 };

@@ -4,7 +4,7 @@ import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases }
 import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=__CHECK_VERSION__';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証15';
+const revision = '検証16';
 const stamp = '__CHECK_VERSION__';
 const checkPath = location.pathname + '?v=' + stamp;
 document.getElementById('check-loading').hidden = true;
@@ -215,7 +215,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[0-5]))$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[0-6]))$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -331,9 +331,11 @@ function observeDrawing(stage, failed) {
   };
 }
 
+let stepStarted;
 async function step(stage, work, deadline) {
   if (leaving || document.hidden) throw Error('hidden');
   report.current = stage;
+  stepStarted = performance.now();
   record('stage_start');
   persist();
   const start = performance.now();
@@ -557,9 +559,11 @@ window.addEventListener('pagehide', () => {
   release();
 });
 document.addEventListener('webglcontextlost', event => {
-  if (drawing.includes(report?.current) &&
-      event.target instanceof HTMLCanvasElement &&
-      event.target.getAttribute('aria-label') === '3Dモデルの表示' && el('app').contains(event.target)) mark(report.current === 'camera' ? 4 : 6);
+  if (!running || leaving || !report?.current || !(event.target instanceof HTMLCanvasElement) ||
+      event.target.getAttribute('aria-label') !== '3Dモデルの表示' || !el('app').contains(event.target)) return;
+  if (drawing.includes(report.current)) mark(report.current === 'camera' ? 4 : 6);
+  report.stoppedAfter = Math.round(performance.now() - stepStarted);
+  stop('contextLost');
 }, true);
 // This document only ever contains a disposable copy. Its in-progress picker
 // must not block the check's own cancel/cleanup navigation.

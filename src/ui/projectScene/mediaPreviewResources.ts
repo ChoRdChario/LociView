@@ -4,11 +4,15 @@ import { rasterDimensions } from '../../viewer/rasterDimensions';
 type Source = () => Promise<Blob>;
 export type MediaDimensions=(bytes:Uint8Array,mime:string)=>{readonly width:number;readonly height:number}|null;
 export interface MediaResourceLease<T> { readonly ready: Promise<T>; release(): void }
-export type MediaResidency = (signal: AbortSignal, purpose?: 'thumbnail' | 'original') => Promise<{ release(): void }>;
+export type MediaResidency = (signal: AbortSignal, purpose?: 'thumbnail' | 'original') => Promise<{
+  beforeDecode?(bytes: number): Promise<void>;
+  release(): void;
+}>;
 /** Presentation-only ownership, shared by editing and standalone viewing. */
 export function createMediaResidencyGate(document: Document, changed: () => void, idle: () => Promise<void>, live: () => boolean,
   readingPhoto?: () => boolean) {
   const owners = new Set<symbol>();
+  const exclusive = new Set<symbol>();
   let parked = false;
   const resume = () => {
     if (!parked) return;
@@ -20,7 +24,9 @@ export function createMediaResidencyGate(document: Document, changed: () => void
     if (!document.defaultView?.matchMedia?.('(pointer: coarse)').matches) return { release() {} };
     parked = false;
     const owner = Symbol('image-residency'); owners.add(owner);
+    if (!purpose) exclusive.add(owner); // Imports always retire the viewport.
     const release = () => {
+      exclusive.delete(owner);
       if (!owners.delete(owner) || !live()) return;
       // A compact reader may stay with the record or open another photograph.
       // Keep only that display intent after releasing the actual image lease.
@@ -31,10 +37,19 @@ export function createMediaResidencyGate(document: Document, changed: () => void
       // A gallery may request a thumbnail during render; apply hidden state after that render.
       await Promise.resolve(); if (!live()) throw new DOMException('画面を閉じました。', 'AbortError');
       changed(); await idle(); signal.throwIfAborted(); if (!live()) throw new DOMException('画面を閉じました。', 'AbortError');
-      return { release };
+      return { release, async beforeDecode(bytes) {
+        // A presentation hint, never an admission limit. Yield the parked model
+        // before a large native decode, outside the shared decoder queue.
+        signal.throwIfAborted();
+        if (bytes <= 64 * 1024 * 1024 || exclusive.has(owner)) return;
+        exclusive.add(owner);
+        changed(); await idle(); signal.throwIfAborted();
+        if (!live()) throw new DOMException('画面を閉じました。', 'AbortError');
+      } };
     } catch (error) { release(); throw error; }
   };
-  return { acquire, resume, get parked() { return parked; }, get active() { return owners.size > 0 || parked; } };
+  return { acquire, resume, get exclusive() { return exclusive.size > 0; },
+    get parked() { return parked; }, get active() { return owners.size > 0 || parked; } };
 }
 interface Thumbnail { users: number; stamp: number; bytes: number; controller: AbortController; ready: Promise<Blob>; blob?: Blob; lease?: RasterLease }
 
@@ -61,8 +76,11 @@ export function createMediaPreviewResources(document: Document, raster: RasterRe
   let retirement: Promise<void> | undefined;
   const own = <T>(work: Promise<T>): Promise<T> => { jobs.add(work); void work.then(() => jobs.delete(work), () => jobs.delete(work)); return work; };
   const check = (signal: AbortSignal) => { if (closed || signal.aborted) throw signal.reason ?? new DOMException('Operation aborted', 'AbortError'); };
-  const readSource = async (source: Source, signal: AbortSignal, byteLength?: number) => {
-    const lease = byteLength === undefined ? undefined : raster.reserve({cpuBytes:byteLength * 4,gpuBytes:0},'画像の読み込み');
+  const readSource = async (source: Source, signal: AbortSignal, byteLength: number | undefined, owner?: Awaited<ReturnType<MediaResidency>>) => {
+    const inputBytes = byteLength === undefined ? undefined : byteLength * 4;
+    // The encoded input itself may be expensive, before dimensions are known.
+    if (owner?.beforeDecode) await owner.beforeDecode(inputBytes ?? Infinity);
+    const lease = inputBytes === undefined ? undefined : raster.reserve({cpuBytes:inputBytes,gpuBytes:0},'画像の読み込み');
     try { check(signal); const blob = await source(); check(signal); if (byteLength !== undefined && blob.size !== byteLength) throw Error('画像の容量が一致しません。'); return blob; }
     finally { lease?.release(); }
   };
@@ -145,14 +163,16 @@ export function createMediaPreviewResources(document: Document, raster: RasterRe
         const controller = new AbortController();
         entry = { users: 0, stamp: ++stamp, bytes: 0, controller, ready: Promise.resolve(new Blob()) };
         const target = entry; thumbnails.set(key, entry);
-        let residency: { release(): void } | undefined;
+        let residency: Awaited<ReturnType<MediaResidency>> | undefined;
         entry.ready = Promise.resolve().then(async () => { residency = await options.residency?.(controller.signal, 'thumbnail'); check(controller.signal);
           return input.decode(priority, async signal => {
           check(signal); makeRoom(edge * edge * 4); target.bytes = edge * edge * 4; bytes += target.bytes;
-          const blob = await readSource(source, signal, byteLength); check(signal); const dimensions = await shape(blob, signal); check(signal);
+          const blob = await readSource(source, signal, byteLength, residency); check(signal); const dimensions = await shape(blob, signal); check(signal);
           const scale = Math.min(1, edge / Math.max(dimensions.width, dimensions.height)), width = Math.max(1, Math.round(dimensions.width * scale)), height = Math.max(1, Math.round(dimensions.height * scale));
+          const decodeBytes = rasterBytes(dimensions.width, dimensions.height) + blob.size * 2 + rasterBytes(width, height);
+          await residency?.beforeDecode?.(decodeBytes);
           const result = await raster.decode(priority, async nativeSignal => {
-            check(nativeSignal); const lease = raster.reserve({ cpuBytes: rasterBytes(dimensions.width, dimensions.height) + blob.size * 2 + rasterBytes(width, height), gpuBytes: 0 }, '縮小画像の生成');
+            check(nativeSignal); const lease = raster.reserve({ cpuBytes: decodeBytes, gpuBytes: 0 }, '縮小画像の生成');
             try { return await derive(blob, width, height, nativeSignal, dimensions); } finally { lease.release(); }
           }, () => {}, signal);
           check(signal); target.lease = raster.reserve({ cpuBytes: rasterBytes(width, height), gpuBytes: 0 }, '縮小画像');
@@ -166,15 +186,17 @@ export function createMediaPreviewResources(document: Document, raster: RasterRe
         if (!owned.users && !owned.blob) drop(key, owned); } };
     },
     original(source: Source, byteLength?: number): MediaResourceLease<HTMLImageElement> {
-      const controller = new AbortController(); let releaseImage: (() => void) | undefined, released = false, settled = false, residency: { release(): void } | undefined;
+      const controller = new AbortController(); let releaseImage: (() => void) | undefined, released = false, settled = false, residency: Awaited<ReturnType<MediaResidency>> | undefined;
       const retire = () => { const owned = residency; residency = undefined; owned?.release(); };
       const release = () => { if (released) return; released = true; controller.abort(); releaseImage?.(); if (settled) retire(); originals.delete(release); };
       originals.add(release);
       const ready = Promise.resolve().then(async () => { residency = await options.residency?.(controller.signal, 'original'); check(controller.signal);
         return input.decode('original', async signal => {
-        check(signal); const blob = await readSource(source, signal, byteLength); check(signal); const dimensions = await shape(blob, signal); check(signal);
+        check(signal); const blob = await readSource(source, signal, byteLength, residency); check(signal); const dimensions = await shape(blob, signal); check(signal);
+        const bytes = rasterBytes(dimensions.width, dimensions.height) + blob.size;
+        await residency?.beforeDecode?.(bytes);
         return raster.decode('original', async nativeSignal => {
-          check(nativeSignal); const lease = raster.reserve({ cpuBytes: rasterBytes(dimensions.width, dimensions.height) + blob.size, gpuBytes: 0 }, '原寸画像');
+          check(nativeSignal); const lease = raster.reserve({ cpuBytes: bytes, gpuBytes: 0 }, '原寸画像');
           const image = document.createElement('img'); let url: string | undefined, cleaned = false, decoding = true;
           const cleanup = () => { if (cleaned) return; cleaned = true; image.removeAttribute('src'); image.remove(); if (url) URL.revokeObjectURL(url); lease.release(); };
           releaseImage = () => { if (!decoding) cleanup(); };

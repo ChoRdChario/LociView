@@ -34,7 +34,8 @@ vi.mock('three', async importOriginal => {
   return { ...actual, WebGLRenderer: class {
     disposed = false; scene: any; camera: any; frames = 0;
     capabilities = { maxTextureSize: 8192 };
-    getContext(){return{MAX_RENDERBUFFER_SIZE:1,getParameter:()=>8192};}
+    get domElement() { return this.options.canvas; }
+    getContext(){return{MAX_RENDERBUFFER_SIZE:1,getParameter:()=>8192,isContextLost:()=>false};}
     width: number; height: number; ratio = 1; bufferResizes = 0;
     constructor(private options: { canvas: HTMLCanvasElement }) {
       if (tracker.fail) throw new Error('synthetic WebGL refusal');
@@ -921,6 +922,58 @@ describe('synthetic Scene display; GPU mocked, not rendered/browser acceptance',
       expect(syntheticDisplay(invalid, f.detail, null, null).pins).toHaveLength(0);
     }
     expect(changed.resources.captions).toBe(p.resources.captions);
+  });
+
+  it.each(['return','loss','different','idleFailure','large'] as const)('bounds photo pause and invalidation on %s', async mode => {
+    const base = syntheticDisplay(createSyntheticProject(), f.overview, null, f.shared);
+    const model = {...base.models[0]!, shape:'saved-glb' as const} as ValidationModelClosure;
+    const display = {...base, models:[model]};
+    const photo = {token:base.token, sceneId:base.sceneId, captionId:f.shared, assetId:model.binding.assetId,
+      assetFrameId:model.assetFrame.id, returning:false};
+    const canvas = fakeCanvas(), demand = vi.fn(), release = vi.fn();
+    Object.assign(canvas.canvas, {ownerDocument:{defaultView:{matchMedia:() => ({matches:true})}}});
+    const rasterResources = createRasterResources();
+    const v = applicationViewportFactory({
+      rasterResources, demand, bindTextureUpload: () => () => {},
+      create: () => ({asset:new THREE.Group(),mesh:new THREE.Group(),dispose:release}), dispose() {},
+      async idle() { if (mode === 'idleFailure') throw Error('failed retirement'); },
+      state: () => ({phase:'ready'}),
+    })(canvas.canvas as unknown as HTMLCanvasElement, () => {});
+    v.update(display); v.setActive(true); canvas.show();
+    const renderer = tracker.renderers[0], before = v.read();
+    expect(before.ready).toBe(true);
+    expect(before.pins.some(p => p.id === photo.captionId && p.visible)).toBe(true);
+    const busy = mode === 'large' ? rasterResources.reserve({cpuBytes:0,gpuBytes:65*1024*1024}, 'other') : undefined;
+    demand.mockClear();
+    v.setActive(false, photo);
+    expect(tracker.raf.size).toBe(0);
+    expect(renderer.disposed).toBe(mode === 'large');
+    if (mode !== 'large') expect(tracker.controls.at(-1).enabled).toBe(false);
+    if (mode === 'return') {
+      v.update({...display}); v.setActive(true, {...photo,returning:true});
+      expect(v.read()).toMatchObject({ready:true,pins:before.pins,camera:before.camera});
+      expect(tracker.controls.at(-1).enabled).toBe(true);
+      expect(tracker.renderers).toHaveLength(1);
+      expect(demand).not.toHaveBeenCalled();
+      v.setActive(false, photo); v.setActive(false);
+    } else if (mode === 'loss') {
+      canvas.canvas.fire('webglcontextlost', {preventDefault() {}});
+      v.setActive(true, {...photo,returning:true});
+      expect(v.read().ready).toBe(false);
+      expect(() => v.retry()).toThrow('復旧');
+      canvas.canvas.fire('webglcontextrestored', {});
+      expect(v.read().ready).toBe(false);
+      v.retry(); expect(v.read().ready).toBe(true);
+    } else if (mode === 'different') {
+      v.update({...display,token:'other'});
+    } else if (mode === 'idleFailure') {
+      await expect(v.idle!()).rejects.toThrow('failed retirement');
+      v.setActive(true, {...photo,returning:true});
+      expect(v.read().ready).toBe(false);
+    }
+    expect(renderer.disposed).toBe(true);
+    expect(release).toHaveBeenCalledOnce();
+    busy?.release(); v.dispose();
   });
 
   it('offers retry when the current model fails during staged image transfer', () => {

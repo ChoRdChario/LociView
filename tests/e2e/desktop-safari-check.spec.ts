@@ -88,7 +88,7 @@ test('A mismatched check module cannot start, resume or overwrite the previous r
   await page.addInitScript(key => localStorage.setItem(key, 'previous'), storageKey);
   await page.route('**/execution.js?*', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: (await response.text()).replace(/15-[a-f0-9]{16}/, 'stale') });
+    await route.fulfill({ response, body: (await response.text()).replace(/16-[a-f0-9]{16}/, 'stale') });
   });
   await page.goto(server.url + path);
   await expect(page.locator('#check-loading')).toContainText('検証ページが更新されました');
@@ -124,10 +124,29 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
       void navigator.locks.request('lociview:project:v2-cas:mutation', () => new Promise(() => resolve()));
     }));
     const page = await ctx.newPage();
+    const photoViews: string[] = [];
+    page.on('console', event => {
+      if (event.text().startsWith('photo-view:')) photoViews.push(event.text());
+    });
+    await page.addInitScript(() => {
+      let contexts = 0;
+      const proto = HTMLCanvasElement.prototype;
+      const original = proto.getContext;
+      proto.getContext = function (this: HTMLCanvasElement, ...args: Parameters<typeof original>) {
+        if (args[0] === 'webgl2' && this.getAttribute('aria-label') === '3Dモデルの表示') contexts++;
+        return original.apply(this, args);
+      } as typeof original;
+      document.addEventListener('click', event => {
+        if (!(event.target instanceof Element) || !event.target.matches('.lv-project-stage button[data-caption-id]')) return;
+        const canvas = document.querySelector('canvas[aria-label="3Dモデルの表示"]')!;
+        const {width, height} = canvas.getBoundingClientRect();
+        console.info('photo-view:' + JSON.stringify({contexts, width, height}));
+      }, true);
+    });
     await page.goto(server.url + path + '?mode=native-gs&run=00000000000000000000000000000000#start');
     await expect(page.locator('#start')).toBeEnabled();
     const stamp = await page.locator('script[data-desktop]').getAttribute('data-version');
-    expect(stamp).toMatch(/^15-[a-f0-9]{16}$/);
+    expect(stamp).toMatch(/^16-[a-f0-9]{16}$/);
     expect(page.url()).toBe(server.url + path + '?v=' + stamp);
     await expect(page.locator('#app')).toBeEmpty();
     await page.screenshot({path:info.outputPath('start.png')});
@@ -136,6 +155,10 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     if (touch) await start.tap(); else await start.press('Enter');
     await cleanResult(page, 'passed');
     expect(page.url()).toBe(server.url + path + '?v=' + stamp);
+    // Pin chosen on every round, then the same one for editing, before the deliberate reload.
+    const rounds = touch ? 8 : 1;
+    expect(photoViews.length).toBeGreaterThanOrEqual(rounds + 1);
+    expect(new Set(photoViews.slice(0, rounds + 1)).size).toBe(1);
     await expect(page.locator('#steps li').filter({hasText:'同じピンに戻る'})).toHaveCount(touch ? 8 : 1);
     await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
     const oneCopy = await copyOnce(page, touch);
@@ -147,7 +170,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証15');
+    expect(log.build.checker).toBe('検証16');
     expect(log.rows.filter(row => log.encoding.events[row[2]] === 'lifecycle' &&
       log.encoding.lifecycle[row[4] as number] === 'app_storage_verified').map(row => row[0])).toEqual([0, 1]);
     expect(log.rows.at(-1)![0]).toBe(2);
@@ -682,6 +705,31 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
   expect(log.dropped).toBe(33);
   expect(result.output.length).toBeLessThan(8192);
   expect(JSON.parse(result.oldOutput)).toMatchObject({captured:false, rows:[], last:null, dropped:0});
+});
+
+test('Context loss on photo return stops the trace before a false ready milestone', async ({page}) => {
+  await page.addInitScript(() => {
+    const click = HTMLElement.prototype.click;
+    HTMLElement.prototype.click = function () {
+      const returning = this.matches('button') && this.textContent?.trim() === '3Dでピンを見る';
+      click.call(this);
+      if (returning) {
+        const canvas = document.querySelector('canvas[aria-label="3Dモデルの表示"]')!;
+        canvas.setAttribute('aria-busy', 'false');
+        canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+      }
+    };
+  });
+  await page.goto(server.url + path);
+  await page.locator('#start').click();
+  await cleanResult(page, 'failed');
+  const log = execution(await copyOnce(page));
+  expect(log.outcome).toMatchObject({stage:'return', reason:'contextLost'});
+  const marks = log.rows.filter(row => log.encoding.events[row[2]] === 'milestone' &&
+    log.encoding.stages[row[3]] === 'return').map(row => row[4]);
+  expect(marks).toContain(6);
+  expect(marks).not.toContain(4);
+  expect(marks).not.toContain(5);
 });
 
 test('A normal user cancellation copies the actual stop and cleanup result', async ({page}) => {

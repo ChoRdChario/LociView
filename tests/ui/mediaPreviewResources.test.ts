@@ -15,6 +15,42 @@ const documentStub = (decoding: () => Promise<void> = async () => {}) => {
 const derive = async () => new Blob(['derived'], { type:'image/png' });
 
 describe('UI-only shared image ownership', () => {
+  it('waits for eviction before opening a large encoded source, even if cancelled', async () => {
+    const document = Object.assign(documentStub().document, {defaultView:{matchMedia:() => ({matches:true})}});
+    const drain = gate(), retiring = gate();
+    const residency = createMediaResidencyGate(document, () => {}, async () => {
+      if (residency.exclusive) { retiring.resolve(); await drain.promise; }
+    }, () => true);
+    const source = vi.fn(async () => image());
+    const preview = createMediaPreviewResources(document, createRasterResources(), {residency:residency.acquire});
+    const lease = preview.original(source, 17 * 1024 * 1024);
+    await retiring.promise;
+    lease.release(); drain.resolve();
+    await expect(lease.ready).rejects.toThrow();
+    expect(source).not.toHaveBeenCalled();
+    await preview.dispose();
+    expect(residency.active).toBe(false);
+  });
+  it('retires the paused viewport before a large decode and keeps imports exclusive', async () => {
+    const document = { defaultView: { matchMedia: () => ({matches:true}) } } as unknown as Document;
+    const drain = gate(), idle = vi.fn(async () => {});
+    const residency = createMediaResidencyGate(document, () => {}, idle, () => true);
+    const signal = new AbortController().signal;
+    const owner = await residency.acquire(signal, 'original');
+    await owner.beforeDecode!(1024);
+    expect(residency.exclusive).toBe(false);
+    idle.mockImplementationOnce(() => drain.promise);
+    const retiring = owner.beforeDecode!(64 * 1024 * 1024 + 1);
+    expect(residency.exclusive).toBe(true);
+    expect(idle).toHaveBeenCalledTimes(2);
+    drain.resolve(); await retiring;
+    const importing = await residency.acquire(signal);
+    owner.release();
+    expect(residency.exclusive).toBe(true);
+    importing.release();
+    expect(residency.exclusive).toBe(false);
+    expect(residency.active).toBe(false);
+  });
   it('retires a duplicate preview while preserving attachment controls and restores the same photo opener', () => {
     const doc = new RecordedDocument(), viewer = createMediaViewer(doc.asDocument());
     const group: MediaPreviewGroup = { scope: 'same-record', label: '写真', items: [{ id: 'a', resourceId: 'original', label: '原本', description: '', image: { blob: image() } }] };

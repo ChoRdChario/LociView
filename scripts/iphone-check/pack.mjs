@@ -22,7 +22,7 @@ export async function addSafariCheck(output, desktop) {
     sources.set(name, text);
     hash.update(name).update(text);
   }
-  const stamp = '15-' + hash.digest('hex').slice(0, 16);
+  const stamp = '16-' + hash.digest('hex').slice(0, 16);
   for (const [name, text] of sources) {
     let content = text.replaceAll('__CHECK_VERSION__', stamp);
     if (name.endsWith('.js')) {
