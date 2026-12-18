@@ -34,6 +34,7 @@ export function validationGlbParts(bytes: Uint8Array, limits: FileValidationLimi
   return { json: limitedJson(bytes.subarray(20, binOffset), limits), bin: bytes.subarray(binOffset + 8) };
 }
 
+export type TextureInspection = RestoredTextureChecks | 'structure';
 type CheckedTexture = { jpeg: true; structure: ReturnType<typeof jpegStructure> } | { jpeg: false; structure: ReturnType<typeof pngStructure> };
 
 /** One fresh backup initialization, after the saved GLB has been fully read and verified.
@@ -57,11 +58,11 @@ export class RestoredTextureChecks {
 
 /** Static core geometry/material facts from actual bytes; no file-name or fixture authority. */
 export async function inspectValidationGlb(input: Uint8Array, limits: FileValidationLimits, decodePng?: PngDecoder,
-  _jpeg?: JpegDecoder, signal?: AbortSignal, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+  _jpeg?: JpegDecoder, signal?: AbortSignal, restored?: TextureInspection): Promise<ValidatedGlb> {
   return inspectGlb(input, limits, decodePng, undefined, false, signal, restored);
 }
 /** Explicit additive profile; never an old-profile-refusal fallback. */
-export async function inspectValidationJpegGlb(input: Uint8Array, limits: FileValidationLimits, decodePng?: PngDecoder, decodeJpeg?: JpegDecoder, signal?: AbortSignal, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+export async function inspectValidationJpegGlb(input: Uint8Array, limits: FileValidationLimits, decodePng?: PngDecoder, decodeJpeg?: JpegDecoder, signal?: AbortSignal, restored?: TextureInspection): Promise<ValidatedGlb> {
   if (!validationGlbUsesJpeg(input, limits)) return fileError('JPEGモデルの形式が一致しません。');
   return { ...await inspectGlb(input, limits, decodePng, decodeJpeg, true, signal, restored), jpeg: true };
 }
@@ -69,27 +70,27 @@ export function validationGlbUsesJpeg(input: Uint8Array, limits: FileValidationL
   const { json } = validationGlbParts(input, limits);
   return fileList(json.images ?? [], limits.maxItems).some(raw => fileObject(raw).mimeType === 'image/jpeg');
 }
-export function inspectFreshValidationGlb(input: Uint8Array, limits: FileValidationLimits, png?: PngDecoder, jpeg?: JpegDecoder, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+export function inspectFreshValidationGlb(input: Uint8Array, limits: FileValidationLimits, png?: PngDecoder, jpeg?: JpegDecoder, restored?: TextureInspection): Promise<ValidatedGlb> {
   checkFileLimits(limits);
   if (input.length > limits.maxFileBytes) return fileError('GLBがこの検証の上限を超えています。');
   return inspectOwnedRestoreGlb(input.slice(), limits, png, jpeg, undefined, restored);
 }
 /** Internal, exclusive snapshot. The caller must own every byte for the whole inspection. */
 export function inspectOwnedRestoreGlb(bytes: Uint8Array<ArrayBuffer>, limits: FileValidationLimits, png?: PngDecoder,
-  jpeg?: JpegDecoder, expectedJpeg?: boolean, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+  jpeg?: JpegDecoder, expectedJpeg?: boolean, restored?: TextureInspection): Promise<ValidatedGlb> {
   const { json: j, bin } = validationGlbParts(bytes, limits);
   const usesJpeg = fileList(j.images ?? [], limits.maxItems).some(raw => fileObject(raw).mimeType === 'image/jpeg');
   if (expectedJpeg !== undefined && usesJpeg !== expectedJpeg) return fileError('モデルの画像形式が一致しません。');
   return inspectStaticMeshDocument(j, bin, limits, png, jpeg, usesJpeg, undefined, restored).then(doc => ({ bytes, ...doc, ...(usesJpeg ? { jpeg: true as const } : {}) }));
 }
-async function inspectGlb(input: Uint8Array, limits: FileValidationLimits, decodePng?: PngDecoder, decodeJpeg?: JpegDecoder, jpeg = false, signal?: AbortSignal, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+async function inspectGlb(input: Uint8Array, limits: FileValidationLimits, decodePng?: PngDecoder, decodeJpeg?: JpegDecoder, jpeg = false, signal?: AbortSignal, restored?: TextureInspection): Promise<ValidatedGlb> {
   checkFileLimits(limits);
   if (input.length > limits.maxFileBytes) return fileError('GLBがこの検証の上限を超えています。');
   const bytes = input.slice(), { json: j, bin } = validationGlbParts(bytes, limits);
   return {bytes,...await inspectStaticMeshDocument(j,bin,limits,decodePng,decodeJpeg,jpeg,signal,restored)};
 }
 /** Shared static facts only. Container/resource adapters must validate their own original input. */
-export async function inspectStaticMeshDocument(j:Record<string,unknown>,bin:Uint8Array,limits:FileValidationLimits,decodePng?:PngDecoder,decodeJpeg?:JpegDecoder,jpeg=false,signal?:AbortSignal,restored?:RestoredTextureChecks):Promise<Omit<ValidatedGlb,'bytes'>> {
+export async function inspectStaticMeshDocument(j:Record<string,unknown>,bin:Uint8Array,limits:FileValidationLimits,decodePng?:PngDecoder,decodeJpeg?:JpegDecoder,jpeg=false,signal?:AbortSignal,restored?:TextureInspection):Promise<Omit<ValidatedGlb,'bytes'>> {
   const max=limits.maxItems;
   fileFields(j, ['asset', 'scene', 'scenes', 'nodes', 'meshes', 'buffers', 'bufferViews', 'accessors', 'materials', 'textures', 'images', 'samplers', 'extensionsUsed', 'extensionsRequired']);
   const asset = fileObject(j.asset); fileFields(asset, ['version', 'minVersion', 'generator', 'copyright']);
@@ -207,6 +208,14 @@ export async function inspectStaticMeshDocument(j:Record<string,unknown>,bin:Uin
   for (let i = 0; i < imageBodies.length; i++) {
     signal?.throwIfAborted();
     const image = imageBodies[i]!, checked = structures?.[i];
+    if (restored === 'structure') {
+      // With the aggregate budget, every structure and charge was already checked above.
+      if (!checked) {
+        const shape = image.jpeg ? jpegStructure(image.body, limits, 'glb-texture') : pngStructure(image.body, limits);
+        charge(shape.width * shape.height);
+      }
+      continue;
+    }
     if (restored && checked && !signal) {
       await restored.check(image.body, checked);
       continue;

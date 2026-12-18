@@ -36,7 +36,7 @@ export function classifyMeshSource(bytes:Uint8Array):MeshSourceFormat|null{
   if(/^\s*\{/.test(text))return'gltf';
   return /^[ \t]*(?:v|vn|vt|f|o|g|s|mtllib|usemtl)(?:[ \t]|$)/m.test(text)?'obj':null;
 }
-export async function inspectMeshSource(format:MeshSourceFormat,input:Uint8Array,limits:FileValidationLimits,png?:PngDecoder,jpeg?:JpegDecoder,signal?:AbortSignal):Promise<ValidatedMeshSource>{
+export async function inspectMeshSource(format:MeshSourceFormat,input:Uint8Array,limits:FileValidationLimits,png?:PngDecoder,jpeg?:JpegDecoder,signal?:AbortSignal, textures?:'structure'):Promise<ValidatedMeshSource>{
   checkFileLimits(limits);if(!input.length||input.length>limits.maxFileBytes)return fileError('モデルが容量の上限を超えています。');const bytes=input.slice();signal?.throwIfAborted();await meshSourceProfile(format);signal?.throwIfAborted();
-  switch(format){case'stl':return inspectMeshStl(bytes,limits,signal);case'ply':return inspectMeshPly(bytes,limits,signal);case'obj':return inspectMeshObj(bytes,limits,signal);case'gltf':return inspectMeshGltf(bytes,limits,png,jpeg,signal);}
+  switch(format){case'stl':return inspectMeshStl(bytes,limits,signal);case'ply':return inspectMeshPly(bytes,limits,signal);case'obj':return inspectMeshObj(bytes,limits,signal);case'gltf':return inspectMeshGltf(bytes,limits,png,jpeg,signal,textures);}
 }

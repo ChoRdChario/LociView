@@ -252,7 +252,7 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
     modelSelectionNotice: file=>host.content.modelSelectionNotice(file),
     replaceModel: async (token, input) => { requireLocalModel(token, input); return host.authority.replaceModelFile!(token, read().semanticProfile === 'map2' ? { ...input, scope: 'scene' } : input); },
     transformModel: async (token, input) => { requireLocalModel(token, input); return host.authority.transformModel!(token, read().semanticProfile === 'map2' ? { ...input, scope: 'scene' } : input); },
-    image: async record => new Blob([(await host.content.displayImage(record, true)).slice().buffer], { type: displayBlobRef(record).mediaType as string }),
+    image: async record => new Blob([await host.content.displayImage(record, true)], { type: displayBlobRef(record).mediaType as string }),
     imageScope: () => host.imageScope(),
     rasterResources: host.content.rasterResources,
     imageDimensions:(bytes,mime)=>host.content.displayDimensions(bytes,mime),

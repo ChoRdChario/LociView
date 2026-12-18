@@ -1,6 +1,6 @@
 import { validationDeclaredBodyBytes } from './bodyBudget';
 import type { ProjectProviderRead } from '../scene/projectProvider';
-import { projectImageMime, type PhotoDecoder } from './photo';
+import { inspectPhotoStructure, projectImageMime, type PhotoDecoder } from './photo';
 import { inspectProjectMedia, projectMediaKind, mediaDisplayDimensions, type MediaDecoders } from './media';
 import { portableDisplay, recordBlobRefs } from '../domain/portableMedia';
 import { inspectPortableHeic } from './portableHeic';
@@ -17,7 +17,7 @@ import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import type { MetadataMediaPort } from '../projectMetadata/session';
 import { digest, digestOwned, newId, runBoundedWorkers, textPreparationFS, type MetadataReadPorts } from '../projectMetadata/persistence';
 import type { StoredBlobRef } from '../projectMetadata/blobStore';
-import { inspectValidationGlb, inspectValidationJpegGlb, inspectFreshValidationGlb, inspectOwnedRestoreGlb, RestoredTextureChecks, type ValidatedGlb } from './glb';
+import { inspectValidationGlb, inspectValidationJpegGlb, inspectFreshValidationGlb, inspectOwnedRestoreGlb, RestoredTextureChecks, type TextureInspection, type ValidatedGlb } from './glb';
 import { inspectOccurrenceGlb, inspectOccurrenceJpegGlb } from './glbOccurrences';
 import { nativePointSourceProfile, nativeProxySourceProfile, nativeSpatialModelBounds } from './nativeSpatial';
 import { meshSourceDeclarations, meshSourceFormat, type MeshSourceFormat } from '../domain/meshSource';
@@ -54,12 +54,11 @@ export async function readValidationBody(file: WorkspaceReadableFile, maxBytes: 
 
 /** Actual saved-content executor. A fixture/native profile cannot authorize this path. */
 export class ValidationContent implements MetadataMediaPort {
-  private restoredTextures?: RestoredTextureChecks;
-  /** Called only on the private staging service of a newly confirmed first restore.
-   * Input planning uses inspectModel separately. Discard before display or recovery. */
-  async withFirstRestoreTextures<T>(initialize: () => Promise<T>): Promise<T> {
+  private restoredTextures?: TextureInspection;
+  /** Scoped to an isolated backup destination. No authority survives initialization. */
+  async withFirstRestoreTextures<T>(initialize: () => Promise<T>, mode?: 'structure'): Promise<T> {
     if (this.restoredTextures) throw Error('復元の処理が進行中です。');
-    this.restoredTextures = new RestoredTextureChecks(this.decode, this.jpeg);
+    this.restoredTextures = mode ?? new RestoredTextureChecks(this.decode, this.jpeg);
     try { return await initialize(); }
     finally { this.restoredTextures = undefined; }
   }
@@ -142,7 +141,7 @@ export class ValidationContent implements MetadataMediaPort {
     const body=this.preparedModel(record).body;
     return body.file?{externalMaterialsUnavailable:false}:this.modelSelectionNotice({size:body.bytes.length,arrayBuffer:async()=>body.bytes.slice().buffer});
   }
-  async modelContent(record: JsonObject, readOnly = false, signal?: AbortSignal, photoReturnJpeg?: JpegDecoder): Promise<ValidatedModel> {
+  async modelContent(record: JsonObject, readOnly = false, signal?: AbortSignal, photoReturnJpeg?: JpegDecoder, textures?: 'structure'): Promise<ValidatedModel> {
     signal?.throwIfAborted();
     await this.checkRead?.(); const blob = await this.modelDeclaration(record);
     signal?.throwIfAborted();
@@ -162,7 +161,7 @@ export class ValidationContent implements MetadataMediaPort {
         this.restoredTextures && !readOnly && !signal
           ? await this.inspectModel(record, await readValidationBody(file, this.limits.maxFileBytes), 'stored')
           : await inspectDeclaredValidationModel(record, await readValidationBody(file, this.limits.maxFileBytes, signal),
-            this.policy, this.decode, this.jpeg, 'saved', signal, readOnly ? undefined : photoReturnJpeg);
+            this.policy, this.decode, this.jpeg, 'saved', signal, readOnly ? undefined : photoReturnJpeg, textures);
     }
     signal?.throwIfAborted();
     await this.checkRead?.();
@@ -174,10 +173,10 @@ export class ValidationContent implements MetadataMediaPort {
     if (!projectMediaKind(blob.mediaType) || record.mediaKind !== projectMediaKind(blob.mediaType)) return fileError('このメディア形式にはまだ対応していません。');
     return blob;
   }
-  async image(record: JsonObject, readOnly = false): Promise<Uint8Array> {
-    return (await this.imageBodies(record, readOnly)).source;
+  async image(record: JsonObject, readOnly = false, use?: 'preview'): Promise<Uint8Array<ArrayBuffer>> {
+    return (await this.imageBodies(record, readOnly, readOnly && use === 'preview')).source;
   }
-  private async imageBodies(record: JsonObject, readOnly: boolean) {
+  private async imageBodies(record: JsonObject, readOnly: boolean, forDisplay = false) {
     await this.checkRead?.();
     const blob = this.imageDeclaration(record);
     const bytes = await readValidationBody(await (readOnly ? this.store.openReadOnly(blob) : this.store.open(blob)), this.limits.maxFileBytes);
@@ -186,20 +185,29 @@ export class ValidationContent implements MetadataMediaPort {
     if (display) {
       raster = await readValidationBody(await (readOnly ? this.store.openReadOnly(display.blob) : this.store.open(display.blob)), this.limits.maxFileBytes);
       await inspectPortableHeic(bytes, raster, display, this.limits, this.decode);
-    } else await this.inspectImage(bytes, blob);
+    } else await this.inspectImage(bytes, blob, forDisplay);
     await this.checkRead?.(); return { source: bytes, display: raster };
   }
   /** Display bytes have their own MIME; original retrieval continues to return original bytes. */
-  async displayImage(record: JsonObject, readOnly = false): Promise<Uint8Array> {
-    return portableDisplay(record) ? (await this.imageBodies(record, readOnly)).display : this.image(record, readOnly);
+  async displayImage(record: JsonObject, readOnly = false): Promise<Uint8Array<ArrayBuffer>> {
+    // The preview/viewer owns the actual decode. Do not decode an original at
+    // full size immediately before the same read-only selection is resized.
+    if (portableDisplay(record)) return (await this.imageBodies(record, readOnly)).display;
+    return readOnly ? this.image(record, true, 'preview') : this.image(record, false);
   }
-  private async inspectImage(bytes: Uint8Array, blob: JsonObject) {
+  private async inspectImage(bytes: Uint8Array, blob: JsonObject, forDisplay = false) {
+    if (this.restoredTextures === 'structure' || forDisplay) {
+      if (projectImageMime(blob.mediaType)) {
+        if (inspectPhotoStructure(bytes, this.limits) !== blob.mediaType) return fileError('メディアの本体形式が一致しません。');
+        return;
+      }
+    }
     if ((await inspectProjectMedia(bytes, this.limits, this.decode, this.jpeg, this.photo,this.mediaDecoders)).mediaType !== blob.mediaType) return fileError('メディアの本体形式が一致しません。');
   }
   private async inspectModel(record: JsonObject, bytes: Uint8Array<ArrayBuffer>, phase?: 'input' | 'stored') {
     // Admission and persisted read-back are independent. Only stored reads can
     // reuse the existing successful dimension checks from this initialization.
-    const checks = phase === 'stored' ? this.restoredTextures : undefined;
+    const checks = phase === 'stored' || this.restoredTextures === 'structure' ? this.restoredTextures : undefined;
     if (phase && this.restoredTextures && record.role === 'meshPrimary') {
       const jpeg = same(record.formatProfile, await jpegGlbProfile());
       if (jpeg || same(record.formatProfile, await validationGlbProfile())) {
@@ -375,7 +383,7 @@ export class ValidationContent implements MetadataMediaPort {
         else await inspectFreshValidationGlb(bytes, this.limits, this.decode, this.jpeg);
       }
       else if (blob.mediaType === pointSourceMediaType) await (hasGsPlySignature(bytes) ? inspectGsPly(bytes, this.policy.gs) : classifyMeshSource(bytes)==='ply'?inspectMeshSource('ply',bytes,this.limits,this.decode,this.jpeg):inspectPointPly(bytes, this.limits));
-      else if(['model/stl','text/plain','model/gltf+json'].includes(blob.mediaType as string)){const format=(Object.keys(meshSourceDeclarations) as MeshSourceFormat[]).find(f=>meshSourceDeclarations[f].mediaType===blob.mediaType)!;await inspectMeshSource(format,bytes,this.limits,this.decode,this.jpeg);}
+      else if(['model/stl','text/plain','model/gltf+json'].includes(blob.mediaType as string)){const format=(Object.keys(meshSourceDeclarations) as MeshSourceFormat[]).find(f=>meshSourceDeclarations[f].mediaType===blob.mediaType)!;await inspectMeshSource(format,bytes,this.limits,this.decode,this.jpeg,undefined,this.restoredTextures === 'structure' ? 'structure' : undefined);}
       else return fileError('追加する本体形式が不正です。');
     };
     await runBoundedWorkers(parallelRecords, 4, async record => { await this.image(record); });
@@ -471,12 +479,12 @@ export async function validationModelDeclaration(record: JsonObject, use: 'saved
 }
 export async function inspectDeclaredValidationModel(record: JsonObject, bytes: Uint8Array, budget: ProjectFilePolicyInput,
   png?: PngDecoder, jpeg?: JpegDecoder, use: 'saved' | 'review' = 'saved', signal?: AbortSignal, photoReturnJpeg?: JpegDecoder,
-  restored?: RestoredTextureChecks): Promise<ValidatedModel> {
+  restored?: TextureInspection): Promise<ValidatedModel> {
   const policy=projectFilePolicy(budget), limits=policy.nonGs;
   if(bytes.length>limits.maxFileBytes)return fileError('大きなGSは元ファイルから選択してください。');
   await validationModelDeclaration(record, use);
   signal?.throwIfAborted();
-  const mesh=meshSourceFormat(record.formatProfile);if(mesh)return inspectMeshSource(mesh,bytes,limits,png,jpeg);
+  const mesh=meshSourceFormat(record.formatProfile);if(mesh)return inspectMeshSource(mesh,bytes,limits,png,jpeg,signal,restored === 'structure' ? 'structure' : undefined);
   if (same(record.formatProfile, await pointSourceProfile()) || same(record.formatProfile, await nativePointSourceProfile())) return inspectPointPly(bytes, limits);
   if (same(record.formatProfile, await gsSourceProfile())) return inspectGsPly(bytes, policy.gs, { representationToAsset: record.representationToAsset as JsonObject, logicalBoundsAsset: record.logicalBoundsAsset as JsonObject });
   if (same(record.formatProfile, await nativeProxySourceProfile())) return (validationGlbUsesJpeg(bytes, limits) ? inspectValidationJpegGlb : inspectValidationGlb)(bytes, limits, png, jpeg, undefined, restored);

@@ -14,12 +14,44 @@ export function rememberTextureOrigin(texture: object, source: string): void {
   origins.set(texture, source);
   const owner = object(texture).source; if (owner && typeof owner === 'object') origins.set(owner, source);
 }
-/** Track the actual image dependency, including UV clones sharing Texture.source. */
-export function trackGltfImages(parser: unknown): void {
+export type ImageShapes = readonly { readonly width: number; readonly height: number }[];
+/** Both pinned loaders must prove the same dependency, including UV clones.
+ * Only disposable occurrence proofs may request a dimension-only loader. */
+export function trackGltfImages(parser: unknown, proof?: {
+  shapes: ImageShapes; inline: boolean; pixels?: boolean; cancelled(): boolean; fail(): void;
+}): void {
   const p = object(parser), load = p.loadImageSource;
   if (typeof load !== 'function') throw Error('画像の元参照を確認できません。');
+  if (proof && array(object(p.json).images).length !== proof.shapes.length) throw Error('保存した画像数が一致しません。');
   p.loadImageSource = function(this: unknown, index: unknown, loader: unknown) {
     if (!Number.isSafeInteger(index) || Number(index) < 0) throw Error('画像の元参照が不正です。');
+    if (proof) {
+      const shape = proof.shapes[Number(index)];
+      if (loader !== p.textureLoader || !shape || !Number.isSafeInteger(shape.width) || !Number.isSafeInteger(shape.height) ||
+        shape.width <= 0 || shape.height <= 0) {
+        proof.fail();
+        throw Error('保存した画像参照の整合性を確認できません。');
+      }
+      const native = object(loader);
+      loader = {
+        isImageBitmapLoader: true,
+        load(url: string, done: (image: object) => void) {
+          // The pinned parsers only revoke bufferView URLs when their callback
+          // resolves. Fail the entire owner before settling that callback. This
+          // also keeps private data URIs out of the parser's rejection log.
+          const fail = () => { proof.fail(); done(shape); };
+          if (proof.cancelled() || !(url.startsWith('blob:') || proof.inline && /^data:image\/(png|jpeg);base64,/.test(url))) {
+            return fail();
+          }
+          if (!proof.pixels) return done(shape);
+          if (typeof native.load !== 'function') return fail();
+          native.load.call(native, url, (bitmap: ImageBitmap) => {
+            if (proof.cancelled() || bitmap.width !== shape.width || bitmap.height !== shape.height) proof.fail();
+            done(bitmap);
+          }, undefined, fail);
+        },
+      };
+    }
     return Promise.resolve(load.call(this, index, loader)).then(texture => {
       rememberTextureOrigin(object(texture), `gltf-image:${index}`); return texture;
     });

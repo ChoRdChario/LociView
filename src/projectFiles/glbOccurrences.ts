@@ -1,10 +1,10 @@
-import { snapshotTargets, assertTargetRows, trackGltfImages } from '../viewer/compat180/sceneProof';
+import { snapshotTargets, assertTargetRows, trackGltfImages, type ImageShapes } from '../viewer/compat180/sceneProof';
 import * as THREE from 'three';
 import { GLTFLoader, type GLTFParser } from 'three/addons/loaders/GLTFLoader.js';
 import type { JsonObject } from '../domain/values';
 import { canonical } from '../domain/projectGraphSupport';
 import { disposeModelResources, disposeMaterialResources } from '../viewer/loaders';
-import { inspectValidationGlb, inspectValidationJpegGlb, validationGlbParts, type ValidatedGlb, type RestoredTextureChecks } from './glb';
+import { inspectValidationGlb, inspectValidationJpegGlb, validationGlbParts, type ValidatedGlb, type TextureInspection } from './glb';
 import type { PngDecoder } from './png';
 import type { JpegDecoder } from './jpeg';
 import { fileError, type FileValidationLimits } from './validation';
@@ -14,12 +14,12 @@ import type { RasterResources } from '../viewer/rasterResources';
 export { captureLegacyOccurrenceProof } from './legacy180Occurrences';
 
 /** Actual180 proof and release precede a separately verified186 display. */
-export async function decodeOccurrenceGlb(source: ValidatedGlb, signal?: AbortSignal, resources?: RasterResources) {
+export async function decodeOccurrenceGlb(source: ValidatedGlb, signal?: AbortSignal, resources?: RasterResources, shapes?: ImageShapes, proofOnly = false) {
   const {bytes,...metadata}=source;
   const owned:ValidatedGlb={...structuredClone(metadata),bytes:bytes.slice()};
-  const proof=await captureOwnedOccurrenceProof(owned,signal,resources);
+  const proof=await captureOwnedOccurrenceProof(owned,signal,resources,shapes);
   signal?.throwIfAborted();
-  const display = await decodeOccurrenceDisplay(owned,false,resources,signal);
+  const display = await decodeOccurrenceDisplay(owned,false,resources,signal,shapes,proofOnly);
   try {
     signal?.throwIfAborted();
     if(proof.inputKey!==occurrenceInputKey(owned))throw Error('元のモデル入力が変更されました。');
@@ -35,11 +35,11 @@ export async function decodeOccurrenceGlb(source: ValidatedGlb, signal?: AbortSi
 }
 
 export async function inspectOccurrenceGlb(bytes: Uint8Array, limits: FileValidationLimits, decode?: PngDecoder,
-  _jpeg?: JpegDecoder, signal?: AbortSignal, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+  _jpeg?: JpegDecoder, signal?: AbortSignal, restored?: TextureInspection): Promise<ValidatedGlb> {
   return occurrenceCatalog(await inspectValidationGlb(bytes, limits, decode, undefined, signal, restored), limits);
 }
 export async function inspectOccurrenceJpegGlb(bytes: Uint8Array, limits: FileValidationLimits, png?: PngDecoder, jpeg?: JpegDecoder,
-  signal?: AbortSignal, restored?: RestoredTextureChecks): Promise<ValidatedGlb> {
+  signal?: AbortSignal, restored?: TextureInspection): Promise<ValidatedGlb> {
   return occurrenceCatalog(await inspectValidationJpegGlb(bytes, limits, png, jpeg, signal, restored), limits);
 }
 function occurrenceCatalog(base: ValidatedGlb, limits: FileValidationLimits): ValidatedGlb {
@@ -62,7 +62,7 @@ export interface DecodedOccurrenceSlot {
   readonly nodeIndex: number; readonly primitiveIndex: number; readonly materialIndex: number | null; readonly slotIndex: number;
 }
 /** Owned inspected input only. No source URLs, metadata, storage or UI authority. */
-export async function decodeOccurrenceDisplay(source: Pick<ValidatedGlb,'bytes'|'bounds'|'materials'|'surfaceRanges'|'occurrences'>,inlineResources=false,resources?:RasterResources,signal?:AbortSignal) {
+export async function decodeOccurrenceDisplay(source: Pick<ValidatedGlb,'bytes'|'bounds'|'materials'|'surfaceRanges'|'occurrences'>,inlineResources=false,resources?:RasterResources,signal?:AbortSignal, shapes?: ImageShapes, proofOnly = false) {
   const native = createRasterLoadScope(resources, signal);
   if (!source.occurrences || THREE.REVISION !== '186' || !THREE.ColorManagement.enabled || THREE.ColorManagement.workingColorSpace !== THREE.LinearSRGBColorSpace)
     throw Error('モデルと材質の対応を確認できません。');
@@ -97,7 +97,11 @@ export async function decodeOccurrenceDisplay(source: Pick<ValidatedGlb,'bytes'|
     loader.register(p => { parser = p; return { name: 'LOCIVIEW_occurrence_png', beforeRoot: async () => {
       p.textureLoader = new Images(manager).setOptions({ premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
     } }; });
-    loader.register(p => { trackGltfImages(p); return { name:'LOCIVIEW_occurrence_texture_origin' }; });
+    loader.register(p => {
+      trackGltfImages(p, shapes && { shapes, pixels: !proofOnly, inline: inlineResources, fail: () => { failed = true; },
+        cancelled: () => closed || !!signal?.aborted || !!resources?.snapshot().closed });
+      return { name:'LOCIVIEW_occurrence_texture_origin' };
+    });
     const gltf = await loader.parseAsync(source.bytes.slice().buffer as ArrayBuffer, '');
     for (const root of gltf.scenes) roots.add(root);
     const root = gltf.scene, p = gltf.parser, seen = new Set<number>(); let triangles = 0;

@@ -118,7 +118,7 @@ describe('existing still-image validation shares workspace resources (native cod
   });
   it('uses the bounded host dimensions for old native-only HEIC thumbnails and original ownership',async()=>{
     const raster=createRasterResources({cpuBytes:20000000,gpuBytes:0}),derive=vi.fn(async()=>new Blob(['derived'],{type:'image/png'}));
-    const nodes:{src:string;decode():Promise<void>;removeAttribute(name:string):void;remove():void}[]=[],document={createElement(){const node={src:'',decode:async()=>{},removeAttribute(){this.src='';},remove(){}};nodes.push(node);return node;}} as unknown as Document;
+    const nodes:{src:string;decode():Promise<void>;removeAttribute(name:string):void;remove():void}[]=[],document={createElement(){const node={src:'',naturalWidth:96,naturalHeight:64,decode:async()=>{},removeAttribute(){this.src='';},remove(){}};nodes.push(node);return node;}} as unknown as Document;
     const dimensions=vi.fn((bytes:Uint8Array,mime:string)=>mediaDisplayDimensions(bytes,mime,limits,raster)),manager=createMediaPreviewResources(document,raster,{derive,dimensions}),source=()=>Promise.resolve(new Blob([heic.slice().buffer],{type:'image/heic'}));
     const thumb=manager.thumbnail('old-unpaired',source);expect((await thumb.ready).type).toBe('image/png');expect(derive).toHaveBeenCalledOnce();expect(dimensions).toHaveBeenCalledOnce();
     const original=manager.original(source);await original.ready;expect(nodes[0]!.src).toMatch(/^blob:/);expect(raster.snapshot().cpuBytes).toBeGreaterThan(0);original.release();expect(nodes[0]!.src).toBe('');

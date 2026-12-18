@@ -9,7 +9,7 @@ const gate = <T = void>() => { let resolve!: (value: T) => void; const promise =
 const image = (width = 8, height = 4) => { const data = new Uint8Array(24); data.set([137,80,78,71,13,10,26,10]); data.set([73,72,68,82],12); const view = new DataView(data.buffer); view.setUint32(16,width); view.setUint32(20,height); return new Blob([data], { type:'image/png' }); };
 const documentStub = (decoding: () => Promise<void> = async () => {}) => {
   const images: { src: string; decode: () => Promise<void>; removeAttribute: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> }[] = [];
-  const document = { createElement() { const value = { src:'', decode:decoding, removeAttribute:vi.fn(function(this: {src:string}) { this.src=''; }), remove:vi.fn() }; images.push(value); return value; } } as unknown as Document;
+  const document = { createElement() { const value = { src:'', naturalWidth:8, naturalHeight:4, decode:decoding, removeAttribute:vi.fn(function(this: {src:string}) { this.src=''; }), remove:vi.fn() }; images.push(value); return value; } } as unknown as Document;
   return { document, images };
 };
 const derive = async () => new Blob(['derived'], { type:'image/png' });
@@ -136,6 +136,23 @@ describe('UI-only shared image ownership', () => {
     reading = false; residency.resume();
     expect(residency.active).toBe(false);
     expect(idle).toHaveBeenCalledTimes(2);
+  });
+  it('rejects untrusted decoded sizes locally and releases both preview and original before retry',async()=>{
+    const raster=createRasterResources({cpuBytes:2_000_000,gpuBytes:0}), close=vi.fn();
+    const stub=documentStub(), manager=createMediaPreviewResources(stub.document,raster);
+    vi.stubGlobal('createImageBitmap',vi.fn(async()=>({width:22,height:4,close})));
+    try {
+      const thumb=manager.thumbnail('mismatch',async()=>image());
+      await expect(thumb.ready).rejects.toThrow('表示サイズ');
+      thumb.release(); expect(close).toHaveBeenCalledOnce();
+      const failed=manager.original(async()=>image(10,5));
+      await expect(failed.ready).rejects.toThrow('表示サイズ');
+      failed.release(); expect(stub.images[0]!.src).toBe('');
+      expect(raster.snapshot().leases).toBe(0);
+      const retry=manager.original(async()=>image());
+      await retry.ready; retry.release();
+    } finally {vi.unstubAllGlobals();await manager.dispose();await raster.dispose();}
+    expect(raster.snapshot().leases).toBe(0);
   });
   it('closes the acquired bitmap when canvas allocation fails',async()=>{
     const close=vi.fn();vi.stubGlobal('createImageBitmap',vi.fn(async()=>({width:8,height:4,close})));

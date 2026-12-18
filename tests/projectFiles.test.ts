@@ -32,6 +32,7 @@ import { inspectOccurrenceGlb, decodeOccurrenceGlb } from '../src/projectFiles/g
 import { inspectValidationPng, rasterBlob } from '../src/projectFiles/png';
 import { isJpeg, jpegStructure, type JpegDecoder } from '../src/projectFiles/jpeg';
 import { jpegBytes } from './helpers/jpegFixtures';
+import { crc32 } from 'node:zlib';
 import {inspectMeshSource,meshSourceProfile} from '../src/projectFiles/meshSource';
 import {meshSourceDeclarations,type MeshSourceFormat} from '../src/domain/meshSource';
 import {nativeMeshRecipe} from '../src/projectFiles/nativeMapping';
@@ -649,6 +650,49 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     expect(pngDecoder).toHaveBeenCalledTimes(4);
     expect(jpegDecoder).toHaveBeenCalledTimes(3);
   });
+  it('checks complete photo and model structures without native pixels only in a scoped restore', async () => {
+    const { fs, store } = firstWorkspaceRecipient();
+    const native = vi.fn(decodeImplementation), jpeg = vi.fn(decodeJpeg);
+    const content = new ValidationContent(fs, store, { ...budget, ...desktopStaticRasterLimits }, native, undefined, jpeg);
+    const put = async (bytes: Uint8Array, type: string) => ({ ...await store.put(new Blob([bytes.slice().buffer]).stream(), type) });
+    const refs = [
+      await put(png, 'image/png'), await put(imageFor('jpeg'), 'image/jpeg'), await put(imageFor('gif'), 'image/gif'),
+      await put(imageFor('webp'), 'image/webp'), await put(glb(undefined, true), 'model/gltf-binary'),
+      await put(glb(j => { j.images[0].mimeType = 'image/jpeg'; }, true, jpegBytes('rgb-progressive')), 'model/gltf-binary'),
+    ];
+    const badDepth = png.slice();
+    badDepth[24] = 3;
+    new DataView(badDepth.buffer).setUint32(29, crc32(badDepth.subarray(12,29)));
+    const failures = [
+      await put(badDepth, 'image/png'), { ...refs[0]!,mediaType:'image/jpeg' }, await put(png.slice(0,-1), 'image/png'),
+      await put(imageFor('jpeg').slice(0,-1), 'image/jpeg'), await put(glb(undefined,true,badDepth),'model/gltf-binary'),
+    ];
+    await content.withFirstRestoreTextures(async () => {
+      await content.verify(refs);
+      for (const ref of failures) await expect(content.verify([ref])).rejects.toThrow();
+    }, 'structure');
+    expect(await content.displayImage({mediaKind:'image', blob:refs[0]!},true)).toEqual(png);
+    expect(native).not.toHaveBeenCalled();
+    expect(jpeg).not.toHaveBeenCalled();
+    await content.verify(refs.slice(0,2));
+    expect(native).toHaveBeenCalledOnce();
+    expect(jpeg).toHaveBeenCalledOnce();
+  });
+  it('keeps native HEIC admission and the portable display proof strict during deferred restore', async () => {
+    const {fs, store} = firstWorkspaceRecipient(), native = vi.fn(decodeImplementation);
+    const heic = vi.fn(async () => { throw Error('unsupported'); });
+    const content = new ValidationContent(fs,store,budget,native,undefined,undefined,undefined,{ heic });
+    const blob = {...await store.put(new Blob([imageFor('heic').slice().buffer]).stream(),'image/heic')};
+    const display = {...await store.put(new Blob([portablePng().slice().buffer]).stream(),'image/png')};
+    await expect(content.withFirstRestoreTextures(() => content.verify([blob]), 'structure')).rejects.toThrow();
+    expect(heic).toHaveBeenCalledOnce();
+    const record = {mediaKind:'image', blob, portableDisplay:{kind:'native-heic-raster-v1',blob:display,width:96,height:64}};
+    await content.withFirstRestoreTextures(() => content.image(record), 'structure');
+    expect(native).toHaveBeenCalledOnce();
+    expect(heic).toHaveBeenCalledOnce();
+    await content.verify([display]);
+    expect(native).toHaveBeenCalledTimes(2);
+  });
   it.each(['same length', 'missing'])('rejects %s damage after a stored GLB texture passed', async damage => {
     const { fs, store } = firstWorkspaceRecipient(), bytes = glb(undefined, true);
     const ref = await store.put(new Blob([bytes.slice().buffer]).stream(), 'model/gltf-binary');
@@ -661,6 +705,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       else { bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1; await fs.writeBytes(path, bytes); }
       await expect(content.verify([{...ref}])).rejects.toThrow();
     });
+    await expect(content.withFirstRestoreTextures(() => content.verify([{...ref}]), 'structure')).rejects.toThrow();
   });
   it('cancels a pending photo-return stream without accepting partial bytes or locking the next read', async () => {
     const cancel = vi.fn();
@@ -3925,8 +3970,11 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     expect(view.readOnly).toBe(true); const files = await r.base.list(''), bytes = await Promise.all(files.map(path => r.base.readBytes(path)));
     await expect(view.retry(async () => {})).rejects.toThrow('編集'); expect(await Promise.all(files.map(path => r.base.readBytes(path)))).toEqual(bytes); await view.dispose();
     const images=vi.spyOn(ValidationContent.prototype,'displayImage'),projectionReads:number[]=[];let beforeProjection=0;
-    const cold = owned(await openValidationEntry({...r.options,lazyImages:true,reading:{run:r.run,show},timing(stage){if(stage==='restore.first.projection.start')beforeProjection=images.mock.calls.length;else if(stage==='restore.first.projection')projectionReads.push(images.mock.calls.length-beforeProjection);}})); if (!('kind' in cold) || cold.kind !== 'first-backup-recovery') throw Error('cold recovery');
-    const prepared = vi.fn(async (next, content) => { expect(next.validationFiles).toBe(true); expect(next.modelVersions).toHaveLength(2);expect(next.mediaChoices?.length).toBeGreaterThan(0);
+    const restoredDecode = vi.fn(decodeImplementation);
+    const cold = owned(await openValidationEntry({...r.options,decode:restoredDecode,lazyImages:true,reading:{run:r.run,show},timing(stage){if(stage==='restore.first.projection.start')beforeProjection=images.mock.calls.length;else if(stage==='restore.first.projection')projectionReads.push(images.mock.calls.length-beforeProjection);}})); if (!('kind' in cold) || cold.kind !== 'first-backup-recovery') throw Error('cold recovery');
+    const prepared = vi.fn(async (next, content) => {
+      expect(restoredDecode).not.toHaveBeenCalled();
+      expect(next.validationFiles).toBe(true); expect(next.modelVersions).toHaveLength(2);expect(next.mediaChoices?.length).toBeGreaterThan(0);
       for (const version of next.modelVersions!) expect((await content.model(version.closure.representation)).bytes).toEqual((await f.reopen().content.model(version.closure.representation)).bytes); });
     const early = vi.fn(), host = owned(await cold.retry(prepared, early));
     const newText = early.mock.calls.find(([value]) => value)?.[0]; expect(newText).toBeDefined(); expect(newText.reference).not.toBe(oldText.reference);
@@ -11214,11 +11262,17 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       search.value='';search.fire('input');rows()[0]!.fire('click');
       expect(button('新規ピンを追加').disabled).toBe(true);expect(button('保存').disabled).toBe(true);expect(remember).not.toHaveBeenCalled();
       button('新規ピンを追加').fire('click');expect(dispatch).not.toHaveBeenCalled();
-      finish({factory,ready:complete,dispose(){}});await vi.waitFor(()=>expect(display).toBeDefined());
+      let releasePixels!:()=>void;
+      const pixels = new Promise<void>(resolve=>{releasePixels=resolve;});
+      const idle = vi.fn(()=>pixels);
+      finish({factory,ready:complete,idle,dispose(){releasePixels();}});await vi.waitFor(()=>expect(display).toBeDefined());
       const gizmo=all(root).find(n=>n.className==='lv-project-camera')!;all(gizmo).find(n=>n.tag==='button'&&n.attributes.get('aria-label')==='Z')!.fire('click');expect(camera).toHaveBeenCalledOnce();
       all(gizmo).find(n=>n.className==='lv-camera-pan')!.fire('keydown',{key:'ArrowRight',preventDefault(){}});expect(navigation.mock.calls.map(c=>(c[0]as any).phase)).toEqual(['begin','move','end']);
       const status=all(root).find(n=>n.className==='lv-project-viewport-status')!;expect(status.dataset.busy).toBe('true');expect(button('保存').disabled).toBe(true);
-      ready();await ui.ready;expect(status.dataset.busy).toBe('false');expect(rows()).toHaveLength(initial);expect(search.value).toBe('');
+      ready();await vi.waitFor(()=>expect(idle).toHaveBeenCalled());
+      expect(button('新規ピンを追加').disabled).toBe(true);expect(button('保存').disabled).toBe(true);
+      expect(search.disabled).toBe(false);expect(remember).not.toHaveBeenCalled();
+      releasePixels();await ui.ready;expect(status.dataset.busy).toBe('false');expect(rows()).toHaveLength(initial);expect(search.value).toBe('');
       expect(button('保存').disabled).toBe(false);expect(remember).toHaveBeenCalled();expect(dispatch).not.toHaveBeenCalled();
     }finally{ready();finish?.({factory,ready:complete,dispose(){}});await ui.dispose();await f.workspace.dispose();}
   },30000);
@@ -13857,6 +13911,61 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       expect(resources.snapshot().cpuBytes).toBe(0);
     });
 
+    it('keeps hidden occurrence materials pixel-free and decodes the real texture once on demand', async () => {
+      const bytes = glb(undefined, true);
+      const source = await inspectOccurrenceGlb(bytes, rasterBudget, decode);
+      const shape = source.raster!.images[0]!;
+      const { bitmap, bitmaps } = stubBitmaps(shape.width, shape.height);
+      const resources = createRasterResources({ cpuBytes: 64_000 + 8 * bytes.length, gpuBytes: 0 });
+      try {
+        const proof = await decodeValidationModel(source, undefined, resources, false, true, undefined, true);
+        proof.dispose();
+        expect(bitmap).not.toHaveBeenCalled();
+        const visible = await decodeValidationModel(source, undefined, resources, false, false, undefined, true);
+        expect(bitmap).toHaveBeenCalledOnce();
+        visible.dispose();
+        expect(bitmaps[0]!.close).toHaveBeenCalledOnce();
+      } finally { await resources.dispose(); }
+    });
+    it.each(['glb','occurrence','inline'] as const)('prepares a visible %s without pixels until bound, then isolates a decode failure and retries', async kind => {
+      const bytes = glb(undefined, true);
+      const inline = async () => {
+        vi.stubGlobal('ProgressEvent', class extends Event {});
+        const {json,bin} = structuredClone(validationGlbParts(bytes,rasterBudget));
+        const buffer = (json.buffers as {byteLength:number;uri?:string}[])[0]!;
+        buffer.uri = 'data:application/octet-stream;base64,' + btoa(String.fromCharCode(...bin.subarray(0,buffer.byteLength)));
+        json.images = [{uri:'data:image/png;base64,' + btoa(String.fromCharCode(...png))}];
+        return inspectMeshSource('gltf',new TextEncoder().encode(JSON.stringify(json)),rasterBudget,decode,undefined,undefined,'structure');
+      };
+      const source = kind === 'inline' ? await inline() : await (kind === 'glb' ? inspectValidationGlb : inspectOccurrenceGlb)(
+        bytes,rasterBudget,decode,undefined,undefined,'structure');
+      const shape = source.raster!.images[0]!;
+      const { bitmap, bitmaps } = stubBitmaps(shape.width, shape.height);
+      const model = renderModelFor('stage', kind, source.bytes.length, source.bounds);
+      const resources = createRasterResources({cpuBytes:128_000,gpuBytes:0});
+      const cache = await prepareReadonlyResidents([model], {modelContent:async()=>source,serialTextures:true},
+        decodeValidationModel,true,resources,undefined,[model]);
+      try {
+        await cache.ready; await cache.idle();
+        expect(bitmap).not.toHaveBeenCalled();
+        expect(cache.state(model).phase).toBe('loading');
+        bitmap.mockRejectedValueOnce(Error('decode failed'));
+        cache.bindTextureUpload(() => {});
+        await cache.idle();
+        expect(cache.state(model).phase).toBe('failed');
+        expect(resources.snapshot().leases).toBe(0);
+        const wrong = {...shape, width: shape.width + 1, close: vi.fn()};
+        bitmap.mockResolvedValueOnce(wrong);
+        cache.retry!(); await cache.idle();
+        expect(cache.state(model).phase).toBe('failed');
+        expect(wrong.close).toHaveBeenCalledOnce();
+        cache.retry!(); await cache.idle();
+        expect(cache.state(model).phase).toBe('ready');
+        expect(bitmap).toHaveBeenCalledTimes(3);
+      } finally { cache.dispose(); await cache.idle(); await resources.dispose(); }
+      for (const entry of bitmaps) expect(entry.close).toHaveBeenCalledOnce();
+      expect(resources.snapshot().leases).toBe(0);
+    });
     it('checks the real visible image against the private dimensions before admitting it', async () => {
       const source = await inspectValidationGlb(glb(() => {}, true), rasterBudget, decode);
       const shape = source.raster!.images[0]!;

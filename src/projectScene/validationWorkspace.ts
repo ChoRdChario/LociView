@@ -592,6 +592,11 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
           if(!current()){await releaseRender(next);return;}
           const previous=resident;resident=next;try{bridge.attach(next.factory);}finally{await releaseRender(previous);}
           await untilOpen(next.ready??Promise.resolve());if(!current())return;
+          // The material proof can now finish before the mounted viewport's
+          // first decode. Keep editing locked until current demand settles.
+          // Hidden models and pre-selection restore have no viewport to await.
+          if (next.idle) await untilOpen(next.idle());
+          if (!current()) return;
           checked=true;presentation=null;workspace?.render();refresh();
           if(target.backupRestore.needsDisplay){target.backupRestore.displayReady(token!);workspace?.render();}
         }catch(error){if(!current())return;presentation={busy:false,reason:error instanceof Error?error.message:'モデルを読み込めません。記録と原本は保持しています。'};retry.hidden=false;workspace?.render();controls();}
@@ -629,7 +634,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
       await target.backupRestore[retry ? 'retry' : 'confirm'](async (next, sourceContent) => {
         readContent = sourceContent;
         staged = await ownRender(ports.render({ authority: { ...target.authority, read: () => next },
-          content: { model: record => readContent!.model(record), modelContent: record => readContent!.modelContent(record) },
+          content: { model: record => readContent!.model(record), modelContent: (...args) => readContent!.modelContent(...args) },
           setDisplayPreparation(callback) { stagedPrepare = callback; return () => { if (stagedPrepare === callback) stagedPrepare = undefined; }; } }, initialRenderOptions()));
         await staged.ready;
       });
@@ -799,7 +804,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
             } else progress.readable(0);
           } catch { fallback?.dispose(); fallback = undefined; }
           sourceContent = preparedContent; const candidate = await untilOpen(ownRender(ports.render({ authority: { readOnly: true, read: () => next,  },
-            content: { model: record => sourceContent!.model(record), modelContent: record => sourceContent!.modelContent(record) },
+            content: { model: record => sourceContent!.model(record), modelContent: (...args) => sourceContent!.modelContent(...args) },
             setDisplayPreparation(callback) { preparation = callback; return () => { if (preparation === callback) preparation = undefined; }; } }, initialRenderOptions()).then(async value => {
               if (disposed || firstRecovery !== target) { await releaseRender(value); throw Error('画面を閉じました。復元記録は保持しています。'); }
               return value;

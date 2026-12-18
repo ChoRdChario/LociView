@@ -107,13 +107,14 @@ export async function decodeValidationModel(source: ValidatedGlb, signal?: Abort
   gpuOnly?: WeakSet<THREE.Texture>, serial = false): Promise<DecodedValidationModel> {
   signal?.throwIfAborted();
   if (reviewTextureFrames && proofOnly) throw Error('テクスチャの検証方針が一致しません。');
-  if (source.occurrences) return decodeOccurrenceGlb(source, signal, resources);
+  if (source.occurrences) return decodeOccurrenceGlb(source, signal, resources,
+    proofOnly || serial ? source.raster?.images : undefined, proofOnly);
   const { bytes, ...metadata } = source;
   const ownedBytes = bytes.slice();
   source = { ...structuredClone(metadata), bytes: ownedBytes };
   const shapes = resources && source.raster?.images.length ? source.raster.images : undefined;
   // Each binding has a distinct identity, even when several images have the same size.
-  const staged = serial && gpuOnly && !proofOnly && shapes && (shapes.length > 1 || shapes.some(s => s.width * s.height > 1024 * 1024));
+  const staged = serial && gpuOnly && !proofOnly && shapes;
   const proofImages = proofOnly || staged ? shapes?.map(({ width, height }) => ({ width, height })) : undefined;
   // Only the old material table can use dimensions on a visible model.
   // The real display loader below must still decode and match every bound image.
@@ -264,7 +265,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
   const lifetime = new AbortController();
   const gpuOnly = new WeakSet<THREE.Texture>();
   const templates = new Map<string, { record: string; model: DecodedValidationModel }>();
-  type Checked = { record: string; point: boolean; classes: { locator: JsonObject; kind: 'basic' | 'standard' | 'phong' | 'unsupported' }[] };
+  type Checked = { record: string; point: boolean; needsViewport: boolean; classes: { locator: JsonObject; kind: 'basic' | 'standard' | 'phong' | 'unsupported' }[] };
   const checked = new Map<string, Checked>();
   const failures=new Map<string,string>(),listeners=new Set<()=>void>();
   let cleanupFailure: unknown;
@@ -300,11 +301,15 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
         if (isPointModel(source)) return { point: source, root: new THREE.Group(), materialLocators: new Map(), dispose() {} } as DecodedValidationModel;
         const photoSignal = photo && typeof AbortSignal.any === 'function' && !isMeshSourceModel(source) && source.jpeg && !source.occurrences &&
           decode === decodeValidationModel ? AbortSignal.any([lifetime.signal, photo]) : undefined;
-        const proofOnly = !proxy && !photoSignal && Boolean(canDeferBitmaps?.()) && !isMeshSourceModel(source) && !source.occurrences &&
+        // Occurrence loaders do not have a pending upload queue. Keep their
+        // first material proof separate from the mounted viewport's decode.
+        const occurrenceProof = content.serialTextures && canDeferBitmaps && (isMeshSourceModel(source) || source.occurrences);
+        const proofOnly = !photoSignal && (proxy || !!occurrenceProof || Boolean(canDeferBitmaps?.())) &&
           Boolean(resources && source.raster?.images.length) && decode === decodeValidationModel;
         if (proofOnly) markDeferred?.();
         const reloadable = resources && content.modelContent && !proxy ? gpuOnly : undefined;
-        const model = await measureResident<DecodedValidationModel>(timing, 'render.model.decode', () => isMeshSourceModel(source) ? decodeMeshSource(source, lifetime.signal, resources) :
+        const model = await measureResident<DecodedValidationModel>(timing, 'render.model.decode', () => isMeshSourceModel(source) ? decodeMeshSource(source, lifetime.signal, resources,
+          proofOnly || content.serialTextures ? source.raster?.images : undefined, proofOnly) :
           photoSignal ? measureResident(timing, 'render.model.photo-return', () => decodeValidationModel(source, photoSignal, resources, true, false, reloadable, content.serialTextures)) :
           decode === decodeValidationModel ? decodeValidationModel(source, lifetime.signal, resources, false, proofOnly, reloadable, content.serialTextures) : decode(source, lifetime.signal));
         return source.raster ? { ...model, raster: source.raster } : model;
@@ -320,6 +325,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
   };
   const remember = (c: ReadonlyRenderModel, model: DecodedValidationModel) => {
     checked.set(keyFor(c), { record: canonical(c.representation), point: !!model.point,
+      needsViewport: !!(content.serialTextures && model.raster?.images.length),
       classes: [...model.materialLocators].map(([material, locator]) => ({ locator: structuredClone(locator), kind: material instanceof THREE.MeshBasicMaterial ? 'basic' :
         material instanceof THREE.MeshStandardMaterial ? 'standard' : material instanceof THREE.MeshPhongMaterial ? 'phong' : 'unsupported' })) });
   };
@@ -378,6 +384,7 @@ export async function prepareReadonlyResidents(initial: readonly ReadonlyRenderM
   // Initial validation may finish before the viewport exists. Do not wait for a
   // renderer inside ready, or schedule uploads until a live owner is bound.
   const needsWork = (key: string) => !closed && wanted.has(key) && checked.has(key) && !failures.has(key) &&
+    (upload || !checked.get(key)!.needsViewport) &&
     (!templates.has(key) || Boolean(upload && templates.get(key)?.model.pendingImages));
   const scheduleDemand = () => {
     if (!resources || closed || demandQueued || preparing || demandTask) return;

@@ -1,5 +1,5 @@
-import { inspectValidationImage, type JpegDecoder } from './jpeg';
-import type { PngDecoder } from './png';
+import { inspectValidationImage, isJpeg, jpegStructure, type JpegDecoder } from './jpeg';
+import { pngStructure, type PngDecoder } from './png';
 import { checkFileLimits, fileError, type FileValidationLimits } from './validation';
 import { RasterResourceError } from '../viewer/rasterResources';
 
@@ -154,6 +154,13 @@ export async function inspectValidationPhoto(input: Uint8Array, limits: FileVali
   } catch (error) { if(error instanceof RasterResourceError||error instanceof DOMException&&error.name==='AbortError')throw error;return fileError('WebP/GIFの画像を表示できません。'); }
   finally { bitmap?.close(); }
   return shape;
+}
+/** Parse the complete container without creating a display bitmap. */
+export function inspectPhotoStructure(bytes: Uint8Array, limits: FileValidationLimits) {
+  if (isAdditionalPhoto(bytes)) return photoStructure(bytes, limits).mime;
+  if (isJpeg(bytes)) { jpegStructure(bytes, limits, 'photo'); return 'image/jpeg'; }
+  pngStructure(bytes, limits);
+  return 'image/png';
 }
 export async function inspectProjectImage(bytes: Uint8Array, limits: FileValidationLimits, png?: PngDecoder, jpeg?: JpegDecoder, photo?: PhotoDecoder) {
   if (isAdditionalPhoto(bytes)) return (await inspectValidationPhoto(bytes, limits, photo)).mime;

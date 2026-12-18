@@ -48,7 +48,7 @@ function crc(bytes: Uint8Array): number {
   for (; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]!) & 255]! ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
-/** No header-only success: all chunk bytes plus actual decoder success are required. */
+/** Complete framing and CRCs. Pixel decoding is a separate operation. */
 export function pngStructure(input: Uint8Array, limits: FileValidationLimits) {
   checkFileLimits(limits);
   if (input.length > limits.maxFileBytes) return fileLimitError('PNGの容量',input.length,limits.maxFileBytes,'B');
@@ -57,6 +57,8 @@ export function pngStructure(input: Uint8Array, limits: FileValidationLimits) {
   const maximum = limits.maxStaticPixels ?? limits.maxPixels;
   if(dimensions.width*dimensions.height>maximum)return fileLimitError(`PNGの画素数（${dimensions.width}×${dimensions.height}）`,dimensions.width*dimensions.height,maximum,'画素');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); let offset = 8, chunks = 0, idat = false, endedData = false, ended = false;
+  let palette = false, dataBytes = 0;
+  const depth = bytes[24]!, color = bytes[25]!;
   while (offset + 12 <= bytes.length) {
     if (++chunks > limits.maxItems) return fileError('PNGの項目数が上限を超えています。');
     const size = view.getUint32(offset), end = offset + size + 12;
@@ -65,6 +67,18 @@ export function pngStructure(input: Uint8Array, limits: FileValidationLimits) {
     if (!/^[A-Za-z]{4}$/.test(type) || crc(bytes.subarray(offset + 4, end - 4)) !== view.getUint32(end - 4))
       return fileError('PNGの内容が壊れています。');
     if (chunks === 1 ? type !== 'IHDR' || size !== 13 : type === 'IHDR') return fileError('PNGのヘッダーが不正です。');
+    if (type === 'IHDR') {
+      const depths = color === 0 ? [1, 2, 4, 8, 16] : color === 3 ? [1, 2, 4, 8] :
+        [2, 4, 6].includes(color) ? [8, 16] : [];
+      if (!depths.includes(depth) || bytes[26] !== 0 || bytes[27] !== 0 || bytes[28]! > 1)
+        return fileError('PNGの画素形式が不正です。');
+    }
+    if (type === 'PLTE') {
+      if (palette || idat || color === 0 || color === 4 || !size || size % 3 || size > 768 || (color === 3 && size / 3 > 2 ** depth))
+        return fileError('PNGのパレットが不正です。');
+      palette = true;
+    }
+    if (type === 'IDAT') dataBytes += size;
     if (['acTL', 'fcTL', 'fdAT'].includes(type)) return fileError('アニメーションPNGにはまだ対応していません。','unsupported');
     if (type[0] === type[0]!.toUpperCase() && !['IHDR', 'PLTE', 'IDAT', 'IEND'].includes(type))
       return fileError('未対応のPNG形式です。','unsupported');
@@ -73,7 +87,7 @@ export function pngStructure(input: Uint8Array, limits: FileValidationLimits) {
     offset = end;
     if (type === 'IEND') { if (size || !idat || offset !== bytes.length) return fileError('PNGの終端が不正です。'); ended = true; break; }
   }
-  if (!ended) return fileError('PNGの画像データが不足しています。');
+  if (!ended || !dataBytes || (color === 3 && !palette)) return fileError('PNGの画像データが不足しています。');
   return dimensions;
 }
 /** Decode already structure-checked owned PNG bytes and verify decoded dimensions. */

@@ -1,4 +1,4 @@
-import { snapshotTargets, trackGltfImages, type NeutralTarget } from '../viewer/compat180/sceneProof';
+import { snapshotTargets, trackGltfImages, type ImageShapes, type NeutralTarget } from '../viewer/compat180/sceneProof';
 // Private actual180 construction proof; public result contains copied values only.
 import * as THREE from 'three-compat-180';
 import { GLTFLoader, type GLTFParser } from 'three-compat-180/addons/loaders/GLTFLoader.js';
@@ -35,10 +35,10 @@ export async function captureLegacyOccurrenceProof(source:ValidatedGlb, signal?:
   });
 }
 /** Only glbOccurrences' private capture may supply this already-owned input. */
-export async function captureOwnedOccurrenceProof(source:ValidatedGlb,signal?:AbortSignal,resources?:RasterResources):Promise<LegacyOccurrenceProof> {
+export async function captureOwnedOccurrenceProof(source:ValidatedGlb,signal?:AbortSignal,resources?:RasterResources, shapes?: ImageShapes):Promise<LegacyOccurrenceProof> {
   signal?.throwIfAborted();
   const inputKey=occurrenceInputKey(source);
-  const decoded=await decodeOccurrenceGlb(source,false,resources,signal);
+  const decoded=await decodeOccurrenceGlb(source,false,resources,signal,shapes);
   try {
     signal?.throwIfAborted();
     const rows = decoded.occurrenceSlots.map(slot => {
@@ -59,9 +59,9 @@ export async function captureOwnedOccurrenceProof(source:ValidatedGlb,signal?:Ab
 }
 
 /** New JSON-glTF binding; old GLB profile/input keys and URI policy stay closed. */
-export async function captureGltfMeshOccurrenceProof(input:MeshSourceData,signal?:AbortSignal,resources?:RasterResources):Promise<LegacyOccurrenceProof>{
+export async function captureGltfMeshOccurrenceProof(input:MeshSourceData,signal?:AbortSignal,resources?:RasterResources, shapes?: ImageShapes):Promise<LegacyOccurrenceProof>{
   if(input.kind!=='mesh-source'||input.format!=='gltf')throw Error('glTFの入力形式を確認してください。');
-  const source=structuredClone(input),inputKey=meshSourceInputKey(source);signal?.throwIfAborted();const decoded=await decodeOccurrenceGlb(source,true,resources,signal);
+  const source=structuredClone(input),inputKey=meshSourceInputKey(source);signal?.throwIfAborted();const decoded=await decodeOccurrenceGlb(source,true,resources,signal,shapes);
   try{signal?.throwIfAborted();const rows=decoded.occurrenceSlots.map(slot=>{const target=snapshotTargets(slot.node,undefined,false).rows[0];if(!target)throw Error('元の材質を確認できません。');
       return Object.freeze({childPath:Object.freeze([...slot.childPath]),materialArraySlot:slot.materialArraySlot,nodeIndex:slot.nodeIndex,primitiveIndex:slot.primitiveIndex,materialIndex:slot.materialIndex,slotIndex:slot.slotIndex,v1Key:'',target});});
     if(inputKey!==meshSourceInputKey(source))throw Error('元のモデル入力が変更されました。');return Object.freeze({inputKey,rows:Object.freeze(rows)});
@@ -73,7 +73,7 @@ interface DecodedOccurrenceSlot {
   readonly nodeIndex: number; readonly primitiveIndex: number; readonly materialIndex: number | null; readonly slotIndex: number;
 }
 /** Owned inspected input only. No source URLs, metadata, storage or UI authority. */
-async function decodeOccurrenceGlb(source: Pick<ValidatedGlb,'bytes'|'bounds'|'materials'|'surfaceRanges'|'occurrences'>,inlineResources=false,resources?:RasterResources,signal?:AbortSignal) {
+async function decodeOccurrenceGlb(source: Pick<ValidatedGlb,'bytes'|'bounds'|'materials'|'surfaceRanges'|'occurrences'>,inlineResources=false,resources?:RasterResources,signal?:AbortSignal, shapes?: ImageShapes) {
   const native = createRasterLoadScope(resources, signal);
   if (!source.occurrences || THREE.REVISION !== '180' || !THREE.ColorManagement.enabled || THREE.ColorManagement.workingColorSpace !== THREE.LinearSRGBColorSpace)
     throw Error('モデルと材質の対応を確認できません。');
@@ -106,7 +106,11 @@ async function decodeOccurrenceGlb(source: Pick<ValidatedGlb,'bytes'|'bounds'|'m
     loader.register(p => { parser = p; return { name: 'LOCIVIEW_occurrence_png', beforeRoot: async () => {
       p.textureLoader = new Images(manager).setOptions({ premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
     } }; });
-    loader.register(p => { trackGltfImages(p); return { name:'LOCIVIEW_occurrence_texture_origin' }; });
+    loader.register(p => {
+      trackGltfImages(p, shapes && { shapes, inline: inlineResources, fail: () => { failed = true; },
+        cancelled: () => closed || !!signal?.aborted || !!resources?.snapshot().closed });
+      return { name:'LOCIVIEW_occurrence_texture_origin' };
+    });
     const gltf = await loader.parseAsync(source.bytes.slice().buffer as ArrayBuffer, '');
     for (const root of gltf.scenes) roots.add(root);
     const root = gltf.scene, p = gltf.parser, seen = new Set<number>(); let triangles = 0;

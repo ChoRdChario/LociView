@@ -38,6 +38,15 @@ export function createMediaResidencyGate(document: Document, changed: () => void
 }
 interface Thumbnail { users: number; stamp: number; bytes: number; controller: AbortController; ready: Promise<Blob>; blob?: Blob; lease?: RasterLease }
 
+function checkSize(blob: Blob, expected: { width: number; height: number }, width: number, height: number) {
+  if (width === expected.width && height === expected.height) return;
+  // JPEG dimensions already include Exif orientation. Other formats can
+  // report a rotated native surface with the same number of pixels.
+  if (['image/webp', 'image/heic', 'image/heif', 'image/png'].includes(blob.type) &&
+    width === expected.height && height === expected.width) return;
+  throw Error('画像の表示サイズが一致しません。原本は保持しています。');
+}
+
 /** UI-only derivatives. Original bytes/metadata/packages are never rewritten. */
 export function createMediaPreviewResources(document: Document, raster: RasterResources, options: {
   readonly edge?: number; readonly cacheBytes?: number;
@@ -106,13 +115,19 @@ export function createMediaPreviewResources(document: Document, raster: RasterRe
       throw Error('画像の大きさを確認できません。原本は保持しています。');
     } finally { lease.release(); }
   }
-  const derive = async (blob: Blob, width: number, height: number, signal: AbortSignal, resize: boolean) => {
+  const derive = async (blob: Blob, width: number, height: number, signal: AbortSignal, dimensions: { width:number; height:number; resize:boolean }) => {
     if (options.derive) return options.derive(blob, width, height, signal);
+    const { resize } = dimensions;
     check(signal);
     const bitmap = await createImageBitmap(blob, resize ? { resizeWidth: width, resizeHeight: height, resizeQuality: 'high', imageOrientation: 'from-image' } : undefined);
     let canvas: HTMLCanvasElement | undefined;
     try {
-      check(signal); canvas = document.createElement('canvas');
+      check(signal);
+      // Some browsers ignore the resize request. The reservation covers the
+      // original, but an unrelated native size must never be published.
+      if (!resize || bitmap.width !== width || bitmap.height !== height)
+        checkSize(blob, dimensions, bitmap.width, bitmap.height);
+      canvas = document.createElement('canvas');
       // The actual bitmap includes Exif orientation; keep its displayed aspect ratio.
       const scale = Math.min(1, edge / Math.max(bitmap.width, bitmap.height));
       canvas.width = Math.max(1, Math.round(bitmap.width * scale)); canvas.height = Math.max(1, Math.round(bitmap.height * scale));
@@ -138,7 +153,7 @@ export function createMediaPreviewResources(document: Document, raster: RasterRe
           const scale = Math.min(1, edge / Math.max(dimensions.width, dimensions.height)), width = Math.max(1, Math.round(dimensions.width * scale)), height = Math.max(1, Math.round(dimensions.height * scale));
           const result = await raster.decode(priority, async nativeSignal => {
             check(nativeSignal); const lease = raster.reserve({ cpuBytes: rasterBytes(dimensions.width, dimensions.height) + blob.size * 2 + rasterBytes(width, height), gpuBytes: 0 }, '縮小画像の生成');
-            try { return await derive(blob, width, height, nativeSignal, dimensions.resize); } finally { lease.release(); }
+            try { return await derive(blob, width, height, nativeSignal, dimensions); } finally { lease.release(); }
           }, () => {}, signal);
           check(signal); target.lease = raster.reserve({ cpuBytes: rasterBytes(width, height), gpuBytes: 0 }, '縮小画像');
           target.blob = result; return result;
@@ -163,7 +178,12 @@ export function createMediaPreviewResources(document: Document, raster: RasterRe
           const image = document.createElement('img'); let url: string | undefined, cleaned = false, decoding = true;
           const cleanup = () => { if (cleaned) return; cleaned = true; image.removeAttribute('src'); image.remove(); if (url) URL.revokeObjectURL(url); lease.release(); };
           releaseImage = () => { if (!decoding) cleanup(); };
-          try { url = URL.createObjectURL(blob); image.decoding = 'async'; image.src = url; await image.decode(); check(nativeSignal); return image; }
+          try {
+            url = URL.createObjectURL(blob); image.decoding = 'async'; image.src = url;
+            await image.decode(); check(nativeSignal);
+            checkSize(blob, dimensions, image.naturalWidth, image.naturalHeight);
+            return image;
+          }
           catch (error) { cleanup(); throw error; } finally { decoding = false; }
         }, image => { image.removeAttribute('src'); releaseImage?.(); }, signal);
         }, image => { image.removeAttribute('src'); releaseImage?.(); }, controller.signal);

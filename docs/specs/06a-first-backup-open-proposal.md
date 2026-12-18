@@ -332,3 +332,25 @@ exception does not supply a ProjectDisplay, Session token or initialization/save
 receipt. The verified-display reader above remains a fallback; its actual token
 is never attached to the earlier preview. All Selection/write/readback/recovery
 requirements above remain unchanged. Executed qualification belongs in todo.
+
+## 2026-12-18 · On-demand raster admission (PO approved)
+
+For progressive ProjectScene backup restore (first, existing destination and
+interrupted continuation), inspect JPEG/PNG and supported structural photo
+formats and embedded GLB/glTF texture bytes without allocating native pixels.
+This supersedes the eager raster check in 01i for this scope. Keep all source,
+reference, catalog, placement, budget, signature, structural bounds, dimensions,
+length, digest, stored readback, journal, ownership and publication checks.
+Never treat a content receipt as proof of pixel decoding. Keep special HEIC
+pair / timed media requirements and ordinary authoring and output checks.
+No wire, identity, source, quality or offline dependency changes.
+
+On progressive presentation use checked metadata for preparation. Decode only
+requested photos / visible model textures locally, with the existing resource
+queue, cancellation, disposal and retry. A structurally intact bitstream may
+fail at first use. Isolate that failure from the saved originals and records,
+never replace it with a successful empty image or commit placeholder pixels.
+Verify corrupt structure, missing/changed bytes, delayed decode failure,
+interruption, repeated open, offline, actual photo and texture display,
+pin and edit readback. Compare restore decode counts and wall times using
+the same PC and touch input. Physical iOS remains a separate acceptance.

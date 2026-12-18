@@ -123,7 +123,8 @@ export async function createValidationBrowserWorkspace(document: Document, compo
       const returnJpeg = client.userAgentData?.brands.some(({ brand }) => brand === 'Chromium') ? rasterDecoders?.reviewTextureJpeg : undefined;
       const resident = await prepareValidationResidents(host.authority.read().modelVersions!, {
         serialTextures: true,
-        modelContent: (record, readOnly, signal) => host.content.modelContent(record, readOnly, signal, signal ? returnJpeg : undefined),
+        modelContent: (record, readOnly, signal) => host.content.modelContent(record, readOnly, signal, signal ? returnJpeg : undefined,
+          composition.progressivePresentation ? 'structure' : undefined),
       }, undefined, composition.progressivePresentation, raster, timing);
       try {
         const prepare = async (next: ProjectDisplay) => {

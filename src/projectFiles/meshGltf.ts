@@ -7,7 +7,7 @@ import { fileFields, fileInteger, fileList, fileObject, limitedJson, type FileVa
 import { meshError } from './meshSourceSupport';
 
 /** Strict URI adapter into shared checked static facts; original JSON is never rewritten/exported. */
-export async function inspectMeshGltf(bytes:Uint8Array,limits:FileValidationLimits,png?:PngDecoder,jpeg?:JpegDecoder,signal?:AbortSignal):Promise<MeshSourceData & Pick<ValidatedGlb, 'raster'>>{
+export async function inspectMeshGltf(bytes:Uint8Array,limits:FileValidationLimits,png?:PngDecoder,jpeg?:JpegDecoder,signal?:AbortSignal, textures?:'structure'):Promise<MeshSourceData & Pick<ValidatedGlb, 'raster'>>{
   signal?.throwIfAborted();const source=limitedJson(bytes,limits),j=structuredClone(source),buffers=fileList(source.buffers,1);if(buffers.length!==1)return meshError('glTF内の本体を確認してください。');
   const buffer=fileObject(buffers[0]);fileFields(buffer,['byteLength','uri']);let decodedTotal=0;
   const dataUri=(value:unknown,types:readonly string[])=>{
@@ -31,7 +31,7 @@ export async function inspectMeshGltf(bytes:Uint8Array,limits:FileValidationLimi
   }
   const bin=new Uint8Array(Math.ceil(logical/4)*4);bin.set(body.bytes);for(const image of appended)bin.set(image.bytes,image.at);
   const {uri,...rest}=buffer;j.buffers=[{...rest,byteLength:logical}];j.bufferViews=views;if(source.images!==undefined)j.images=adapted;
-  const facts=await inspectStaticMeshDocument(j,bin,limits,png,jpeg,true);signal?.throwIfAborted();
+  const facts=await inspectStaticMeshDocument(j,bin,limits,png,jpeg,true,signal,textures);signal?.throwIfAborted();
   const nodes=fileList(source.nodes,limits.maxItems).map(fileObject),meshes=fileList(source.meshes,limits.maxItems).map(fileObject);
   const occurrences=facts.surfaceRanges.map(r=>({nodeIndex:Number(r.nodeIndex),primitiveIndex:Number(r.primitiveIndex)})).sort((a,b)=>a.nodeIndex-b.nodeIndex||a.primitiveIndex-b.primitiveIndex).map((r,slotIndex)=>{
     const primitive=fileObject(fileList(meshes[Number(nodes[r.nodeIndex]!.mesh)]!.primitives,limits.maxItems)[r.primitiveIndex]);return{...r,materialIndex:primitive.material===undefined?null:Number(primitive.material),slotIndex};});

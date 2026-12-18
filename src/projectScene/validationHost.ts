@@ -299,8 +299,8 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
     const staging = await measure('open-staging', () => job.openStaging(databases)), service = validationGenerationService(staging, options);
     try {
       const initialize = () => service.session.initializeBackup(job);
-      const read = await measure('initialize', () => attempt === 'fresh'
-        ? service.content.withFirstRestoreTextures(initialize) : initialize());
+      const read = await measure('initialize', () => options.lazyImages || attempt === 'fresh'
+        ? service.content.withFirstRestoreTextures(initialize, options.lazyImages ? 'structure' : undefined) : initialize());
       const next = await measure('projection', () => validationProjectFrom(read, service.content, undefined, options.lazyImages));
       if (!next) throw Error('復元先の表示を確認できません。');
       await measure('display', () => prepare(next, service.content));
@@ -822,7 +822,10 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
     const runRestore = async (job: BackupRestoreJob, prepare: PrepareRestoreDisplay) => {
       const staging = await job.openStaging(databases), destination = validationGenerationService(staging, options);
       try {
-        const initialized = await destination.session.initializeBackup(job), next = await projectFrom(initialized, destination.content, {});
+        const initialize = () => destination.session.initializeBackup(job);
+        const initialized = options.lazyImages
+          ? await destination.content.withFirstRestoreTextures(initialize, 'structure') : await initialize();
+        const next = await projectFrom(initialized, destination.content, {});
         if (!next) throw Error('復元するシーンを確認できません。');
         await prepare(next, destination.content);
         if (closed) throw Error('画面を閉じました。復元は未完了です。');
