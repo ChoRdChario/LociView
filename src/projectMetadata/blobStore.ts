@@ -111,13 +111,13 @@ export class OriginBlobStore {
       return ref;
     });
   }
-  async inspect(input: JsonObject | StoredBlobRef, preparation?: MetadataReadPorts): Promise<BlobPresence> {
+  async inspect(input: JsonObject | StoredBlobRef, preparation?: MetadataReadPorts, singleReceipt = true): Promise<BlobPresence> {
     if (preparation) assertTextPreparation(preparation);
-    const { presence } = await this.observe(this.ref(input), !!preparation);
+    const { presence } = await this.observe(this.ref(input), singleReceipt || !!preparation);
     if (preparation) assertTextPreparation(preparation);
     return presence;
   }
-  private async observe(ref: StoredBlobRef, singleSnapshot = false): Promise<BlobObservation> {
+  private async observe(ref: StoredBlobRef, singleSnapshot = true): Promise<BlobObservation> {
     try {
       if (this.suspect.has(ref.digest) || await this.readFS.exists(suspectPath(ref.digest))) return { presence: 'suspect' };
       const r = await this.receipt(this.readFS, ref, singleSnapshot); if (!r) return { presence: 'unverified' };
@@ -162,11 +162,18 @@ export class OriginBlobStore {
       }
     } };
   }
-  async openReadOnly(input: JsonObject | StoredBlobRef, ceiling: BlobStreamLimits = this.limits): Promise<WorkspaceReadableFile> {
+  private readLimits(ceiling: BlobStreamLimits) {
     for (const n of [ceiling.maxBlobBytes, ceiling.maxChunkBytes, ceiling.maxChunks])
       if (!Number.isSafeInteger(n) || n <= 0) throw new BlobStoreError('invalid');
-    const limits = Object.freeze({ maxBlobBytes: Math.min(ceiling.maxBlobBytes, this.limits.maxBlobBytes),
+    return Object.freeze({ maxBlobBytes: Math.min(ceiling.maxBlobBytes, this.limits.maxBlobBytes),
       maxChunkBytes: Math.min(ceiling.maxChunkBytes, this.limits.maxChunkBytes), maxChunks: Math.min(ceiling.maxChunks, this.limits.maxChunks) });
+  }
+  /** Preflight only. This checks limits and reference shape, never presence. */
+  assertReadSize(input: JsonObject | StoredBlobRef, ceiling: BlobStreamLimits) {
+    if (this.ref(input).byteLength > this.readLimits(ceiling).maxBlobBytes) throw new BlobStoreError('limit');
+  }
+  async openReadOnly(input: JsonObject | StoredBlobRef, ceiling: BlobStreamLimits = this.limits): Promise<WorkspaceReadableFile> {
+    const limits = this.readLimits(ceiling);
     const ref = this.ref(input), observation = await this.observe(ref);
     if (observation.presence !== 'verified-present') throw new BlobStoreError('unverified');
     const { file } = observation;

@@ -1,6 +1,6 @@
 import { inspectValidationImage, isJpeg, jpegStructure, type JpegDecoder } from './jpeg';
 import { pngStructure, type PngDecoder } from './png';
-import { checkFileLimits, fileError, type FileValidationLimits } from './validation';
+import { checkFileLimits, fileBlob, fileError, type FileValidationLimits } from './validation';
 import { RasterResourceError } from '../viewer/rasterResources';
 
 export type PhotoMime = 'image/webp' | 'image/gif';
@@ -8,7 +8,7 @@ export interface DecodedPhoto { readonly width: number; readonly height: number;
 export type PhotoDecoder = (bytes: Uint8Array, mime: PhotoMime) => Promise<DecodedPhoto>;
 export const browserPhotoDecoder: PhotoDecoder = async (bytes, mime) => {
   if (typeof createImageBitmap !== 'function') return fileError('このブラウザでは画像の内容を検証できません。');
-  return createImageBitmap(new Blob([bytes.slice().buffer], { type: mime }), {
+  return createImageBitmap(fileBlob(bytes, mime), {
     imageOrientation: 'from-image', colorSpaceConversion: 'default', premultiplyAlpha: 'none',
   });
 };

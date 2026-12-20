@@ -1,5 +1,4 @@
 import { capabilityUnion, type ReaderCapabilities } from '../projectMetadata/requiredCapabilities';
-import * as A from '@automerge/automerge/slim';
 import { canonical } from '../domain/projectGraphSupport';
 import { ProjectRecordFields } from '../domain/projectRecordFields';
 import type { JsonObject, JsonValue } from '../domain/values';
@@ -84,10 +83,9 @@ export async function inspectBackupOriginals(source: ProjectMetadataSource, tabl
   const charge = (n: number) => { work += n; if (work > L.inspectionWork) fail('backup-inspection-budget'); };
   const inspect = async (s: ProjectMetadataSource) => {
     includesDeclaredEditorNames ||= s.includesDeclaredEditorNames; requiredCapabilities = capabilityUnion(requiredCapabilities, s.requiredCapabilities);
-    for (const bytes of s.originalChanges()) {
-      const change = A.decodeChange(bytes); operations += change.ops.length; dependencies += change.deps.length;
-      if (operations > 100_000 || dependencies > L.dependencyReferences) fail('backup-source-budget');
-    }
+    operations += s.originalCounts.operations;
+    dependencies += s.originalCounts.dependencies;
+    if (operations > 100_000 || dependencies > L.dependencyReferences) fail('backup-source-budget');
     const inspection = await s.inspectOriginal({ maxNodes: L.inspectionNodes - nodes, maxWork: L.inspectionWork - work }); checkAbort(signal);
     for (const scalar of inspection.scalars) if (scalar.path.length === 2 && scalar.path[0] === 'mediaResourcesById' && scalar.value.kind === 'value') {
       const record = scalar.value.value as JsonObject; mediaRecords.set(canonical(record), record);

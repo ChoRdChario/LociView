@@ -32,10 +32,13 @@ export interface ViewportPresentationFrame {
   readonly pins: readonly { readonly id: string; readonly x: number; readonly y: number; readonly visible: boolean }[];
 }
 export interface PhotoPinTarget {
+  /** Only a confirmed local record edit can advance a paused surface. */
+  readonly previousToken?: string;
   readonly token: string; readonly sceneId: string; readonly captionId: string;
   readonly assetId: string; readonly assetFrameId: string; readonly returning: boolean;
 }
 export interface ProjectViewport {
+  isDragging?(): boolean;
   /** Owned display preparation/retirement only; no storage or readiness authority. */
   idle?(): Promise<void>;
   observePresentation?(listener: (frame: ViewportPresentationFrame) => boolean): () => void;

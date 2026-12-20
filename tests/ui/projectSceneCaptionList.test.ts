@@ -107,6 +107,28 @@ describe('disconnected Caption list contracts (not browser/render/storage eviden
     expect(excerpt.textContent).toContain('追記中'); expect(excerpt.textContent.length).toBeLessThanOrEqual(160);
     expect(select.getAttribute('aria-describedby')).toBe(excerpt.id);
   });
+  it('retains filtered small rows without live actions and releases them on source change', () => {
+    const h = host();
+    const row = h.list.children[0]!, select = row.children[0]!;
+    const search = (query: string) => { h.search.value = query; h.search.fire('input'); };
+    for (let n = 0; n < 3; n++) {
+      search('脚庫');
+      expect(h.list.children).toHaveLength(1);
+      const before = h.plans.length;
+      select.fire('click');
+      expect(h.plans).toHaveLength(before);
+      search('');
+      expect(h.list.children[0]).toBe(row);
+    }
+    const before = h.plans.length;
+    select.fire('click');
+    expect(h.plans).toHaveLength(before + 1);
+    search('脚庫');
+    h.render({ ...h.context, source: { ...h.context.source, token: 'next' } });
+    search('');
+    expect(h.list.children[0]).not.toBe(row);
+    h.controls.dispose();
+  });
   it('steps through the full filtered order without wrapping, changing filters or accepting stale/IME selections', () => {
     const initial = fixture(); if (initial.source.kind !== 'ready') throw Error('fixture');
     const source = { ...initial.source, captions: [item(a, '対象A', red), item(b, '除外', blue), item(c, '対象C', red)] };

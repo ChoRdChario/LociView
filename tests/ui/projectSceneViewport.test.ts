@@ -419,7 +419,13 @@ describe('synthetic Scene display; GPU mocked, not rendered/browser acceptance',
     const v = sceneViewportFactory({ create, dispose() {} })(canvas.canvas as unknown as HTMLCanvasElement, () => {});
     v.update(make([])); v.setActive(true); canvas.show(); v.camera({ kind: 'axis', axis: '+z' });
     const captured = v.capture!(), pickToken = v.read().pickToken, surfaces = create.mock.results.map(r => r.value);
-    const projected = v.read().pins.find(p => p.id === f.shared)!;
+    const pins = v.read().pins, projected = pins.find(p => p.id === f.shared)!;
+    expect(v.read().pins).toBe(pins);
+    expect(Object.isFrozen(pins) && Object.isFrozen(projected)).toBe(true);
+    v.camera({ kind: 'axis', axis: '+x' });
+    expect(v.read().pins).not.toBe(pins);
+    v.camera({ kind: 'axis', axis: '+z' });
+    expect(v.read().pins).toEqual(pins);
     const target = targets.find(t => t.assetId === f.equipment)!;
     expect(v.pick!(target, projected.x, projected.y)).not.toBeNull();
     const hidden = make([f.equipment]); v.update(hidden);
@@ -924,7 +930,7 @@ describe('synthetic Scene display; GPU mocked, not rendered/browser acceptance',
     expect(changed.resources.captions).toBe(p.resources.captions);
   });
 
-  it.each(['return','loss','different','idleFailure','large'] as const)('bounds photo pause and invalidation on %s', async mode => {
+  it.each(['return','loss','different','idleFailure','large','record','moved','wrongEdit'] as const)('bounds photo pause and invalidation on %s', async mode => {
     const base = syntheticDisplay(createSyntheticProject(), f.overview, null, f.shared);
     const model = {...base.models[0]!, shape:'saved-glb' as const} as ValidationModelClosure;
     const display = {...base, models:[model]};
@@ -964,6 +970,21 @@ describe('synthetic Scene display; GPU mocked, not rendered/browser acceptance',
       canvas.canvas.fire('webglcontextrestored', {});
       expect(v.read().ready).toBe(false);
       v.retry(); expect(v.read().ready).toBe(true);
+    } else if (mode === 'record' || mode === 'moved' || mode === 'wrongEdit') {
+      const advanced = { ...photo, previousToken: mode === 'wrongEdit' ? 'stale' : photo.token, token: 'edited' };
+      v.setActive(false, advanced);
+      if (mode !== 'wrongEdit') {
+        const pins = mode === 'moved' ? display.pins.map(p => p.id === photo.captionId ?
+          { ...p, position: [1, 2, 3] as [number, number, number] } : p) : display.pins;
+        v.update({ ...display, pins, token: advanced.token });
+        if (mode === 'record') {
+          v.setActive(true, advanced);
+          expect(v.read()).toMatchObject({ ready: true, pins: before.pins, camera: before.camera });
+          expect(tracker.renderers).toHaveLength(1);
+          expect(demand).not.toHaveBeenCalled();
+          v.setActive(false);
+        }
+      }
     } else if (mode === 'different') {
       v.update({...display,token:'other'});
     } else if (mode === 'idleFailure') {

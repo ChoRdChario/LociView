@@ -103,13 +103,29 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     return { x: (p.x + 1) * width / 2, y: (1 - p.y) * height / 2, depthVisible,
       visible: depthVisible && Math.abs(p.x) <= 1 && Math.abs(p.y) <= 1 };
   }
+  // Presentation and synchronous UI reads can observe the same camera many times.
+  // Cache only screen coordinates, never picking permissions or renderer resources.
+  const lastView = new THREE.Matrix4(), lastProjection = new THREE.Matrix4();
+  let projected: { sceneId: string; observation: string; width: number; height: number; pins: ViewportObservation['pins'] } | undefined;
+  function projectedPins(): ViewportObservation['pins'] {
+    if (!display) return [];
+    camera?.updateMatrixWorld(true);
+    if (camera && projected && projected.width === width && projected.height === height &&
+        projected.sceneId === display.sceneId && projected.observation === displayObservation &&
+        lastView.equals(camera.matrixWorldInverse) && lastProjection.equals(camera.projectionMatrix)) return projected.pins;
+    const pins = Object.freeze(display.pins.map(pin => Object.freeze({ id: pin.id, ...projectPosition(pin.position) })));
+    if (camera) {
+      lastView.copy(camera.matrixWorldInverse); lastProjection.copy(camera.projectionMatrix);
+      projected = { sceneId: display.sceneId, observation: displayObservation, width, height, pins };
+    }
+    return pins;
+  }
   function presentFrame() {
     if (!presentationListeners.size || !display || !camera) return false;
-    camera.updateMatrixWorld(true);
     const frame: ViewportPresentationFrame = Object.freeze({ display, generation: ++frameGeneration, width, height,
       camera: Object.freeze({ position: Object.freeze([...pose.position]), target: Object.freeze([...pose.target]), up: Object.freeze([...pose.up]) }),
       projection: pose.projection.kind, axis, navigating: !!navigation,
-      pins: Object.freeze(display.pins.map(pin => Object.freeze({ id: pin.id, ...projectPosition(pin.position) }))) });
+      pins: projectedPins() });
     const beforeSerial=serial, beforeSemantic=semanticRevision;
     let handled = true;
     for (const listener of presentationListeners) { try { if (listener(frame) !== true) handled = false; } catch { handled = false; } }
@@ -245,6 +261,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     catch (error) { cleanupFailure ??= error; active = false; issue = errorText(error); return false; }
   }
   function release() {
+    projected = undefined;
     photoPaused = false;
     if (released) return;
     frameGeneration++;
@@ -613,7 +630,9 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   const unsubscribeTargets=presentation?.budget.subscribe(()=>{if(!waitingBudget||disposed||!active||presentation.budget.available<=refusedAvailable)return;waitingBudget=false;smoothIssue=null;smoothLayout=null;serial++;notify();});
   const unsubscribeAdmission=residency?.subscribe(()=>{if(!blockedNext||disposed||!active||retryScheduled)return;retryScheduled=true;
     queueMicrotask(()=>{retryScheduled=false;if(blockedNext&&!disposed&&active){viewport.update(blockedNext);ensure();}});});
+  const isDragging = () => dragging || !!navigation || !!gizmo?.dragging;
   const viewport:ReturnType<ViewportFactory>={
+    isDragging,
     observePresentation(listener) { if(disposed)return()=>{};presentationListeners.add(listener);return()=>{presentationListeners.delete(listener);}; },
     update(next) {
       if (photoPaused && !matchesPausedPhoto(next) && !retirePhoto()) return;
@@ -646,7 +665,14 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         if (photoPaused) retirePhoto();
         active = false; issue = errorText(cleanupFailure); return;
       }
-      if (photoWitness && !samePin(photoWitness.target, photo)) forgetPhoto();
+      if (photoWitness && !samePin(photoWitness.target, photo)) {
+        // Only the hidden, already-paused owner can cross a successful edit.
+        // update() still compares the new scene, model, position and materials.
+        if (photoPaused && !active && !next && photo?.previousToken === photoWitness.target.token &&
+            samePin(photoWitness.target, { ...photo, token: photo.previousToken })) {
+          photoWitness.target = photo;
+        } else forgetPhoto();
+      }
       if (photoRequest && photoWitness && active && next) {
         const model = photoModel(display, photoWitness.target);
         if (!model || display?.selectedId !== photoWitness.target.captionId || residentModelKey(model) !== photoWitness.modelKey) forgetPhoto();
@@ -712,8 +738,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       } catch (error) { coverageIssue = errorText(error); reportPickIssue(); return null; }
     },
     read() {
-      camera?.updateMatrixWorld(true);
-      const pins = display?.pins.map(pin => ({ id: pin.id, ...projectPosition(pin.position) })) ?? [];
+      const pins = projectedPins();
       let alphaPicking = false;
       for (const surface of resident.values()) if (surface.asset.visible && surface.dispose) surface.mesh.traverseVisible(node => {
         if (node instanceof THREE.Mesh && (Array.isArray(node.material) ? node.material : [node.material])
@@ -738,7 +763,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
           ...new Set(display?.pins.flatMap(p => p.notice ? [p.notice] : []) ?? []),
           ...(display?.materialNotices ?? []), ...Object.values(display?.materials ?? {}).flatMap(m => 'issue' in m ? [m.issue] : []),
           ...Object.values(display?.savedMaterials ?? {}).flatMap(rows => Object.values(rows).flatMap(m => 'issue' in m ? [m.issue] : []))].filter(Boolean).join(' ') || null,
-        dragging: dragging || !!navigation || !!gizmo?.dragging, navigating:!!navigation, camera:{position:[...pose.position],target:[...pose.target],up:[...pose.up]}, manipulating: !!gizmo?.dragging,
+        dragging: isDragging(), navigating:!!navigation, camera:{position:[...pose.position],target:[...pose.target],up:[...pose.up]}, manipulating: !!gizmo?.dragging,
         projection: pose.projection.kind, axis, pins, preview: display?.preview ? projectPosition(display.preview) : undefined };
     },
     revealPin(expected, captionId, destination) {

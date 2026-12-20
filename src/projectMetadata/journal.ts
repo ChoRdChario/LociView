@@ -6,7 +6,7 @@ import { cloneCanonicalValue, type JsonObject } from '../domain/values';
 import { ProjectRecordFields } from '../domain/projectRecordFields';
 import { checkedChanges, checkedProof, checkLimits, fail, type MetadataLimits, type MetadataProof } from './format';
 import { ProjectMetadataSource } from './source';
-import { digest, equalBytes, json, metadataPath, readReceipt, technicalId, withMetadataRead, writeReceipt } from './persistence';
+import { digest, equalBytes, json, metadataPath, readInspectedBytes, readReceipt, technicalId, withBackupPhase, withFirstRestoreInput, withMetadataRead, writeReceipt } from './persistence';
 import { initialWorkspaceChanges, planRemoteChanges } from './remote';
 import { captureJournalRemote, checkJournalRemote, isPackageRemote, isContributionRemote, isBackupRestore, isBackupRestoreInput, validateJournalRemote, validateBackupRestore,
   remoteEvidenceBytes, remoteEvidenceDescriptors, remoteInputFromEvidence,
@@ -99,9 +99,19 @@ function validateStart(s: JournalStart, limits: MetadataLimits): void {
   } else if (!['localCommand', 'remotePackageMerge', 'appendScene'].includes(s.purpose) || s.predecessor === null || !s.baseHeads.length) fail('journal-purpose');
 }
 
+/** Only metadata leaves an inspection. In particular do not keep the archive
+ * buffers or share mutable references with a candidate Session. */
+export function destinationEvidence(restored: NonNullable<Awaited<ReturnType<TransactionJournal['readRestoredBases']>>>) {
+  return structuredClone({
+    entry: restored.entry, binding: restored.binding, original: restored.input.proof.source,
+    proof: restored.source.proof, bodyRefs: restored.description.bodyRefs,
+  });
+}
+
 /** Append-only private receipts. Incomplete receipt bytes are repair state, never rewritten silently. */
 export class TransactionJournal {
-  constructor(private readonly fs: ProjectWorkspaceFS, private readonly limits: MetadataLimits) {}
+  constructor(private readonly fs: ProjectWorkspaceFS, private readonly limits: MetadataLimits,
+    private readonly firstRestoreLease?: object) {}
   path(tx: string, name: string) { return metadataPath(this.fs, `journal/${technicalId(tx)}/${name}`); }
   /** Confirmed tags are supplied only by the live Session that wrote and verified them. */
   async entries(confirmedTags?: ReadonlyMap<string, PublishedJournalEntry>): Promise<JournalEntry[]> {
@@ -248,26 +258,34 @@ export class TransactionJournal {
       return acknowledged; // Never refill a missing acknowledged original, even through direct staging.
     }
     await writeReceipt(this.fs, this.path(start.transactionId, 'staging.json'), start, this.limits);
+    const lease = start.purpose === 'restoreBackup' ? this.firstRestoreLease : undefined;
     if (remote) {
       const originals = remoteEvidenceBytes(remote);
-      for (const [name, original] of originals) {
-        const path = this.path(start.transactionId, name), prior = await this.fs.readStream(path);
-        if (prior) {
-          if (prior.size !== original.length) fail('remote-source-size');
-          const bytes = await this.fs.readBytes(path);
-          if (!bytes || !equalBytes(bytes, original)) fail('remote-source-exists');
-        } else await this.fs.writeBytes(path, original);
-      }
+      const evidence = lease && isBackupRestoreInput(remote) ? remote.proof.source.baseEvidence.map(ref => ref.sha256) : [];
+      await withBackupPhase(this.fs, lease, { kind: 'originals', jobId: start.transactionId, entries: originals.length, evidence }, async fs => {
+        for (const [name, original] of originals) {
+          const path = this.path(start.transactionId, name), prior = await fs.readStream(path);
+          if (prior) {
+            if (prior.size !== original.length) fail('remote-source-size');
+            const bytes = await fs.readBytes(path);
+            if (!bytes || !equalBytes(bytes, original)) fail('remote-source-exists');
+          } else await fs.writeBytes(path, original);
+        }
+      });
       await this.readRemoteSource(prepared);
     }
-    for (const [ordinal, bytes] of parts.entries()) {
-      const path = this.path(start.transactionId, `changes/${String(ordinal).padStart(8, '0')}.amchange`);
-      const prior = await this.fs.readBytes(path);
-      if (prior) { if (!equalBytes(prior, bytes)) fail('journal-part-exists'); }
-      else await this.fs.writeBytes(path, bytes);
-      const read = await this.fs.readBytes(path); if (!read || !equalBytes(read, bytes)) fail('journal-part-write');
-    }
-    await this.validateParts(prepared);
+    await withBackupPhase(this.fs, lease, { kind: 'changes', jobId: start.transactionId, entries: parts.length }, async fs => {
+      for (const [ordinal, bytes] of parts.entries()) {
+        const path = this.path(start.transactionId, `changes/${String(ordinal).padStart(8, '0')}.amchange`);
+        const prior = await fs.readBytes(path);
+        if (prior) { if (!equalBytes(prior, bytes)) fail('journal-part-exists'); }
+        else await fs.writeBytes(path, bytes);
+        const read = await fs.readBytes(path); if (!read || !equalBytes(read, bytes)) fail('journal-part-write');
+      }
+    });
+    // New full restores validate the exact stored parts against every original
+    // in validateRestore below, before writing the acknowledgement.
+    if (!lease) await this.validateParts(prepared);
     if (start.purpose === 'importWorkspace') await this.validateImport(prepared);
     if (start.purpose === 'restoreBackup') await this.validateRestore(prepared);
     await writeReceipt(this.fs, this.path(start.transactionId, 'blobsVerified.json'), prepared, this.limits);
@@ -333,7 +351,7 @@ export class TransactionJournal {
       const path = this.path(p.start.transactionId, `changes/${String(part.ordinal).padStart(8, '0')}.amchange`);
       const file = await this.fs.readStream(path);
       if (!file || file.size !== part.byteLength) fail('journal-part-size');
-      const bytes = await this.fs.readBytes(path);
+      const bytes = await readInspectedBytes(this.fs, path, file!);
       if (!bytes || bytes.length !== part.byteLength || await digest(bytes) !== part.bytesSha256) fail('journal-part-digest');
       const decoded = A.decodeChange(bytes!);
       if (decoded.hash !== part.expectedChangeHash || json(sorted(decoded.deps)) !== json(part.dependencies) ||
@@ -349,11 +367,16 @@ export class TransactionJournal {
 
   private async readRemoteInput(p: PreparedJournal): Promise<JournalRemoteInput> {
     if (!p.remote) return fail('remote-descriptor');
+    if (this.firstRestoreLease && p.start.purpose === 'restoreBackup') {
+      const owned = cloneCanonicalValue(p, this.limits) as unknown as PreparedJournal;
+      return withFirstRestoreInput(this.fs, this.firstRestoreLease,
+        files => new TransactionJournal(files, this.limits).readRemoteInput(owned));
+    }
     const originals = new Map<string, Uint8Array>();
     for (const [name, ref] of remoteEvidenceDescriptors(p.remote)) {
       const path = this.path(p.start.transactionId, name), file = await this.fs.readStream(path);
       if (!file || file.size !== ref.byteLength) fail('remote-source-size');
-      const bytes = await this.fs.readBytes(path);
+      const bytes = await readInspectedBytes(this.fs, path, file!);
       if (!bytes || bytes.length !== ref.byteLength || await digest(bytes) !== ref.sha256) return fail('remote-source-digest');
       originals.set(name, bytes);
     }
@@ -410,12 +433,18 @@ export class TransactionJournal {
   async validateRestore(p: PreparedJournal): Promise<ProjectMetadataSource> {
     return (await this.restoreOriginals(p)).source;
   }
+  /** Inventory and capabilities were matched to this exact manifest by validateBackupRestore. */
+  async validateRestoreWithInventory(p: PreparedJournal) {
+    const { source, description, parts } = await this.restoreOriginals(p);
+    return { source, parts, bodyRefs: description.bodyRefs, mediaRecords: description.mediaRecords,
+      blobs: description.blobs, requiredCapabilities: description.requiredCapabilities };
+  }
   private async restoreOriginals(p: PreparedJournal) {
     const input = await this.readRestoreInput(p), parts = await this.validateParts(p);
     const result = await validateBackupRestore(input, p.start.proof, this.limits), { source } = result, expected = initialWorkspaceChanges(source, this.limits);
     if (parts.length !== expected.length || parts.some((b, i) => !equalBytes(b, expected[i]!)) ||
       json(source.heads) !== json(input.proof.expectedFinalHeads)) fail('restore-complete-set');
-    return { ...result, input };
+    return { ...result, input, parts };
   }
 
   private async restoredBinding(p: PreparedJournal, publication: Publication): Promise<RestoredBasesBinding> {
@@ -432,7 +461,9 @@ export class TransactionJournal {
 
   private async readRestoredBasesDirect(entries?: readonly JournalEntry[]) {
     const root = await this.checkRestoredBinding(entries ?? await this.entries());
-    return root && { ...root, ...await this.restoreOriginals(root.entry.prepared!) };
+    if (!root) return null;
+    const { parts: _checked, ...originals } = await this.restoreOriginals(root.entry.prepared!);
+    return { ...root, ...originals };
   }
 
   /** Check the root's small binding independently of the original backup contents. */

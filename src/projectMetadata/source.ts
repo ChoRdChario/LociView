@@ -31,7 +31,8 @@ export class ProjectMetadataSource {
   private constructor(private readonly doc: PhysicalDoc, readonly proof: MetadataProof, private readonly limits: MetadataLimits,
     private readonly snapshot: ReturnType<typeof inspectPhysical>, private readonly portableChanges: ReadonlySet<string>,
     private readonly scenePlacementChanges: ReadonlySet<string>, private readonly originalMedia: readonly JsonObject[],
-    private readonly declarations: readonly Readonly<{changeId: string; declaration: EditorDeclaration}>[]) {}
+    private readonly declarations: readonly Readonly<{changeId: string; declaration: EditorDeclaration}>[],
+    private readonly counts: Readonly<{ operations: number; dependencies: number }>) {}
 
   static bootstrap(schema: JsonObject, identity: JsonObject, requested: MetadataLimits, options?: { time?: 0; semanticProfile?: ProjectSemanticProfile }): ProjectMetadataSource {
     const profile = projectSemanticProfile(options?.semanticProfile);
@@ -69,7 +70,7 @@ export class ProjectMetadataSource {
 
   private static validated(doc: PhysicalDoc, proof: MetadataProof, limits: MetadataLimits): ProjectMetadataSource {
     const p = checkedProof(proof, limits), snapshot = inspectPhysicalSource(doc, p, limits);
-    return new ProjectMetadataSource(doc, p, limits, snapshot.input, snapshot.portableChanges, snapshot.scenePlacementChanges, snapshot.mediaRecords, snapshot.declarations);
+    return new ProjectMetadataSource(doc, p, limits, snapshot.input, snapshot.portableChanges, snapshot.scenePlacementChanges, snapshot.mediaRecords, snapshot.declarations, snapshot.counts);
   }
 
   /** Complete pinned metadata encoding, not a package writer or durable save. */
@@ -229,6 +230,8 @@ export class ProjectMetadataSource {
       matches('captionTagsById', command.tagId, tagFields) &&
       matches('captionTagMembershipsById', command.membershipId, ['id', 'captionId', 'tagId', 'lifecycle'], true);
   }
+  /** Counts from the exact decoded history of this immutable source. */
+  get originalCounts() { return this.counts; }
   originalChanges(): Uint8Array[] { return A.getAllChanges(this.doc).map(b => b.slice()); }
   /** Only for a local edit prepared on this immutable ancestor. */
   changesForPreparedEdit(prepared: ProjectMetadataSource): Uint8Array[] {

@@ -174,8 +174,8 @@ async function restoredFacts(content: ValidationContent, next: ProjectMetadataSo
   const facts = await measureMetadata(timing, 'metadata.restore.inspect-input', () => receivedFacts(content, null, next, bodyFor, ref => bodies.has(json(ref)), inspectImported, timing)), handled = new Set((facts.stagedBlobs ?? []).map(json));
   if ([...handled].some(key => !bodies.has(key))) return fileError('復元する本体の一覧が一致しません。');
   const completed = new Set<string>();
-  return { baseToken: null, finalToken: next.token, stagedBlobs: [...introduced].sort().map(key => bodies.get(key)!.ref), async stage() {
-    await facts.stage();
+  return { baseToken: null, finalToken: next.token, stagedBlobs: [...introduced].sort().map(key => bodies.get(key)!.ref), async stage(firstRestoreLease) {
+    await facts.stage(firstRestoreLease);
     const pending: JsonObject[] = [];
     const verifyPending = async () => {
       // Drain the entire read-only group, then surface the first error in archive order.
@@ -267,7 +267,7 @@ async function receivedFacts(content: ValidationContent, base: ProjectMetadataSo
         if (oldDigests.has(body.digest as string)) {
           if (await content.store.inspect(body) !== 'verified-present') return fileError('既存の本体を確認できません。受信ファイルからの補完はしていません。');
           const stored = await content.store.openReadOnly(body);
-          files.push(new Blob([(await readValidationBody(stored, content.limits.maxFileBytes)).slice().buffer]));
+          files.push(new Blob([await readValidationBody(stored, content.limits.maxFileBytes)]));
         } else {
           const input = bodies.get(json(body)) ?? { ref: body, file: bodyFor(body) };
           if (!(input.file instanceof Blob) || input.file.size !== body.byteLength) return fileError('受信する本体が不足しています。');
@@ -287,20 +287,20 @@ async function receivedFacts(content: ValidationContent, base: ProjectMetadataSo
     else if (presence === 'verified-present') completedBodies.add(key);
     else return fileError('既存の本体に修復が必要です。');
   }
-  return { baseToken: base?.token ?? null, finalToken: next.token, stagedBlobs: staged.map(b => b.ref), async stage() {
+  return { baseToken: base?.token ?? null, finalToken: next.token, stagedBlobs: staged.map(b => b.ref), async stage(firstRestoreLease) {
     for (const [key, body] of bodies) {
       if (!completedBodies.has(key)) { await measureMetadata(timing, 'metadata.models.body-save', () => content.stageReceived(body.file, body.ref)); completedBodies.add(key); }
       else if (await content.store.inspect(body.ref) !== 'verified-present') return fileError('記録済みの本体を確認できません。');
     }
-    const verifyRequest = async ([key, request]: readonly [string, ContentRequest]) => {
+    const verifyRequest = async (destination: ValidationContent, [key, request]: readonly [string, ContentRequest]) => {
       // Reused old bodies and old records must never be repaired from incoming bytes.
       const record = validationGsEquivalenceSource(request) ?? request.records[0]!;
       for (const ref of recordBlobRefs(record)) if (oldDigests.has(ref.digest as string) &&
         await content.store.inspect(ref) !== 'verified-present') return fileError('既存の本体を確認できません。');
       const observe = timing && ((stage: string, milliseconds: number) => timing(`metadata.models.fact.${request.fact}.${stage}`, milliseconds));
-      const result = await measureMetadata(timing, 'metadata.models.fact-save', () => content.verifier(!completedFacts.has(key), observe).verify(request)) as { outcome?: string };
+      const result = await measureMetadata(timing, 'metadata.models.fact-save', () => destination.verifier(!completedFacts.has(key), observe).verify(request)) as { outcome?: string };
       if (result.outcome !== 'verified') return fileError('受信した本体の検証情報を記録できません。');
-      completedFacts.add(key);
+      if (!firstRestoreLease) completedFacts.add(key);
     };
     const smallImageLimit = 4_194_304;
     const isSmallMediaFact = (request: ContentRequest) => request.fact === 'media' && request.records.length === 1 &&
@@ -312,7 +312,12 @@ async function receivedFacts(content: ValidationContent, base: ProjectMetadataSo
       if (isSmallMediaFact(entry[1])) parallelMedia.push(entry);
       else serialRequests.push(entry);
     }
-    await runBoundedWorkers(parallelMedia, 4, verifyRequest);
-    for (const entry of serialRequests) await verifyRequest(entry);
+    const verifyAll = async (destination: ValidationContent) => {
+      await runBoundedWorkers(parallelMedia, 4, entry => verifyRequest(destination, entry));
+      for (const entry of serialRequests) await verifyRequest(destination, entry);
+    };
+    if (!firstRestoreLease || !requests.size) return verifyAll(content);
+    await content.withRestoreEvidence(firstRestoreLease, requests.size, verifyAll);
+    for (const key of requests.keys()) completedFacts.add(key);
   } };
 }

@@ -26,7 +26,7 @@ import { MetadataRepository } from '../src/projectMetadata/repository';
 import { withProtectedOutputJobDiscovery } from '../src/projectPackage/outputJobs';
 import { openWorkspaceGeneration } from '../src/projectMetadata/generationScope';
 import { digest, digestOwned, newId, json, readReceipt, runBoundedWorkers, underWriteLease, withMetadataRead, registerWriteFence } from '../src/projectMetadata/persistence';
-import { validationMetadataLimits as metadata, validationGlbProfile, occurrenceGlbProfile, occurrenceGlbProfileText, jpegGlbProfile, occurrenceJpegGlbProfile, FileReadError, desktopStaticRasterLimits, projectFilePolicy, type FileValidationLimits } from '../src/projectFiles/validation';
+import { fileBlob, validationMetadataLimits as metadata, validationGlbProfile, occurrenceGlbProfile, occurrenceGlbProfileText, jpegGlbProfile, occurrenceJpegGlbProfile, FileReadError, desktopStaticRasterLimits, projectFilePolicy, type FileValidationLimits } from '../src/projectFiles/validation';
 import { inspectValidationGlb, inspectValidationJpegGlb, validationGlbParts } from '../src/projectFiles/glb';
 import { inspectOccurrenceGlb, decodeOccurrenceGlb } from '../src/projectFiles/glbOccurrences';
 import { inspectValidationPng, rasterBlob } from '../src/projectFiles/png';
@@ -733,6 +733,30 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     const freshDecode = vi.fn(decodeJpeg);
     expect((await inspectValidationJpegGlb(bytes, budget, decode, freshDecode)).jpeg).toBe(true);
     expect(freshDecode).toHaveBeenCalledTimes(2);
+  });
+  it('snapshots just the supplied media range and never shares a mutable profile', async () => {
+    const bytes = new Uint8Array([7, 3, 2, 8]);
+    const file = fileBlob(bytes.subarray(1, 3), 'image/jpeg');
+    bytes.fill(0);
+    expect(file.type).toBe('image/jpeg');
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array([3, 2]));
+    const profile = await jpegGlbProfile(), expected = { ...profile };
+    Reflect.set(profile, 'specificationSha256', 'changed');
+    expect(await jpegGlbProfile()).toEqual(expected);
+  });
+  it('owns external model input across awaits and honors cancellation before decoding', async () => {
+    const bytes = glb(j => { j.images[0].mimeType = 'image/jpeg'; }, true, jpegBytes('rgb-progressive'));
+    const { representation } = await prepareValidationModel({ label: '原寸写真', bytes }, budget, decode, undefined, decodeJpeg);
+    const caller = bytes.slice(), normal = vi.fn(decodeJpeg);
+    const read = inspectDeclaredValidationModel(representation, caller, budget, decode, normal);
+    caller.fill(0);
+    await read;
+    expect(normal).toHaveBeenCalledOnce();
+    const controller = new AbortController();
+    const cancelled = inspectDeclaredValidationModel(representation, bytes, budget, decode, normal, 'saved', controller.signal);
+    controller.abort();
+    await expect(cancelled).rejects.toThrow();
+    expect(normal).toHaveBeenCalledOnce();
   });
   it('limits the optional photo-return JPEG check to the saved ordinary mesh texture with a live request', async () => {
     const bytes = glb(j => { j.images[0].mimeType = 'image/jpeg'; }, true, jpegBytes('rgb-progressive'));
@@ -3045,6 +3069,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       connection.service.session.read = async () => { independentReads++; if (failure === 'later-read') throw Error('independent read failed'); return read(); };
       if (failure === 'selection-check') connection.check = async () => { throw Error('selection retired'); };
       if (failure === 'pending') connection.restorePending = true;
+      if (failure === 'later-read') connection.requireStrictChecks?.();
       return connection;
     });
     try {
@@ -3058,9 +3083,32 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
         if (failure === 'pending') expect(show).toHaveBeenLastCalledWith(null);
         await host.dispose();
       }
-      expect(independentReads).toBe(failure === 'selection-check' ? 0 : 1);
+      expect(independentReads).toBe(failure === 'selection-check' || failure === 'observer' ? 0 : 1);
     } finally { generation.mockRestore(); }
   });
+  it('06e §18 rechecks history on opening and falls back to an independent read on incomplete outputs', async () => {
+    const f = await restoredBodyFixture();
+    const host = owned(await openValidationHost(f.options));
+    const first = await host.workspaceOutput.generateBackup(host.read().source!.token);
+    await host.dispose();
+    const overview = vi.spyOn(WorkspaceSender.prototype, 'outputOverview');
+    const opening = vi.spyOn(MetadataProjectSession.prototype, 'read');
+    try {
+      const next = owned(await openValidationHost(f.options));
+      const [current, supplied] = overview.mock.calls.at(-1)!;
+      expect(current).toBeDefined(); expect(supplied).toBe(current);
+      expect(opening).not.toHaveBeenCalled();
+      await next.dispose();
+      const artifact = (await f.base.list('')).find(path => path.includes(`backup-output/${first}/artifacts/`) && path.endsWith('.zip'))!;
+      expect(artifact).toBeDefined();
+      await f.base.remove(artifact); overview.mockClear(); opening.mockClear();
+      const damaged = owned(await openValidationHost(f.options));
+      expect(opening).toHaveBeenCalled();
+      expect(overview.mock.calls.at(-1)![1]).toBeUndefined();
+      expect(damaged.read().source!.originalChanges()).toEqual(f.changes);
+      await damaged.dispose();
+    } finally { overview.mockRestore(); opening.mockRestore(); }
+  }, 60000);
   it.each(['before-text', 'body', 'bases'] as const)('restored reading rejects %s verification failure and withdraws provisional text', async failure => {
     const f = await restoredBodyFixture(), show = vi.fn();
     let metadataChecked = false;
@@ -3509,7 +3557,29 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       await expect(host.dispatch(before.token, { kind: 'editCaption', captionId: f.captionId, edits: { body } })).rejects.toThrow();
     } finally { fault.mockRestore(); }
     await host.dispose();
-    const cold = owned(await openValidationHost(f.options));
+    // The root switch is complete, but a pending local edit must still force
+    // strict checks before reading physical DB rows for recovery.
+    const streams = vi.spyOn(f.base, 'readStream'), lists = vi.spyOn(f.base, 'list');
+    const original = MetadataRepository.prototype.readForUnwrittenResolution;
+    const audits: { lists: number; opens: number }[] = [];
+    const recovery = vi.spyOn(MetadataRepository.prototype, 'readForUnwrittenResolution')
+      .mockImplementation(async function(this: MetadataRepository, id, proof) {
+        const from = streams.mock.calls.length, start = lists.mock.calls.length;
+        const result = await original.call(this, id, proof);
+        audits.push({
+          lists: lists.mock.calls.slice(start).filter(([path]) => path?.endsWith('v2/local-restore/')).length,
+          opens: streams.mock.calls.slice(from).filter(([path]) => path.includes('/local-restore/') && path.endsWith('/result.json')).length,
+        });
+        return result;
+      });
+    const cold = owned(await openValidationHost(f.options).finally(() => {
+      recovery.mockRestore(); lists.mockRestore(); streams.mockRestore();
+    }));
+    if (cut === 'prepared') expect(audits.length).toBeGreaterThan(0);
+    for (const audit of audits) {
+      expect(audit.lists).toBeGreaterThan(0);
+      expect(audit.opens).toBe(2 * audit.lists);
+    }
     if (cut === 'published') expect(cold.read().state).toBe('ready');
     else {
       expect(cold.read().source?.token).toBe(before.token);
@@ -4177,7 +4247,12 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     expect(again.state().phase).toBe('preview'); await again.cancel(); expect(await Promise.all(files.map(path => r.base.readBytes(path)))).toEqual(bytes);
   }, 60_000);
   it('first-opens an absent original from exact backup history and bases without opening or creating the original database', async () => {
-    const f = await restoreFileFixture(), r = await firstBackupRecipient(), prepared = await BackupRestoreJob.prepareFirstOpen(r.fs, f.backupFile, metadata, r.databases);
+    const f = await restoreFileFixture(), r = await firstBackupRecipient();
+    const input = await BackupRestoreJob.inspectFirstInput(f.backupFile, metadata);
+    const prepared = await input.prepare(r.fs, r.databases);
+    expect(input.archive).toEqual({ sha256: prepared.inspection.archive.sha256, byteLength: f.backupFile.size });
+    expect(() => input.takeForExisting()).toThrow('restore-input-reused');
+    await expect(input.prepare(r.fs, r.databases)).rejects.toThrow('restore-input-reused');
     expect(await r.fs.list(r.fs.projectRoot!)).toEqual([]); expect(r.databases.open).not.toHaveBeenCalled();
     expect(prepared.absence).toEqual({ originalPaths: [], originalDatabase: false, selection: null, terminalJobs: [] });
     expect(restoreRef(prepared.absence)).toEqual({ byteLength: 80, sha256: '660e5c4adda3b21a94ca15ab3c318893fe91f5d9027b3bb8e4880417d8e0085f' });
@@ -4185,7 +4260,11 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     const initial = await destination.session.initializeBackup(job);
     expect(initial.source!.originalChanges()).toEqual(job.inspection.source.originalChanges()); expect(initial.source!.heads).toEqual(job.inspection.source.heads);
     expect(await new WorkspaceBaseStore(staging.fs, metadata, initial.source!.proof).snapshot()).toEqual(await new WorkspaceBaseStore(f.fs, metadata, f.current.source!.proof).snapshot());
-    await job.select(null, destination, r.databases, r.ports); await staging.dispose();
+    const inspections = vi.spyOn(BackupArchive, 'inspect');
+    try {
+      await job.select(null, destination, r.databases, r.ports);
+      expect(inspections).toHaveBeenCalledTimes(2); // fresh checks before and after destination validation
+    } finally { inspections.mockRestore(); await staging.dispose(); }
     const selected = owned(await BackupRestoreJob.openSelected(r.fs, metadata, r.databases, r.ports));
     const edited = await r.ports(selected).session.editCaption(initial.source!.token, f.captionId, 'body', '初回復元後の追記'); await selected.dispose();
     const cold = owned(await BackupRestoreJob.openSelected(r.fs, metadata, r.databases, r.ports));
@@ -4193,6 +4272,65 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     expect((await readRestoreControls(r.fs, metadata)).jobs[0]!.start!.schema).toBe('lociview-local-restore-start-2');
     expect(vi.mocked(r.databases.open).mock.calls.every(([id]) => id !== null)).toBe(true);
   }, 60_000);
+  it('reserves the pending files against the generation entry budget before opening a writer', async () => {
+    const r = await firstBackupRecipient(), max = PACKAGE_LIMITS.entryCount;
+    await expect(readRestoreControls(r.fs, metadata, false, 'ordinary-selected', max)).resolves.toMatchObject({ jobs: [] });
+    await expect(readRestoreControls(r.fs, metadata, false, 'strict', max + 1)).rejects.toThrow('restore-entry-budget');
+    expect(await r.base.list('')).toEqual([]);
+  });
+
+  it('rejects a changed first restore owner before preparing its journal and reopens under strict checks', async () => {
+    const f = await restoreFileFixture(), r = await firstBackupRecipient();
+    const prepared = await BackupRestoreJob.prepareFirstOpen(r.fs, f.backupFile, metadata, r.databases);
+    r.lease.activateNewProject();
+    const job = await prepared.persist(null, r.databases), staging = owned(await job.openStaging(r.databases));
+    const control = job.path('db-opened.json'), raw = (await r.base.readText(control))!;
+    const altered = json({ ...JSON.parse(raw), generationId: newId() });
+    expect(altered.length).toBe(raw.length);
+    const write = r.base.writeText.bind(r.base);
+    let changed = false;
+    const spy = vi.spyOn(r.base, 'writeText').mockImplementation(async (path, text) => {
+      await write(path, text);
+      if (!changed && path.includes('/metadata/evidence/')) { changed = true; await write(control, altered); }
+    });
+    try {
+      await expect(r.ports(staging).session.initializeBackup(job)).rejects.toThrow('restore-db-opened');
+      expect(changed).toBe(true);
+      expect((await r.base.list('')).some(p => /\/(blobsVerified|published|result)\.json$/.test(p))).toBe(false);
+    } finally { spy.mockRestore(); await staging.dispose(); }
+    await write(control, raw);
+    const cold = await BackupRestoreJob.open(r.fs, job.id, metadata, r.databases);
+    const reopened = owned(await cold.openStaging(r.databases));
+    const read = await r.ports(reopened).session.initializeBackup(cold);
+    expect(read.source!.originalChanges()).toEqual(job.inspection.source.originalChanges());
+  }, 60_000);
+
+  it('rejects a changed selection at archive close without issuing a receipt, then retries from frozen inputs', async () => {
+    const f = await restoredBodyFixture(), host = owned(await openValidationHost(f.options));
+    const control = (await f.base.list('')).find(p => p.includes('/local-restore/') && p.endsWith('/result.json'))!;
+    const raw = (await f.base.readText(control))!, altered = json({ ...JSON.parse(raw), jobId: newId() });
+    expect(altered.length).toBe(raw.length);
+    const write = f.base.writeStream.bind(f.base);
+    let artifact = '';
+    const spy = vi.spyOn(f.base, 'writeStream').mockImplementation(async (path, stream) => {
+      await write(path, stream);
+      if (path.includes('/backup-output/') && path.endsWith('.zip')) {
+        artifact = path;
+        await f.base.writeText(control, altered);
+      }
+    });
+    try {
+      await expect(host.workspaceOutput.generateBackup(host.read().source!.token)).rejects.toThrow();
+      expect(artifact).toContain('/artifacts/');
+      expect((await f.base.list(artifact.split('/artifacts/')[0]! + '/steps/'))).toEqual([]);
+    } finally { spy.mockRestore(); await host.dispose(); }
+    await f.base.writeText(control, raw);
+    const cold = owned(await openValidationHost(f.options)), id = artifact.split('/backup-output/')[1]!.split('/')[0]!;
+    await cold.workspaceOutput.retry(id);
+    const result = await BackupArchive.inspect(await cold.workspaceOutput.download(id), metadata);
+    expect(result.source.originalChanges()).toEqual(f.changes);
+  }, 60_000);
+
   it('requires successful original absence and rechecks it before first restore writes', async () => {
     const f = await restoreFileFixture(), r = await firstBackupRecipient(), probe = vi.mocked(r.databases.originalDatabasePresent!);
     probe.mockResolvedValueOnce(true); await expect(BackupRestoreJob.prepareFirstOpen(r.fs, f.backupFile, metadata, r.databases)).rejects.toThrow('restore-original-not-absent');
@@ -4536,8 +4674,21 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     expect(read.entry).toEqual(f.expected.entry); expect(read.binding).toEqual(f.expected.binding);
     expect(read.input).toEqual(f.expected.input); expect(read.source.originalChanges()).toEqual(f.expected.source.originalChanges());
     f.audit.count = 0;
-    expect((await f.journal.readRestoredBases())!.source.originalChanges()).toEqual(read.source.originalChanges()); expect(f.audit.count).toBe(2);
-    const path = f.journal.path(f.job.id, 'source-exchange-bases.json'); await f.fs.remove(path);
+    const path = f.journal.path(f.job.id, 'source-exchange-bases.json');
+    const open = f.fs.readStream.bind(f.fs);
+    const snapshots = vi.spyOn(f.fs, 'readStream'), separate = vi.spyOn(f.fs, 'readBytes');
+    try {
+      expect((await f.journal.readRestoredBases())!.source.originalChanges()).toEqual(read.source.originalChanges());
+      expect(f.audit.count).toBe(2);
+      expect(snapshots.mock.calls.filter(([p]) => p === path)).toHaveLength(1);
+      expect(separate).not.toHaveBeenCalledWith(path);
+      snapshots.mockImplementation(async p => {
+        const file = await open(p);
+        return p !== path || !file ? file : { size: file.size, stream: () => new ReadableStream({ start(c) { c.close(); } }) };
+      });
+      await expect(f.journal.readRestoredBases()).rejects.toThrow('receipt-read');
+    } finally { snapshots.mockRestore(); separate.mockRestore(); }
+    await f.fs.remove(path);
     await expect(f.journal.readRestoredBases()).rejects.toThrow();
     expect((await f.selected.ports.session.read()).state).toBe('repair-required'); expect(await f.fs.exists(path)).toBe(false);
   }, 60_000);
@@ -4545,11 +4696,11 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     const f = await auditedRestoredJournal(); let entered!: () => void, release!: () => void, pause = true;
     const started = new Promise<void>(resolve => { entered = resolve; }), held = new Promise<void>(resolve => { release = resolve; });
     caseDisposals.push(release);
-    const readBytes = f.fs.readBytes.bind(f.fs);
-    vi.spyOn(f.fs, 'readBytes').mockImplementation(async path => {
-      const bytes = await readBytes(path);
+    const open = f.fs.readStream.bind(f.fs);
+    vi.spyOn(f.fs, 'readStream').mockImplementation(async path => {
+      const snapshot = await open(path);
       if (pause && path.endsWith('/source-exchange-bases.json')) { pause = false; entered(); await held; }
-      return bytes;
+      return snapshot;
     });
     const pending = f.journal.readRestoredBases(); await started; expect(f.audit.count).toBe(1);
     const control = (await f.fs.list('')).find(path => path.includes(`v2/local-restore/jobs/${f.job.id}/`) && path.endsWith('/start.json'))!;
@@ -4663,6 +4814,149 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       expect(tripped).toBe(true); expect(prior).toBeDefined(); expect(state.last).toBe(prior!.last); expect(state.acknowledgedMedia).toBe(prior!.media); expect(state.acknowledgedLocalChanges).toBe(prior!.local);
       expect(await r.base.list('')).toEqual(before);
     } finally { candidate.mockRestore(); closing.mockRestore(); }
+  }, 60000);
+  it('uses one checkpoint capture and refuses journal damage after capture before writing output', async () => {
+    const f = await restoreFileFixture(), r = await firstBackupRecipient();
+    const input = await BackupRestoreJob.prepareFirstOpen(r.fs, f.backupFile, metadata, r.databases);
+    r.lease.activateNewProject();
+    const job = await input.persist(null, r.databases), staging = await job.openStaging(r.databases);
+    const destination = r.ports(staging);
+    await destination.session.initializeBackup(job);
+    const late = vi.fn(async () => {});
+    await expect(metadataPersistence.underWriteLease(staging.fs, lease => metadataPersistence.withBackupPhase(
+      staging.fs, lease, { kind: 'changes', jobId: job.id, entries: 1 }, late))).rejects.toThrow('restore-staging-acknowledged');
+    expect(late).not.toHaveBeenCalled();
+    await job.select(null, destination, r.databases, r.ports);
+    await staging.dispose();
+    const selected = owned(await BackupRestoreJob.openSelected(r.fs, metadata, r.databases, r.ports, { ordinarySession: true }));
+    const { session } = r.ports(selected), current = await session.read(), token = current.source!.token;
+    const sender = new WorkspaceSender(selected.fs, session, r.store, metadata, lockManager());
+    const path = new TransactionJournal(selected.fs, metadata).path(job.id, 'changes/00000000.amchange');
+    const part = (await r.fs.readBytes(path))!, prepare = BackupSourceCapture.prepareCheckpointInput;
+    const persist = vi.spyOn(BackupOutputJob.prototype, 'persist'), notify = vi.fn();
+    const capture = vi.spyOn(BackupSourceCapture, 'prepareCheckpointInput').mockImplementationOnce(async (...args) => {
+      const result = await prepare.call(BackupSourceCapture, ...args);
+      await r.fs.writeBytes(path, new Uint8Array(part.length));
+      return result;
+    });
+    try {
+      await expect(sender.generateBackup(token, undefined, undefined, notify, notify)).rejects.toThrow();
+      expect(capture).toHaveBeenCalledOnce(); expect(persist).not.toHaveBeenCalled(); expect(notify).not.toHaveBeenCalled();
+      await r.fs.writeBytes(path, part);
+      const id = await sender.generateBackup(token);
+      expect(capture).toHaveBeenCalledTimes(2); expect(persist).toHaveBeenCalledOnce();
+      const presence = capture.mock.calls[1]![6]!;
+      expect(presence).toBeTypeOf('function');
+      expect(presence(r.store, job.inventory()[0] as unknown as Parameters<typeof presence>[1])).toBe(false);
+      expect((await sender.download(id)).size).toBeGreaterThan(0);
+    } finally { capture.mockRestore(); persist.mockRestore(); }
+  }, 60000);
+  async function openManualHistory() {
+    const f = await restoreFileFixture(), r = await firstBackupRecipient();
+    const input = await BackupRestoreJob.prepareFirstOpen(r.fs, f.backupFile, metadata, r.databases);
+    r.lease.activateNewProject();
+    const job = await input.persist(null, r.databases), staging = await job.openStaging(r.databases);
+    const destination = r.ports(staging);
+    await destination.session.initializeBackup(job);
+    await job.select(null, destination, r.databases, r.ports);
+    await staging.dispose();
+    const selected = owned(await BackupRestoreJob.openSelected(r.fs, metadata, r.databases, r.ports, { ordinarySession: true }));
+    const { session } = r.ports(selected), token = (await session.read()).source!.token;
+    const sender = new WorkspaceSender(selected.fs, session, r.store, metadata, lockManager());
+    return { r, selected, session, sender, token };
+  }
+
+  it('06e §18 charges old backups without reopening them and audits same-name damage on fresh history', async () => {
+    const { r, selected, sender, token } = await openManualHistory();
+    const first = await sender.generateBackup(token);
+    const job = await BackupOutputJob.open(selected.fs, first, metadata), manifest = job.path('manifest.json');
+    const original = (await r.fs.readBytes(manifest))!;
+    const opens = vi.spyOn(r.base, 'readStream'), bytes = vi.spyOn(r.base, 'readBytes');
+    const handoff = vi.fn();
+    try {
+      const second = await sender.generateBackup(token, '2', undefined, undefined, handoff);
+      await r.fs.writeBytes(manifest, new Uint8Array(original.length));
+      await sender.generateBackup(token, '3', undefined, undefined, handoff);
+      const old = (p: string) => [first, second].some(id => p.includes(id));
+      expect(handoff).toHaveBeenCalledTimes(2);
+      expect(opens.mock.calls.filter(([p]) => p.includes(first))).toEqual([]);
+      expect(bytes.mock.calls.filter(([p]) => p.includes(first))).toEqual([]);
+      expect(opens.mock.calls.some(([p]) => !old(p) && p.endsWith('.zip'))).toBe(true);
+      expect((await sender.jobs()).find(row => row.id === first)?.state).toBe('repair-required');
+      await expect(sender.generateBackup(token)).rejects.toThrow();
+      const fresh = new WorkspaceSender(selected.fs, r.ports(selected).session, r.store, metadata, lockManager());
+      await expect(fresh.generateBackup(token)).rejects.toThrow();
+      await r.fs.writeBytes(manifest, original);
+      expect((await sender.jobs()).filter(row => row.state === 'generated')).toHaveLength(3);
+    } finally { opens.mockRestore(); bytes.mockRestore(); }
+  }, 60000);
+
+  it('06e §18 invalidates changed history before persistence and rejects a changed listing mid-save', async () => {
+    const { r, selected, session, sender, token } = await openManualHistory();
+    const first = await sender.generateBackup(token), job = await BackupOutputJob.open(selected.fs, first, metadata);
+    const archive = (await r.fs.list(job.path('artifacts/')))[0]!, original = (await r.fs.readBytes(archive))!;
+    const persist = vi.spyOn(BackupOutputJob.prototype, 'persist');
+    try {
+      await r.fs.remove(archive);
+      await expect(sender.generateBackup(token)).rejects.toThrow();
+      expect(persist).not.toHaveBeenCalled();
+      await r.fs.writeBytes(archive, original);
+      await sender.generateBackup(token);
+      const generate = BackupOutputJob.prototype.generate;
+      const changed = vi.spyOn(BackupOutputJob.prototype, 'generate').mockImplementationOnce(async function (this: BackupOutputJob, ...args) {
+        await r.fs.remove(archive);
+        return generate.apply(this, args);
+      });
+      const handoff = vi.fn();
+      try { await expect(sender.generateBackup(token, 'interrupted', undefined, undefined, handoff)).rejects.toThrow('output-stale'); }
+      finally { changed.mockRestore(); }
+      expect(handoff).not.toHaveBeenCalled();
+      await r.fs.writeBytes(archive, original);
+      const incomplete = (await sender.jobs()).find(row => row.state === 'incomplete')!;
+      expect(incomplete).toBeDefined();
+      await session.resumeBackupOutput(incomplete.id, r.store);
+      expect((await sender.jobs()).filter(row => row.state === 'generated')).toHaveLength(3);
+    } finally { persist.mockRestore(); }
+  }, 60000);
+  it('06e §18 keeps the first handoff when a simultaneous history refresh invalidates unused evidence', async () => {
+    const { r, selected, session, sender, token } = await openManualHistory();
+    const refresh = vi.fn(() => session.invalidateBackupHistory()), handoff = vi.fn();
+    const first = await new WorkspaceSender(selected.fs, session, r.store, metadata, lockManager(), stage => {
+      if (stage === 'receipt') refresh();
+    }).generateBackup(token, undefined, undefined, undefined, handoff);
+    expect(refresh).toHaveBeenCalledOnce(); expect(handoff).toHaveBeenCalledOnce();
+    const job = await BackupOutputJob.open(selected.fs, first, metadata);
+    await r.fs.writeBytes(job.path('manifest.json'), new Uint8Array([1]));
+    await expect(sender.generateBackup(token)).rejects.toThrow();
+  }, 60000);
+  it('06e §18 drops the shortcut after failed verification or a concurrent inspection, and never lends partial ZIPs', async () => {
+    const { r, selected, sender, token } = await openManualHistory();
+    const first = await sender.generateBackup(token);
+    const job = await BackupOutputJob.open(selected.fs, first, metadata);
+    const manifest = job.path('manifest.json'), original = (await r.fs.readBytes(manifest))!;
+    const damage = () => r.fs.writeBytes(manifest, new Uint8Array(original.length));
+    await damage();
+    await expect(sender.verifyFile(first, new Blob())).rejects.toThrow();
+    await expect(sender.generateBackup(token)).rejects.toThrow();
+    await r.fs.writeBytes(manifest, original);
+    await sender.generateBackup(token);
+    const persist = BackupOutputJob.prototype.persist;
+    const changed = vi.spyOn(BackupOutputJob.prototype, 'persist').mockImplementationOnce(async function (this: BackupOutputJob, ...args) {
+      await damage();
+      expect((await sender.jobs()).find(row => row.id === first)?.state).toBe('repair-required');
+      return persist.apply(this, args);
+    });
+    try { await expect(sender.generateBackup(token)).rejects.toThrow('output-stale'); }
+    finally { changed.mockRestore(); }
+    await r.fs.writeBytes(manifest, original);
+    const partial = job.path(`artifacts/${newId()}.zip`);
+    await r.fs.writeBytes(partial, new Uint8Array([1]));
+    await sender.generateBackup(token);
+    const opens = vi.spyOn(r.base, 'readStream');
+    try {
+      await sender.generateBackup(token);
+      expect(opens.mock.calls.some(([path]) => path.endsWith(partial))).toBe(true);
+    } finally { opens.mockRestore(); }
   }, 60000);
   it('refuses a prior-output slot closing audit and later artifact loss before new output writes',async()=>{
     const f=await auditedRestoredJournal(),service=validationProjectService(f.scope.fs,f.scope.factory,f.store,budget,decode),session=service.session;
@@ -4842,12 +5136,20 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     const selection = await BackupRestoreJob.resumeSelection(f.fs, metadata, f.databases, ports);
     expect(await BackupRestoreJob.resumeSelection(f.fs, metadata, f.databases, ports)).toEqual(selection);
     const selected = await BackupRestoreJob.openSelected(f.fs, metadata, f.databases, ports, { ordinarySession: true }), selectedPorts = ports(selected);
+    const openControl = f.fs.readStream.bind(f.fs);
     const opens = vi.spyOn(f.fs, 'readStream');
     try {
       await selected.check();
       const resultOpens = () => opens.mock.calls.filter(([path]) => path === job.path('result.json')).length;
       expect(resultOpens()).toBe(1);
-      selected.requireStrictChecks(); opens.mockClear();
+      opens.mockClear();
+      opens.mockImplementationOnce(async path => {
+        const file = await openControl(path);
+        selected.requireStrictChecks();
+        return file;
+      });
+      await selected.check(); expect(resultOpens()).toBe(3);
+      opens.mockClear();
       await selected.check(); expect(resultOpens()).toBe(2);
     } finally { opens.mockRestore(); }
     const edited = await selectedPorts.session.editCaption(initialized.source!.token, f.captionId, 'body', '切替後の編集');
@@ -4891,7 +5193,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     await expect(writeRestoreControl(fs, `v2/local-restore/jobs/${newId()}/abandoned.json`, { retained: 'no room for terminal record' }, metadata)).rejects.toThrow('restore-space-budget');
     expect(await fs.list('v2/local-restore/')).toEqual([]); opened.mockRestore();
   });
-  it('opens each control once in normal use and observes replacements on the next fence', async () => {
+  it.each(['ordinary-selected', 'inspection'] as const)('opens each control once in %s and observes replacements on the next fence', async mode => {
     const fs = new TestFS(), id = newId(), path = `v2/local-restore/jobs/${id}/abandoned.json`;
     const record = { schema: 'lociview-local-restore-abandoned-1', jobId: id, stage: 'beforeStart' };
     await fs.writeText(path, json(record));
@@ -4901,9 +5203,9 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       await fs.writeText(path, json({ ...record, jobId: newId() }));
       return snapshot;
     });
-    expect((await readRestoreControls(fs, metadata, false, 'ordinary-selected')).jobs.map(job => job.id)).toEqual([id]);
+    expect((await readRestoreControls(fs, metadata, false, mode)).jobs.map(job => job.id)).toEqual([id]);
     expect(open).toHaveBeenCalledTimes(1);
-    await expect(readRestoreControls(fs, metadata, false, 'ordinary-selected')).rejects.toThrow();
+    await expect(readRestoreControls(fs, metadata, false, mode)).rejects.toThrow();
     expect(open).toHaveBeenCalledTimes(2);
     await expect(readRestoreControls(fs, metadata)).rejects.toThrow();
     expect(open).toHaveBeenCalledTimes(4);
@@ -5472,6 +5774,35 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     expect(await f.fs.exists(lost)).toBe(false); expect((await sender.jobs()).find(job => job.id === id)!.state).toBe('repair-required');
     expect((await f.receiver.session.read()).source!.token).toBe(sent.current.source!.token);
   });
+  it('rejects a changed preparation receipt during final backup readback even with frozen input digests', async () => {
+    const { f, sent } = await contributionTeam(), sender = new WorkspaceSender(f.fs, f.receiver.session, f.store, metadata, f.locks);
+    const write = f.fs.writeStream.bind(f.fs), read = f.fs.readBytes.bind(f.fs);
+    let closed = false, changed = false;
+    vi.spyOn(f.fs, 'writeStream').mockImplementation(async (path, stream) => {
+      await write(path, stream);
+      if (path.includes('/backup-output/') && path.includes('/artifacts/')) closed = true;
+    });
+    vi.spyOn(f.fs, 'readBytes').mockImplementation(async path => {
+      const bytes = await read(path);
+      if (closed && !changed && path.includes('/backup-output/') && path.endsWith('/manifest.json')) {
+        const receipt = path.replace(/manifest\.json$/, 'prepared.json');
+        const original = new TextDecoder().decode((await read(receipt))!);
+        const altered = original.replace(/"sha256":"[a-f0-9]/, value => value.slice(0, -1) + (value.endsWith('0') ? '1' : '0'));
+        expect(altered).not.toBe(original);
+        await f.fs.writeBytes(receipt, new TextEncoder().encode(altered));
+        changed = true;
+      }
+      return bytes;
+    });
+    const originals = vi.spyOn(BackupSourceCapture.prototype, 'originals');
+    try {
+      await expect(sender.generateBackup(sent.current.source!.token, '照合')).rejects.toThrow('output-input-binding');
+      expect(originals).toHaveBeenCalledTimes(1);
+    } finally { originals.mockRestore(); }
+    expect(changed).toBe(true);
+    const [id] = await BackupOutputJob.ids(f.fs);
+    expect(await f.fs.list(`v2/packages/backup-output/${id}/steps/`)).toEqual([]);
+  });
   it('keeps backup cancellation during final durable-original validation incomplete and retryable', async () => {
     const { f, sent } = await contributionTeam(), sender = new WorkspaceSender(f.fs, f.receiver.session, f.store, metadata, f.locks);
     const cancel = new AbortController(), write = f.fs.writeStream.bind(f.fs), read = f.fs.readBytes.bind(f.fs); let artifactClosed = false;
@@ -5762,18 +6093,28 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     for (const id of backups) expect(list.mock.calls.filter(([path]) => path === `v2/packages/backup-output/${id}/steps/`)).toHaveLength(1);
     list.mockRestore();
     let expired!: () => Promise<unknown>;
+    const presence = vi.spyOn(f.store, 'inspect');
     await withProtectedOutputJobDiscovery(f.fs, metadata, f.store, async rows => {
       const retained = rows.filter(row => row.key.kind === 'backup'), expectedId = retained[0]!.key.id;
       retained[0]!.key.id = retained[1]!.key.id;
       const first = await retained[0]!.read();
       expect(first.observed.state === 'started' && first.observed.job.id).toBe(expectedId);
       expect(first.protection!.snapshot.records.length).toBeGreaterThan(0);
+      const checks = presence.mock.calls.length;
+      expect(checks).toBeGreaterThan(0);
       first.protection!.snapshot.records.length = 0;
       Object.assign(first.protection!.proof.identity, { projectId: `prj_${'f'.repeat(32)}` });
       const second = await retained[1]!.read(); expect(second.protection!.snapshot.records.length).toBeGreaterThan(0);
       expect(second.protection!.proof).toEqual(sent.current.source!.proof); expired = retained[1]!.read;
+      expect(presence.mock.calls.length).toBe(checks);
+      presence.mockResolvedValueOnce('missing');
+      await expect(retained[1]!.read()).rejects.toThrow('output-protected-body-missing');
     });
     await expect(expired()).rejects.toThrow('expired');
+    presence.mockResolvedValueOnce('suspect');
+    const jobs = (await sender.jobs()).filter(row => row.purpose === 'backup');
+    expect(jobs.map(row => row.state).sort()).toEqual(['generated', 'repair-required']);
+    presence.mockRestore();
     const job = await BackupOutputJob.open(f.fs, backups[0]!, metadata), manifest = job.manifest(), original = structuredClone(manifest);
     Object.assign(manifest.targetHeads, { length: 0 }); Object.assign(manifest.metadata, { sha256: 'f'.repeat(64) });
     expect(job.manifest()).toEqual(original); await job.validateCompletion();

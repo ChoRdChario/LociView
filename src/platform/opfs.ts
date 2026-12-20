@@ -27,10 +27,23 @@ async function getDir(root: FileSystemDirectoryHandle, path: string, create: boo
 export class OpfsFS implements WorkspaceFS {
   private readParentOwner = {};
   private readParentUnsupported = false;
+  private startingRead?: { root: FileSystemDirectoryHandle; parent: string; lookup: ReturnType<typeof getDir> };
   private readParentHint?: { root: FileSystemDirectoryHandle; path: string; dir: FileSystemDirectoryHandle };
   private constructor(private readonly root: FileSystemDirectoryHandle) {}
 
-  private discardReadParent(): void { this.readParentHint = undefined; this.readParentOwner = {}; }
+  private discardReadParent(): void { this.startingRead = this.readParentHint = undefined; this.readParentOwner = {}; }
+
+  // Admit siblings only until the native walk starts. Each reader opens its own leaf.
+  private locateParent(root: FileSystemDirectoryHandle, parent: string, path: string) {
+    const pending = this.startingRead;
+    if (pending?.root === root && pending.parent === parent) return pending.lookup;
+    const lookup: ReturnType<typeof getDir> = Promise.resolve().then(() => {
+      if (this.startingRead?.lookup === lookup) this.startingRead = undefined;
+      return getDir(root, path, false);
+    });
+    this.startingRead = { root, parent, lookup };
+    return lookup;
+  }
 
   private async readFileHandle(path: string): Promise<FileSystemFileHandle | null> {
     const root = this.root, parts = path.split('/').filter(p => p.length > 0);
@@ -54,10 +67,10 @@ export class OpfsFS implements WorkspaceFS {
       }
       this.discardReadParent();
     }
-    const loc = await getDir(root, path, false);
+    const loc = await this.locateParent(root, key, path);
     if (!loc) return null;
     try {
-      const file = await loc.dir.getFileHandle(loc.name, { create: false });
+      const file = await loc.dir.getFileHandle(parts[parts.length - 1]!, { create: false });
       if (owner === this.readParentOwner && root === this.root) this.readParentHint = { root, path: key, dir: loc.dir };
       return file;
     } catch (error) { this.discardReadParent(); if (isNotFoundError(error)) return null; throw error; }

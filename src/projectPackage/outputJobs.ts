@@ -18,7 +18,7 @@ export type OutputJob = WorkspaceOutputJob | ContributionOutputJob | BackupOutpu
 export interface OutputJobDiscoveryRow { readonly key: OutputJobKey; read(): Promise<OutputJobRead<OutputJob>> }
 /** Admit every namespace/collision before any per-row consumer runs. No Job escapes the owning read. */
 export async function withOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits,
-  action: (rows: readonly OutputJobDiscoveryRow[]) => Promise<Result>): Promise<Result> {
+  action: (rows: readonly OutputJobDiscoveryRow[]) => Promise<Result>, manualLease?: object): Promise<Result> {
   const packagePaths = Object.freeze(await fs.list(workspacePackageRoot(fs)));
   return WorkspaceOutputJob.withDiscovery(fs, limits, workspace => ContributionOutputJob.withDiscovery(fs, limits, contribution =>
     BackupOutputJob.withDiscovery(fs, limits, backup => CleanOutputJob.withDiscovery(fs, limits, clean =>
@@ -32,7 +32,7 @@ export async function withOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, lim
         };
         add('workspace', workspace); add('contribution', contribution); add('backup', backup); add('clean', clean); add('review', review);
         return action(rows);
-      }, packagePaths), packagePaths), packagePaths), packagePaths), packagePaths);
+      }, packagePaths), packagePaths), packagePaths, manualLease), packagePaths), packagePaths);
 }
 /** Display only: every loaded Backup has already checked its private original inventory. */
 export function withProtectedOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, store: Pick<OriginBlobStore, 'inspect'>,
@@ -40,8 +40,16 @@ export function withProtectedOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, 
   const owned = { ...limits };
   return withOutputJobDiscovery(fs, owned, rows => {
     const byId = new Map(rows.map(row => [row.key.id, row]));
-    const snapshots = new Map<string, Promise<Awaited<ReturnType<typeof readProtectionSnapshot>>>>();
+    type Snapshot = ReturnType<typeof readProtectionSnapshot>;
+    const snapshots = new Map<string, Snapshot>();
+    // Display only. Keep at most the previous successful row's identities,
+    // never its files. A failed or overlapping read cannot donate a result.
+    let previous: { snapshot: Snapshot; bodies: Set<string> } | undefined;
+    let turn = 0;
+    const visited = new Set<string>();
     return withJobDiscovery(async () => [...byId.keys()], async id => {
+      const prior = visited.has(id) ? undefined : previous, ticket = ++turn;
+      visited.add(id); previous = undefined;
       const observed = await byId.get(id)!.read();
       if (observed.state !== 'started' || !(observed.job instanceof BackupOutputJob)) return { observed };
       const job = observed.job, proof = structuredClone(job.source.proof), key = json(proof);
@@ -50,11 +58,17 @@ export function withProtectedOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, 
       let current: Awaited<ReturnType<typeof readProtectionSnapshot>>;
       try { current = await pending; } catch (error) { snapshots.delete(key); throw error; }
       // The exact private description was admitted by Backup.openStarted in this traversal.
-      await validateFrozenProtection(fs, job, store, current, job.frozenInventory(), job.manifest().blobs);
-      return { observed, protection: { bases: current.bases, snapshot: structuredClone(current.snapshot), proof: structuredClone(current.proof) } };
+      job.assertOwner(fs);
+      validateFrozenBases(job, current);
+      const bodies = job.manifest().blobs;
+      const unseen = prior?.snapshot === pending ? bodies.filter(body => !prior.bodies.has(bodyIdentity(body))) : bodies;
+      await validateFrozenProtection(job, store, job.frozenInventory(), unseen);
+      const protection = { bases: current.bases, snapshot: structuredClone(current.snapshot), proof: structuredClone(current.proof) };
+      if (ticket === turn) previous = { snapshot: pending, bodies: new Set(bodies.map(bodyIdentity)) };
+      return { observed, protection };
     }, scope => action(rows.map(row => {
       const id = row.key.id; return { key: { ...row.key }, read: () => scope.read(id) };
-    })));
+    }))).finally(() => { previous = undefined; visited.clear(); snapshots.clear(); });
   });
 }
 export async function outputJobKeys(fs: ProjectWorkspaceFS): Promise<OutputJobKey[]> {
@@ -78,12 +92,14 @@ export async function validateOutputProtection(fs: ProjectWorkspaceFS, job: Outp
   job.assertOwner(fs);
   const proof = structuredClone(job.source.proof), ownedLimits = { ...limits };
   return withMetadataRead(fs, undefined, async ({ fs: readFs }) => {
-    const current = await readProtectionSnapshot(readFs, ownedLimits, proof), { bases } = current, frozen = job.frozenBases();
-    validateFrozenBases(job, current);
+    const current = await readProtectionSnapshot(readFs, ownedLimits, proof), { bases } = current;
+    const frozen = validateFrozenBases(job, current);
     const payloads = await bases.payloads(frozen.records);
     const inventory = job instanceof CleanOutputJob || job instanceof ReviewOutputJob ? await cleanProtectedInventory(job.source, payloads, ownedLimits) :
       protectedWorkspaceInventory((await job.source.inspectOriginal({ maxWork: L.inspectionWork, maxNodes: L.inspectionNodes })).candidates, payloads);
-    await validateFrozenProtection(fs, job, store, current, inventory, inventory.blobs);
+    job.assertOwner(fs);
+    if (json(job.source.proof) !== json(proof)) return fail('output-protected-lineage');
+    await validateFrozenProtection(job, store, inventory, inventory.blobs);
     return { bases: new WorkspaceBaseStore(fs, ownedLimits, proof), snapshot: current.snapshot, proof: current.proof };
   });
 }
@@ -98,10 +114,11 @@ function validateFrozenBases(job: OutputJob, { snapshot, proof }: Awaited<Return
     if (!found || json({ ...found, completions: [] }) !== json({ ...r, completions: [] }) ||
       r.completions.some(c => !found.completions.some(v => json(v) === json(c)))) return fail('output-frozen-base-missing');
   }
+  return frozen;
 }
-async function validateFrozenProtection(fs: ProjectWorkspaceFS, job: OutputJob, store: Pick<OriginBlobStore, 'inspect'>,
-  current: Awaited<ReturnType<typeof readProtectionSnapshot>>, inventory: ReturnType<OutputJob['frozenInventory']>, bodies: readonly { sha256: string; byteLength: number }[]) {
-  job.assertOwner(fs); validateFrozenBases(job, current);
+function bodyIdentity(body: { sha256: string; byteLength: number }) { return `${body.sha256}:${body.byteLength}`; }
+async function validateFrozenProtection(job: OutputJob, store: Pick<OriginBlobStore, 'inspect'>,
+  inventory: ReturnType<OutputJob['frozenInventory']>, bodies: readonly { sha256: string; byteLength: number }[]) {
   if (json(inventory) !== json(job.frozenInventory())) return fail('output-frozen-inventory');
   await runBoundedWorkers(bodies, 4, async b => {
     if (await store.inspect({ algorithm: 'sha256', digest: b.sha256, byteLength: b.byteLength, mediaType: 'application/octet-stream' }) !== 'verified-present') return fail('output-protected-body-missing');

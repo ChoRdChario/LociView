@@ -90,28 +90,34 @@ export async function writeWorkspaceArchive(capture: WorkspaceSourceCapture, sto
   } catch (error) { if (!started) await destination.abort(error).catch(() => {}); throw error; }
 }
 
+type ArchiveInputs = [
+  capture: Pick<WorkspaceSourceCapture, 'blobs' | 'bodyRefs'>,
+  controls: { manifest: Uint8Array; checksum: Uint8Array },
+  originals: readonly ({ path: string; bytes: Uint8Array } | (Entry & { read: () => Uint8Array }))[],
+  store: Pick<OriginBlobStore, 'openReadOnly'>, destination: WritableStream<Uint8Array>, options: WorkspaceArchiveOptions
+];
+
 /** Shared bounded container writer only; source/base authority belongs to purpose-specific captures. */
-export async function writeCausalArchive(capture: Pick<WorkspaceSourceCapture, 'blobs' | 'bodyRefs'>,
-  controls: { manifest: Uint8Array; checksum: Uint8Array }, originals: readonly ({ path: string; bytes: Uint8Array } | (Entry & { read: () => Uint8Array }))[],
-  store: Pick<OriginBlobStore, 'openReadOnly'>, destination: WritableStream<Uint8Array>, options: WorkspaceArchiveOptions) {
-  try {
-    const purpose = readManifestControl(controls.manifest, controls.checksum).manifest.purpose;
-    if (!['teamWorkspace', 'contribution', 'backup'].includes(purpose)) throw new PackageControlError('zip-purpose');
-  } catch (error) { await destination.abort(error).catch(() => {}); throw error; }
-  return writePackageArchive(capture, controls, originals, store, destination, options);
+export function writeCausalArchive(...args: ArchiveInputs) {
+  return writeArchive('causal', ...args);
 }
 
 /** Bounded container mechanics only. Purpose-specific callers admit all semantics. */
-export async function writePackageArchive(capture: Pick<WorkspaceSourceCapture, 'blobs' | 'bodyRefs'>,
-  controls: { manifest: Uint8Array; checksum: Uint8Array }, originals: readonly ({ path: string; bytes: Uint8Array } | (Entry & { read: () => Uint8Array }))[],
-  store: Pick<OriginBlobStore, 'openReadOnly'>, destination: WritableStream<Uint8Array>, options: WorkspaceArchiveOptions) {
+export function writePackageArchive(...args: ArchiveInputs) {
+  return writeArchive('any', ...args);
+}
+
+async function writeArchive(scope: 'causal' | 'any', ...[capture, controls, originals, store, destination, options]: ArchiveInputs) {
   const cancel = new AbortController(), abort = () => cancel.abort(options.signal?.reason);
   options.signal?.addEventListener('abort', abort, { once: true });
   let pipeline: Promise<void> | undefined;
   try {
     checkAbort(options.signal);
-    const manifest = controls.manifest.slice(), checksum = controls.checksum.slice(), control = readManifestControl(manifest, checksum);
-    if (!['teamWorkspace', 'contribution', 'backup', 'clean', 'review'].includes(control.manifest.purpose)) fail('zip-purpose');
+    const { manifest: input, checksum: sum } = controls;
+    if (!(input instanceof Uint8Array) || input.length > L.controlBytes || !(sum instanceof Uint8Array) || sum.length !== 64) fail('control-bytes');
+    const manifest = new Uint8Array(input), checksum = new Uint8Array(sum), control = readManifestControl(manifest, checksum);
+    const allowed = scope === 'causal' ? ['teamWorkspace', 'contribution', 'backup'] : ['teamWorkspace', 'contribution', 'backup', 'clean', 'review'];
+    if (!allowed.includes(control.manifest.purpose)) fail('zip-purpose');
     const source = originals.map(e => {
       if ('bytes' in e) { const bytes = e.bytes.slice(); return { path: e.path, sha256: packageByteHash(bytes), byteLength: bytes.length, read: () => bytes }; }
       return { path: e.path, sha256: e.sha256, byteLength: e.byteLength, read: e.read };

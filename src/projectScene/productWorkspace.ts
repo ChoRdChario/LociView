@@ -324,8 +324,10 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
           const snapshot = host.authority.read();
           const anchor = next.photoContext && next.selectedId ? sceneMembers(snapshot, next.sceneId).anchors.get(next.selectedId) : undefined;
           const photo = anchor?.kind === 'value' && anchor.value.kind === 'asset' && next.selectedId &&
-            next.available && !next.readOnly && snapshot.state.token === next.token && host.mode?.current === 'edit'
+            next.available && (!next.readOnly || next.recordEdit && next.visible === false) &&
+            snapshot.state.token === next.token && host.mode?.current === 'edit'
             ? { token: next.token, sceneId: next.sceneId, captionId: next.selectedId, assetId: anchor.value.assetId,
+              previousToken: next.previousRecordToken,
               assetFrameId: anchor.value.assetFrameId, returning: next.photoContext === 'return' } : undefined;
           const setActive = (active: boolean) => {
             if (photo) runtime.setActive(active, photo);
@@ -386,6 +388,7 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
           renderedInput = input;
           runtime.setPinPointerActive?.(pointerHeld || !!next.windowMoving); setActive(true);
         },
+        isDragging: () => runtime.isDragging?.() ?? observation().dragging,
         read: observation, target, setPointDiameter: (assetId, diameter) => runtime.setPointDiameter?.(assetId, diameter), pointDiameter: assetId => runtime.pointDiameter?.(assetId) ?? 3,
         revealPin(captionId, destination) {
           return !closed && !!rendered && rendered.token === read().token && runtime.revealPin?.(rendered, captionId, destination) === true;

@@ -5,11 +5,11 @@ import type { OutputCleanupRead } from './outputCleanupRead';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import { checkRequiredCapabilities } from '../projectMetadata/requiredCapabilities';
 import { fail, type MetadataLimits } from '../projectMetadata/format';
-import { json, newId, readReceipt, runBoundedWorkers, technicalId, withMetadataRead, writeReceipt } from '../projectMetadata/persistence';
+import { hasBackupLease, json, newId, readReceipt, runBoundedWorkers, technicalId, withBackupPhase, withMetadataRead, writeReceipt } from '../projectMetadata/persistence';
 import { ProjectMetadataSource } from '../projectMetadata/source';
 import { PACKAGE_LIMITS as L, type EvidenceRef } from './contract';
 import { packageByteHash, readManifestControl, canonicalControl } from './manifest';
-import { BackupArchive, prepareBackupManifest } from './backupArchive';
+import { BackupArchive, prepareBackupEntries } from './backupArchive';
 import { BackupSourceCapture } from './backupSource';
 import { backupEncode, inspectBackupOriginals } from './backupEvidence';
 import { packageSourceLimits } from './contributionEvidence';
@@ -28,7 +28,8 @@ export interface BackupFileHandoff {
   readonly id: string; readonly token: string; readonly archive: Readonly<EvidenceRef>; readonly blob: Blob;
 }
 export type BackupFileObserver = (file: BackupFileHandoff) => void;
-interface Inputs { manifest: Uint8Array; originals: readonly { path: string; bytes: Uint8Array }[]; description: Description }
+interface Original { path: string; bytes: Uint8Array; digest: EvidenceRef }
+interface Inputs { manifest: Uint8Array; originals: readonly Original[]; description: Description }
 type Artifact = { kind: 'artifactVerified'; archive: EvidenceRef; location: 'opfsArtifact'; sinkId: string };
 type Detail = Artifact | { kind: 'externalFileVerified'; archive: EvidenceRef; sinkId: string; profile: 'reselectedFileV1' } |
   { kind: 'cancelled'; stage: 'beforeArtifact' };
@@ -44,6 +45,101 @@ export function measureBackupOutput<T>(observer: BackupOutputTiming | undefined,
   if (!observer) return action();
   const started = performance.now();
   return action().finally(() => { try { observer(stage, performance.now() - started); } catch { /* Diagnostics have no authority. */ } });
+}
+
+/** §18.1. A completed manual save leaves only paths, charged sizes and IDs
+ * in its editor. No File, lease, archive or write authority survives. */
+type CompletedBackups = { paths: Set<string>; ids: Set<string>; sizes: Map<string, number> };
+const observations = new WeakMap<object, BackupObservation>();
+
+export class ManualBackupHistory {
+  private saved?: CompletedBackups;
+  private revision = 0;
+  clear() { this.saved = undefined; this.revision++; }
+  begin(fs: ProjectWorkspaceFS, lease: object) {
+    const previous = this.saved;
+    this.clear();
+    if (!hasBackupLease(fs, 'manual', lease)) return;
+    const revision = this.revision;
+    const observation = new BackupObservation(fs, lease, () => revision === this.revision, previous);
+    observations.set(lease, observation);
+    return () => {
+      const next = observation.result();
+      if (this.revision === revision) this.saved = next;
+      observations.delete(lease);
+    };
+  }
+}
+
+function observationFor(fs: ProjectWorkspaceFS, lease?: object) {
+  const current = lease && observations.get(lease);
+  if (current && current.owner !== fs) fail('output-owner');
+  return current;
+}
+
+class BackupObservation {
+  private listing?: Set<string>;
+  private readonly completed = new Set<string>();
+  private usedHistory = false;
+  private readonly bytes = new Map<string, number>();
+  private readonly measured = new Map<string, Map<string, number>>();
+
+  constructor(readonly owner: ProjectWorkspaceFS, private readonly lease: object,
+    private readonly current: () => boolean, private previous?: CompletedBackups) {}
+
+  assertLive() {
+    if (!hasBackupLease(this.owner, 'manual', this.lease)) fail('backup-phase-lease');
+    if (this.usedHistory && !this.current()) fail('output-stale');
+  }
+
+  /** Every slot, space and input check still obtains a fresh listing. A change
+   * at entry means full inspection. During generation it invalidates the job. */
+  check(paths: readonly string[]) {
+    this.assertLive();
+    const seen = new Set(paths);
+    if (seen.size !== paths.length || paths.length > L.entryCount) fail('output-space-budget');
+    const expected = this.listing ?? this.previous?.paths;
+    const same = expected?.size === seen.size && paths.every(p => expected.has(p));
+    if (this.listing && !same) fail('output-stale');
+    if (same && this.previous) {
+      for (const id of this.previous.ids) this.completed.add(id);
+      for (const [path, size] of this.previous.sizes) this.bytes.set(path, size);
+    }
+    this.previous = undefined;
+    this.listing = seen;
+    if (this.bytes.size) { this.usedHistory = true; this.assertLive(); }
+    return this.bytes;
+  }
+
+  has(id: string) {
+    if (!this.completed.has(id)) return false;
+    this.usedHistory = true;
+    this.assertLive();
+    return true;
+  }
+  expect(path: string) {
+    if (!this.listing || this.listing.has(path)) return fail('output-exists');
+    this.listing.add(path);
+  }
+  measure(id: string, path: string, size: number) {
+    if (this.completed.has(id)) return;
+    let row = this.measured.get(id);
+    if (!row) { row = new Map(); this.measured.set(id, row); }
+    row.set(path, size);
+  }
+  complete(id: string, expected: string[]) {
+    // A retried job can also contain an incomplete ZIP from an earlier attempt.
+    // Only a closed inventory may contribute sizes to the next operation.
+    const row = this.measured.get(id);
+    if (!row || row.size !== expected.length || !expected.every(path => row.has(path))) return;
+    for (const [path, size] of row) this.bytes.set(path, size);
+    this.completed.add(id);
+  }
+  result(): CompletedBackups | undefined {
+    this.assertLive();
+    if (!this.listing) return;
+    return { paths: this.listing, ids: this.completed, sizes: this.bytes };
+  }
 }
 
 /** Frozen manual backup. No base advancement, automatic promotion or restore authority. */
@@ -71,14 +167,18 @@ export class BackupOutputJob {
     return this.expectedRecords.value;
   }
   private buildRecords() {
-    const m = this.manifest(), capture = { schema: 'lociview-package-capture-1',
-      source: { identity: m.identity, metadataEnvelope: m.metadataEnvelope, heads: m.targetHeads }, sourceMetadata: ref(this.original('metadata.am')),
-      purpose: 'backup', scope: { kind: 'wholeProject' }, protectedInventory: ref(this.original('protected-inventory.json')),
-      exchangeBases: ref(this.original('exchange-bases.json')) };
-    const payloads = [...this.inputs.originals.map(e => ({ path: e.path, ...ref(e.bytes) })), ...m.blobs];
-    const prepared = { schema: 'lociview-package-output-1', capture: reference(capture), packageId: m.packageId,
-      manifest: ref(this.inputs.manifest), payloads, roots: { blobs: m.blobs.map(({ sha256, byteLength }) => ({ sha256, byteLength })),
-        evidence: unique([ref(this.inputs.manifest), reference(capture), ...this.inputs.originals.map(e => ref(e.bytes))]) } };
+    const m = this.manifest(), manifest = ref(this.inputs.manifest);
+    const { originals } = this.inputs;
+    const original = (path: string) => originals.find(e => e.path === path)?.digest ?? fail('output-input-missing');
+    const capture = { schema: 'lociview-package-capture-1',
+      source: { identity: m.identity, metadataEnvelope: m.metadataEnvelope, heads: m.targetHeads }, sourceMetadata: original('metadata.am'),
+      purpose: 'backup', scope: { kind: 'wholeProject' }, protectedInventory: original('protected-inventory.json'),
+      exchangeBases: original('exchange-bases.json') };
+    const captureRef = reference(capture);
+    const payloads = [...originals.map(e => ({ path: e.path, ...e.digest })), ...m.blobs];
+    const prepared = { schema: 'lociview-package-output-1', capture: captureRef, packageId: m.packageId,
+      manifest, payloads, roots: { blobs: m.blobs.map(({ sha256, byteLength }) => ({ sha256, byteLength })),
+        evidence: unique([manifest, captureRef, ...originals.map(e => e.digest)]) } };
     const start = { schema: 'lociview-package-job-start-1', jobId: this.id, operation: 'manualCheckpoint',
       prepared: reference(prepared), ...(this.label !== undefined ? { label: this.label } : {}) };
     return { capture, prepared, start };
@@ -86,25 +186,34 @@ export class BackupOutputJob {
   private index() { return { schema: 'lociview-backup-output-index-1', jobId: this.id, prepared: reference(this.records().prepared) }; }
   static prepare(fs: ProjectWorkspaceFS, capture: BackupSourceCapture, limits: MetadataLimits, version: string, label?: string) {
     checkedBackupLabel(label);
-    const { manifest } = prepareBackupManifest(capture, { packageId: `pkg_${newId()}`, createdByVersion: version });
-    return new BackupOutputJob(fs, newId(), limits, { manifest, originals: capture.originals().map(e => ({ path: e.path, bytes: e.read() })),
-      description: capture.description }, label);
+    const { controls, originals } = prepareBackupEntries(capture, { packageId: `pkg_${newId()}`, createdByVersion: version });
+    return new BackupOutputJob(fs, newId(), limits, { manifest: controls.manifest, description: capture.description,
+      originals: originals.map(({ path, read, sha256, byteLength }) => ({ path, bytes: read(), digest: { sha256, byteLength } })) }, label);
   }
   static async ids(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead, packagePaths?: readonly string[]) {
     return withMetadataRead(fs, undefined, ({ fs }) => this.idsDirect(fs, cleanup, packagePaths));
   }
-  private static async idsDirect(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead, packagePaths?: readonly string[]) {
+  private static async idsDirect(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead, packagePaths?: readonly string[], observation?: BackupObservation) {
     cleanup?.assertOwner(fs);
     const prefix = `${workspacePackageRoot(fs)}backup-output/`, ix = `${workspacePackageRoot(fs)}backup-output-index/`;
     const paths = [...await fs.list(prefix), ...(packagePaths ? packagePaths.filter(p => p.startsWith(ix)) : await fs.list(ix))]; if (paths.length > L.entryCount) return fail('output-job-budget');
-    const ids = new Set<string>(), toStat: { index: number; path: string }[] = [];
+    const charged = observation && packagePaths ? observation.check(packagePaths) : undefined;
+    if (charged && packagePaths) {
+      const listed = new Set(paths);
+      const expected = packagePaths.filter(p => p.startsWith(prefix) || p.startsWith(ix));
+      if (listed.size !== paths.length || expected.length !== paths.length || expected.some(p => !listed.has(p))) fail('output-stale');
+    }
+    const ids = new Set<string>(), toStat: { index: number; path: string; id: string }[] = [];
     for (const path of paths) {
       const indexed = path.startsWith(ix), tail = path.slice((indexed ? ix : prefix).length);
       if (!(indexed ? /^[0-9a-f]{32}\.json$/ : /^[0-9a-f]{32}\/(metadata\.am|manifest\.json|protected-inventory\.json|exchange-bases\.json|base-evidence\/sha256\/[0-9a-f]{64}|capture\.json|prepared\.json|start\.json|abandoned\.json|steps\/[0-9a-f]{64}\.json|artifacts\/[0-9a-f]{32}\.zip)$/).test(tail)) fail('output-path');
-      ids.add(tail.slice(0, 32)); if (!cleanup?.skipAttemptSize(fs, path)) toStat.push({ index: toStat.length, path });
+      const id = tail.slice(0, 32);
+      ids.add(id); if (!cleanup?.skipAttemptSize(fs, path)) toStat.push({ index: toStat.length, path, id });
     }
     const sizes = new Array<number | null>(toStat.length);
     await runBoundedWorkers(toStat, 4, async item => {
+      const known = charged?.get(item.path);
+      if (known !== undefined) { sizes[item.index] = known; return; }
       const f = await fs.readStream(item.path);
       sizes[item.index] = f && Number.isSafeInteger(f.size) && f.size >= 0 ? f.size : null;
     });
@@ -112,6 +221,7 @@ export class BackupOutputJob {
     for (const item of toStat) {
       const size = sizes[item.index] ?? null, path = item.path;
       if (size === null) return fail('output-input-missing');
+      observation?.measure(item.id, path, size);
       if (path.endsWith('.zip')) { if (size > L.archiveBytes) fail('output-space-budget'); }
       else if (path.endsWith('.am') || path.includes('/base-evidence/')) { if (size > L.sourceBytes) fail('output-space-budget'); }
       else if (size > L.controlBytes || (controls += size) > L.controlsBytes) fail('output-control-budget');
@@ -142,15 +252,21 @@ export class BackupOutputJob {
     return 'unstarted' as const;
   }
   /** Same owned observation only; standalone state/open remain fresh. */
-  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<BackupOutputJob>>) => Promise<Result>, packagePaths?: readonly string[]) {
+  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<BackupOutputJob>>) => Promise<Result>, packagePaths?: readonly string[], lease?: object) {
     const owned = { ...limits };
-    return withJobDiscovery<OutputJobRead<BackupOutputJob>, Result>(() => this.ids(fs, undefined, packagePaths), async id => {
+    const observation = lease && observations.get(lease);
+    const discover = () => observation ? this.idsDirect(fs, undefined, packagePaths, observation) : this.ids(fs, undefined, packagePaths);
+    return withJobDiscovery<OutputJobRead<BackupOutputJob>, Result>(discover, async id => {
       const state = await this.stateKnown(fs, id, owned);
       if (state !== 'started') return { state };
       const { job, steps } = await this.openStarted(fs, id, owned);
       await job.validateCompletionFromSteps(steps);
+      if (observation) job.observeCompletion(observation, steps);
       return { state, job, kinds: Object.freeze(steps.map(step => step.detail.kind)) };
     }, action);
+  }
+  static previouslyCompleted(owner: ProjectWorkspaceFS, lease: object | undefined, id: string) {
+    return observationFor(owner, lease)?.has(id) === true;
   }
   private static abandonment(id: string) { return { schema: 'lociview-backup-output-abandoned-1', jobId: id, stage: 'beforeStart' }; }
   static async abandon(fs: ProjectWorkspaceFS, id: string, limits: MetadataLimits) {
@@ -169,11 +285,12 @@ export class BackupOutputJob {
     };
     const manifest = await bytes('manifest.json', L.controlBytes), control = readManifestControl(manifest, new TextEncoder().encode(packageByteHash(manifest)));
     const m = control.manifest; if (m.purpose !== 'backup' || m.memo !== undefined) return fail('output-purpose');
-    const originals: { path: string; bytes: Uint8Array }[] = [];
+    const originals: Original[] = [];
     for (const entry of control.entries.slice(2, 5 + m.baseEvidence.length)) {
       const value = await bytes(entry.path, entry.path === 'metadata.am' || entry.path.startsWith('base-evidence/') ? L.sourceBytes : L.controlBytes);
-      if (json(ref(value)) !== json({ sha256: entry.sha256, byteLength: entry.byteLength })) fail('output-input-binding');
-      originals.push({ path: entry.path, bytes: value });
+      const digest = ref(value);
+      if (json(digest) !== json({ sha256: entry.sha256, byteLength: entry.byteLength })) fail('output-input-binding');
+      originals.push({ path: entry.path, bytes: value, digest });
     }
     const source = ProjectMetadataSource.fromFullSource(originals[0]!.bytes, { identity: m.identity, envelope: m.metadataEnvelope }, packageSourceLimits(limits));
     const evidence = m.baseEvidence.map((reference, i) => ({ reference, bytes: originals[i + 3]!.bytes }));
@@ -188,25 +305,45 @@ export class BackupOutputJob {
   }
   frozenBases() { return structuredClone(this.inputs.description.table); }
   frozenInventory() { return structuredClone(this.inputs.description.inventory); }
-  async persist(timing?: BackupOutputTiming) {
+  // Expectations belong to this frozen job. Physical reads are always fresh.
+  private payloads(): Original[] {
+    return [{ path: 'manifest.json', bytes: this.inputs.manifest, digest: this.records().prepared.manifest }, ...this.inputs.originals];
+  }
+  private inputPaths() {
+    return [...this.payloads().map(entry => this.path(entry.path)),
+      ...Object.keys(this.records()).map(name => this.path(`${name}.json`)), indexPath(this.fs, this.id)];
+  }
+  private observeCompletion(history: BackupObservation, steps: Step[]) {
+    const artifact = steps[0]?.detail;
+    if (artifact?.kind !== 'artifactVerified') return;
+    history.complete(this.id, [...this.inputPaths(), this.path(`artifacts/${artifact.sinkId}.zip`),
+      ...steps.map(step => this.path(`steps/${reference(step).sha256}.json`))]);
+  }
+  async persist(timing?: BackupOutputTiming, manualLease?: object) {
     const measure = <T>(stage: Parameters<BackupOutputTiming>[0], action: () => Promise<T>) => measureBackupOutput(timing, stage, action);
     this.fs.mutationAuthority.assertWorkspaceWriteAuthorized();
     await measure('persist-slot', async () => {
       if ((await this.fs.list(this.path(''))).length || await this.fs.exists(indexPath(this.fs, this.id))) fail('output-exists');
     });
-    await measure('persist-space', () => assertOutputSpace(this.fs, workspacePackageRoot(this.fs), this.inputs.manifest.length + this.inputs.originals.reduce((n, e) => n + e.bytes.length, 0)));
-    for (const { path, bytes } of [{ path: 'manifest.json', bytes: this.inputs.manifest }, ...this.inputs.originals]) {
-      await measure('persist-payload-write', () => this.fs.writeBytes(this.path(path), bytes));
-      await measure('persist-payload-readback', async () => {
-        const stored = await this.fs.readBytes(this.path(path)); if (!stored || json(ref(stored)) !== json(ref(bytes))) fail('output-input-readback');
-      });
-    }
-    const { capture, prepared, start } = this.records();
-    for (const [name, value] of [['capture', capture], ['prepared', prepared]] as const)
-      await measure(`persist-${name}`, () => writeReceipt(this.fs, this.path(`${name}.json`), value, this.limits));
+    const history = observationFor(this.fs, manualLease);
+    await measure('persist-space', () => assertOutputSpace(this.fs, workspacePackageRoot(this.fs),
+      this.inputs.manifest.length + this.inputs.originals.reduce((n, e) => n + e.bytes.length, 0), history));
+    const payloads = this.payloads(), { capture, prepared, start } = this.records();
+    await withBackupPhase(this.fs, manualLease, { kind: 'inputs', jobId: this.id, entries: payloads.length + 2 }, async files => {
+      history?.assertLive();
+      for (const { path, bytes, digest } of payloads) {
+        await measure('persist-payload-write', () => files.writeBytes(this.path(path), bytes));
+        await measure('persist-payload-readback', async () => {
+          const stored = await files.readBytes(this.path(path)); if (!stored || json(ref(stored)) !== json(digest)) fail('output-input-readback');
+        });
+      }
+      for (const [name, value] of [['capture', capture], ['prepared', prepared]] as const)
+        await measure(`persist-${name}`, () => writeReceipt(files, this.path(`${name}.json`), value, this.limits));
+    });
     await measure('persist-index', () => writeReceipt(this.fs, indexPath(this.fs, this.id), this.index(), this.limits));
     await measure('persist-start', () => writeReceipt(this.fs, this.path('start.json'), start, this.limits));
     // No second aggregate original copy; callers reopen independently for cold recovery.
+    if (history) for (const path of this.inputPaths()) history.expect(path);
     return this;
   }
   async steps(): Promise<Step[]> {
@@ -247,7 +384,9 @@ export class BackupOutputJob {
     if (rows.some(s => s.detail.kind === 'cancelled')) return fail('output-cancelled');
     const step: Step = { schema: 'lociview-package-job-step-1', jobId: this.id, start: reference(this.records().start),
       previous: rows.length ? reference(rows.at(-1)) : null, detail };
-    await writeReceipt(this.fs, this.path(`steps/${reference(step).sha256}.json`), step, this.limits); await this.steps();
+    const path = this.path(`steps/${reference(step).sha256}.json`);
+    await writeReceipt(this.fs, path, step, this.limits); await this.steps();
+    return { path, step, size: encode(step).length };
   }
   async artifactReceipt() {
     return this.readArtifactStep((await this.steps()).find(s => s.detail.kind === 'artifactVerified'));
@@ -275,15 +414,17 @@ export class BackupOutputJob {
   private async validateCompletionFromSteps(rows: readonly Step[]) {
     const artifact = rows.find(s => s.detail.kind === 'artifactVerified'); if (artifact) await this.readArtifactStep(artifact);
   }
-  private async validateInputs(signal?: AbortSignal) {
+  private async validateInputs(signal?: AbortSignal, history?: BackupObservation) {
     checkAbort(signal);
     // Sequential readback: the warm path must not hide loss behind its memory copy.
     const id = this.id, limits = { ...this.limits };
-    const originals = [{ path: 'manifest.json', bytes: this.inputs.manifest }, ...this.inputs.originals]
-      .map(entry => ({ path: this.path(entry.path), expected: ref(entry.bytes) }));
+    const originals = this.payloads().map(entry => ({ path: this.path(entry.path), expected: entry.digest }));
     const records = Object.entries(this.records()).map(([name, value]) => ({ path: this.path(`${name}.json`), expected: json(value) }));
     await withMetadataRead(this.fs, undefined, async ({ fs }) => {
-      if (await BackupOutputJob.state(fs, id, limits) !== 'started') fail('output-unstarted');
+      if (history) {
+        const ids = await BackupOutputJob.idsDirect(fs, undefined, await fs.list(workspacePackageRoot(fs)), history);
+        if (!ids.includes(id) || await BackupOutputJob.stateKnown(fs, id, limits) !== 'started') fail('output-unstarted');
+      } else if (await BackupOutputJob.state(fs, id, limits) !== 'started') fail('output-unstarted');
       for (const entry of originals) {
         checkAbort(signal);
         const file = await fs.readStream(entry.path);
@@ -298,33 +439,44 @@ export class BackupOutputJob {
     // Cancellation during the closing structural audit also prevents publication.
     checkAbort(signal);
   }
-  async generate(store: OriginBlobStore, signal?: AbortSignal, timing?: BackupOutputTiming, captureFile?: BackupFileObserver) {
+  async generate(store: OriginBlobStore, signal?: AbortSignal, timing?: BackupOutputTiming, captureFile?: BackupFileObserver, manualLease?: object) {
     const measure = <T>(stage: Parameters<BackupOutputTiming>[0], action: () => Promise<T>) => measureBackupOutput(timing, stage, action);
-    await measure('inputs-before', () => this.validateInputs(signal));
+    const history = observationFor(this.fs, manualLease);
+    await measure('inputs-before', () => this.validateInputs(signal, history));
     const currentSteps = await this.steps();
     if (currentSteps.some(s => s.detail.kind === 'artifactVerified')) { await this.artifact(); return; }
     if (currentSteps.length) return fail('output-cancelled');
     const m = this.manifest(), options = { packageId: m.packageId, createdByVersion: m.createdByVersion };
     const controls = { manifest: this.inputs.manifest, checksum: new TextEncoder().encode(packageByteHash(this.inputs.manifest)) };
-    await measure('space', () => assertOutputSpace(this.fs, workspacePackageRoot(this.fs), readManifestControl(controls.manifest, controls.checksum).archiveByteLength));
+    await measure('space', () => assertOutputSpace(this.fs, workspacePackageRoot(this.fs), readManifestControl(controls.manifest, controls.checksum).archiveByteLength, history));
     const sinkId = newId(), path = this.path(`artifacts/${sinkId}.zip`); if (await this.fs.exists(path)) return fail('output-sink-exists');
-    const bridge = new TransformStream<Uint8Array, Uint8Array>(), cancel = new AbortController(), abort = () => cancel.abort(signal?.reason);
-    signal?.addEventListener('abort', abort, { once: true }); if (signal?.aborted) abort();
-    const generated = await measure('stream-close', async () => {
-      const writing = this.fs.writeStream(path, bridge.readable); void writing.catch(e => cancel.abort(e));
-      const originals = this.inputs.originals.map(e => ({ path: e.path, ...ref(e.bytes), read: () => e.bytes.slice() }));
-      const generating = writeCausalArchive({ blobs: m.blobs, bodyRefs: this.inputs.description.bodyRefs }, controls, originals, store, bridge.writable, { ...options, signal: cancel.signal, timing });
-      try { const [, result] = await Promise.all([writing, generating]); return result; }
-      catch (error) { cancel.abort(error); await Promise.allSettled([writing, generating]); throw error; }
-      finally { signal?.removeEventListener('abort', abort); }
-    });
+    const generated = await measure('stream-close', () => withBackupPhase(this.fs, manualLease,
+      { kind: 'archive', jobId: this.id, sinkId }, async files => {
+        checkAbort(signal);
+        history?.assertLive();
+        const bridge = new TransformStream<Uint8Array, Uint8Array>(), cancel = new AbortController(), abort = () => cancel.abort(signal?.reason);
+        signal?.addEventListener('abort', abort, { once: true });
+        const writing = files.writeStream(path, bridge.readable); void writing.catch(e => cancel.abort(e));
+        const originals = this.inputs.originals.map(e => ({ path: e.path, ...e.digest, read: () => e.bytes.slice() }));
+        const generating = writeCausalArchive({ blobs: m.blobs, bodyRefs: this.inputs.description.bodyRefs }, controls, originals, store, bridge.writable, { ...options, signal: cancel.signal, timing });
+        try { const [, result] = await Promise.all([writing, generating]); return result; }
+        catch (error) { cancel.abort(error); await Promise.allSettled([writing, generating]); throw error; }
+        finally { signal?.removeEventListener('abort', abort); }
+      }));
     const inspected = await measure('artifact-inspect', async () => {
       const file = await this.fs.readStream(path); if (!file?.blob || file.size !== generated.byteLength) return fail('output-close-unverified');
       return BackupArchive.inspect(await file.blob(), this.limits, signal);
     });
     if (inspected.archive.sha256 !== generated.sha256 || inspected.archive.byteLength !== generated.byteLength || json(inspected.archive.control.manifest) !== json(m)) return fail('output-readback');
-    await measure('inputs-after', () => this.validateInputs(signal));
-    await measure('receipt', () => this.append({ kind: 'artifactVerified', archive: { sha256: generated.sha256, byteLength: generated.byteLength }, location: 'opfsArtifact', sinkId }));
+    history?.expect(path);
+    await measure('inputs-after', () => this.validateInputs(signal, history));
+    history?.assertLive();
+    const receipt = await measure('receipt', () => this.append({ kind: 'artifactVerified', archive: { sha256: generated.sha256, byteLength: generated.byteLength }, location: 'opfsArtifact', sinkId }));
+    if (history && receipt) {
+      history.expect(receipt.path);
+      history.measure(this.id, receipt.path, receipt.size);
+      this.observeCompletion(history, [receipt.step]);
+    }
     if (captureFile && !signal?.aborted) captureFile(Object.freeze({ id: this.id, token: this.source.token,
       archive: Object.freeze({ sha256: inspected.archive.sha256, byteLength: inspected.archive.byteLength }), blob: inspected.archive.sourceSnapshot() }));
   }

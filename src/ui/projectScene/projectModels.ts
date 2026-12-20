@@ -240,7 +240,7 @@ export function createProjectModels(document: Document, host: ProjectPanelHost):
   const alignment = make('details'); alignment.setAttribute('aria-label', '基準・リセット'); alignment.append(make('summary', '基準・リセット'));
   const pivotLabel = make('label', '回転・拡縮の基準'), pivotSelect = make('select'); pivotSelect.setAttribute('aria-label', '回転・拡縮の基準');
   for (const [value, label] of [['origin', 'モデルの原点'], ['centre', 'モデルの中心']]) { const option = make('option', label); option.value = value!; pivotSelect.append(option); } pivotLabel.append(pivotSelect);
-  pivotSelect.addEventListener('change', () => { if (host.block('models') || composing || host.viewport().read().dragging) return;
+  pivotSelect.addEventListener('change', () => { if (host.block('models') || composing || (host.viewport().isDragging?.() ?? host.viewport().read().dragging)) return;
     pivot = pivotSelect.value === 'centre' ? 'centre' : 'origin'; const details = memory().assetId ? host.ports.modelDetails(host.source().sceneId, memory().assetId!) : null;
     if (edit) { const { pivotAsset: _, ...rest } = edit; edit = { ...rest, ...(pivot === 'centre' && details?.boundsAsset ? { pivotAsset: boundsCentre(details.boundsAsset) } : {}) }; } host.changed();
   });
@@ -327,7 +327,7 @@ export function createProjectModels(document: Document, host: ProjectPanelHost):
     begin.disabled = !!block || ownInput() || !details || !visible || !!scopeIssue || referenceSelected;
     setReference.disabled = !!block || ownInput() || !details || !visible;
     clearReference.hidden = !reference; clearReference.disabled = !!host.block('models', false) || ownInput();
-    pivotSelect.value = pivot; pivotSelect.disabled = !!block || composing || host.viewport().read().dragging || !!fileScope || !!deletion;
+    pivotSelect.value = pivot; pivotSelect.disabled = !!block || composing || (host.viewport().isDragging?.() ?? host.viewport().read().dragging) || !!fileScope || !!deletion;
     const name = reference ? provider.details.mutable.assetsById[reference.assetId]?.label : undefined;
     referenceNote.textContent = referenceChanged ? '基準モデルの配置が変わっています。基準を選び直してください。' : reference ? `基準：${name?.kind === 'value' ? name.value : 'モデル名を確認'}` : '';
     fit.disabled = !!block || ownInput() || !!scopeIssue || !visible || !details?.boundsAsset || !referenceDetails?.boundsAsset || referenceChanged || referenceSelected;

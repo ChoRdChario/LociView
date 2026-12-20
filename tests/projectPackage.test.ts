@@ -991,6 +991,8 @@ describe('complete backup originals and ZIP (not durable checkpoint or restore)'
     expect(streams).not.toHaveBeenCalled();
     const read = await host.read(), changed = { read: vi.fn().mockResolvedValueOnce(read).mockResolvedValue({ ...read, publication: 'changed' }) };
     await expect(BackupSourceCapture.prepareManualOutput(changed, f.source.token, f.bases, store, metadataLimits)).rejects.toThrow('publication-changed');
+    const disappearing = { read: async () => { Reflect.deleteProperty(disappearing, 'read'); return read; } };
+    await expect(BackupSourceCapture.prepareManualOutput(disappearing, f.source.token, f.bases, store, metadataLimits)).rejects.toThrow();
     const bases = { ...f.bases, snapshot: vi.fn().mockResolvedValueOnce({ records: f.rows }).mockResolvedValue({ records: [] }) };
     await expect(BackupSourceCapture.prepareManualOutput(host, f.source.token, bases, store, metadataLimits)).rejects.toThrow('bases-changed');
   });
@@ -1028,6 +1030,12 @@ describe('complete backup originals and ZIP (not durable checkpoint or restore)'
     const reopened = await BackupArchive.inspect((await output(capture, f.store)).file, metadataLimits);
     expect(reopened.description.table.records).toEqual([]); expect(reopened.description.baseEvidence).toEqual([]);
     expect(reopened.source.originalChanges()).toEqual(target.originalChanges()); expect(reopened.source.heads).toHaveLength(2);
+    const changes = target.originalChanges().map(bytes => A.decodeChange(bytes));
+    expect(reopened.source.originalCounts).toEqual({
+      operations: changes.reduce((sum, change) => sum + change.ops.length, 0),
+      dependencies: changes.reduce((sum, change) => sum + change.deps.length, 0),
+    });
+    expect(Object.isFrozen(reopened.source.originalCounts)).toBe(true);
     expect((await reopened.source.inspectOriginal({ maxNodes: L.inspectionNodes, maxWork: L.inspectionWork })).candidates.fields.find(f => f.path.join('/') === `captionsById/${id('cap')}/title`)!.candidates).toHaveLength(2);
   });
   it('refuses stale Session/base capture, unsupported source and missing/corrupt originals or bodies', async () => {

@@ -1,4 +1,3 @@
-import * as A from '@automerge/automerge/slim';
 import { checkRequiredCapabilities, PORTABLE_MEDIA_CAPABILITY, SCENE_PLACEMENT_CAPABILITY } from '../projectMetadata/requiredCapabilities';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import type { ProjectWorkspaceFS } from '../platform/fs';
@@ -188,7 +187,8 @@ export class WorkspaceBaseStore {
       const source = ProjectMetadataSource.fromFullSource(metadataBytes, { identity: r.identity, envelope: r.metadataEnvelope }, project ? packageSourceLimits(this.limits) : this.limits);
       checkRequiredCapabilities(m.requiredCapabilities, source.requiredCapabilities);
       if (json(source.heads) !== json(r.declaredHeads)) fail('receive-base-heads');
-      for (const bytes of source.originalChanges()) { const change = A.decodeChange(bytes); dependencies += change.deps.length; operations += change.ops.length; }
+      dependencies += source.originalCounts.dependencies;
+      operations += source.originalCounts.operations;
       if (dependencies > L.dependencyReferences || operations > 100_000) fail('receive-base-budget');
       const inspection = await source.inspectOriginal({ maxNodes: L.inspectionNodes - sourceNodes, maxWork: L.inspectionWork - sourceWork });
       sourceWork += inspection.workUsed; sourceNodes += inspection.nodesUsed;

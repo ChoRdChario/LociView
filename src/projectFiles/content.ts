@@ -15,19 +15,18 @@ import { PersistentContentVerifier, type ContentEvidenceTiming } from '../projec
 import { blobInventory } from '../projectMetadata/blobInventory';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import type { MetadataMediaPort } from '../projectMetadata/session';
-import { digest, digestOwned, newId, runBoundedWorkers, textPreparationFS, type MetadataReadPorts } from '../projectMetadata/persistence';
+import { digestOwned, newId, runBoundedWorkers, textPreparationFS, withBackupPhase, type MetadataReadPorts } from '../projectMetadata/persistence';
 import type { StoredBlobRef } from '../projectMetadata/blobStore';
-import { inspectValidationGlb, inspectValidationJpegGlb, inspectFreshValidationGlb, inspectOwnedRestoreGlb, RestoredTextureChecks, type TextureInspection, type ValidatedGlb } from './glb';
+import { inspectFreshValidationGlb, inspectOwnedRestoreGlb, RestoredTextureChecks, type TextureInspection, type ValidatedGlb } from './glb';
 import { inspectOccurrenceGlb, inspectOccurrenceJpegGlb } from './glbOccurrences';
 import { nativePointSourceProfile, nativeProxySourceProfile, nativeSpatialModelBounds } from './nativeSpatial';
 import { meshSourceDeclarations, meshSourceFormat, type MeshSourceFormat } from '../domain/meshSource';
 import { classifyMeshSource, inspectMeshSource, meshSourceProfile } from './meshSource';
-import { validationGlbUsesJpeg } from './glb';
 import { inspectPointPly, isPointPly, isPointModel, isGsModel, isGlbModel, pointSourceProfile, pointSourceMediaType, type ValidatedModel } from './pointPly';
 import { gsSourceProfile, inspectGsPly, inspectGsPlyFile, captureGsBlob, gsBlobStream, hasGsPlySignature } from './gsPly';
 import { inspectRestoreSource, type PngDecoder } from './png';
 import type { JpegDecoder } from './jpeg';
-import { fileError, fileObject, validationGlbProfile, occurrenceGlbProfile, jpegGlbProfile, occurrenceJpegGlbProfile, validationMetadataLimits, projectFilePolicy, type FileValidationLimits, type ProjectFilePolicy, type ProjectFilePolicyInput } from './validation';
+import { fileBlob, fileError, fileObject, validationGlbProfile, occurrenceGlbProfile, jpegGlbProfile, occurrenceJpegGlbProfile, validationMetadataLimits, projectFilePolicy, type FileValidationLimits, type ProjectFilePolicy, type ProjectFilePolicyInput } from './validation';
 import { identityPlacement, prepareValidationModel, prepareValidationMedia, sealValidationRecord, validationFileLabel, type ValidationFile, type ValidationModelFile, type GsModelPreparation } from './initialProject';
 
 export async function readValidationBody(file: WorkspaceReadableFile, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
@@ -61,6 +60,16 @@ export class ValidationContent implements MetadataMediaPort {
     this.restoredTextures = mode ?? new RestoredTextureChecks(this.decode, this.jpeg);
     try { return await initialize(); }
     finally { this.restoredTextures = undefined; }
+  }
+
+  /** Only receipt writes use the short-lived destination. CAS and input readers keep their owners. */
+  withRestoreEvidence(lease: object, count: number, action: (content: ValidationContent) => Promise<void>) {
+    return withBackupPhase(this.fs, lease, { kind: 'evidence', entries: count }, (files, live) => {
+      if (!live) return action(this);
+      const scoped = new ValidationContent(files, this.store, this.policy, this.decode, live, this.jpeg, this.photo, this.mediaDecoders);
+      scoped.restoredTextures = this.restoredTextures;
+      return action(scoped);
+    });
   }
 
   get rasterResources() { return this.decode?.rasterResources; }
@@ -118,7 +127,7 @@ export class ValidationContent implements MetadataMediaPort {
   async stagePreparedModel(record: JsonObject): Promise<void> {
     this.fs.mutationAuthority.assertWorkspaceWriteAuthorized();
     const { body } = this.preparedModel(record);
-    await this.store.put(body.file ? gsBlobStream(body.file) : new Blob([body.bytes.slice().buffer]).stream(), body.ref.mediaType, body.ref);
+    await this.store.put(body.file ? gsBlobStream(body.file) : fileBlob(body.bytes).stream(), body.ref.mediaType, body.ref);
   }
   private modelDeclaration(record: JsonObject) { return validationModelDeclaration(record); }
   /** Kept GLB-specific for existing converter/decoder clients. */
@@ -153,14 +162,14 @@ export class ValidationContent implements MetadataMediaPort {
         return checked;
       }, signal, { readOnly });
       model = opened.kind === 'verified' ? opened.result :
-        await inspectDeclaredValidationModel(record, await readValidationBody(opened.file, this.limits.maxFileBytes, signal),
+        await inspectOwnedValidationModel(record, await readValidationBody(opened.file, this.limits.maxFileBytes, signal),
           this.policy, this.decode, this.jpeg, 'saved', signal);
     } else {
       const file = await (readOnly ? this.store.openReadOnly(blob) : this.store.open(blob));
       model = record.contentKind === 'gaussianSplat' && file.blob ? await inspectDeclaredValidationBlob(record, await file.blob(), this.policy) :
         this.restoredTextures && !readOnly && !signal
           ? await this.inspectModel(record, await readValidationBody(file, this.limits.maxFileBytes), 'stored')
-          : await inspectDeclaredValidationModel(record, await readValidationBody(file, this.limits.maxFileBytes, signal),
+          : await inspectOwnedValidationModel(record, await readValidationBody(file, this.limits.maxFileBytes, signal),
             this.policy, this.decode, this.jpeg, 'saved', signal, readOnly ? undefined : photoReturnJpeg, textures);
     }
     signal?.throwIfAborted();
@@ -208,14 +217,7 @@ export class ValidationContent implements MetadataMediaPort {
     // Admission and persisted read-back are independent. Only stored reads can
     // reuse the existing successful dimension checks from this initialization.
     const checks = phase === 'stored' || this.restoredTextures === 'structure' ? this.restoredTextures : undefined;
-    if (phase && this.restoredTextures && record.role === 'meshPrimary') {
-      const jpeg = same(record.formatProfile, await jpegGlbProfile());
-      if (jpeg || same(record.formatProfile, await validationGlbProfile())) {
-        await validationModelDeclaration(record);
-        return inspectOwnedRestoreGlb(bytes, this.limits, this.decode, this.jpeg, jpeg, checks);
-      }
-    }
-    return inspectDeclaredValidationModel(record, bytes, this.policy, this.decode, this.jpeg, 'saved', undefined, undefined, checks);
+    return inspectOwnedValidationModel(record, bytes, this.policy, this.decode, this.jpeg, 'saved', undefined, undefined, checks);
   }
   /** Original incoming record and immutable range, no ID allocation or storage/evidence writes. */
   async inspectReceived(input: ContentRequest, file: Blob, displayFile?: Blob) {
@@ -228,13 +230,13 @@ export class ValidationContent implements MetadataMediaPort {
     if (request.fact === 'media') this.imageDeclaration(record); else await this.modelDeclaration(record);
     if(request.fact!=='media'&&record.contentKind==='gaussianSplat')return this.execute(request,{model:await inspectDeclaredValidationBlob(record,file,this.policy)});
     const bytes = await readValidationBody({ size: file.size, stream: () => file.stream() }, this.limits.maxFileBytes);
-    if (await digest(bytes) !== ref.digest) return fileError('受信する本体が一致しません。');
+    if (await digestOwned(bytes) !== ref.digest) return fileError('受信する本体が一致しません。');
     if (request.fact === 'media') {
       const display = portableDisplay(record);
       if (display) {
         if (!(displayFile instanceof Blob) || displayFile.size !== display.blob.byteLength) return fileError('表示用画像の本体が不足しています。');
         const raster = await readValidationBody({ size: displayFile.size, stream: () => displayFile.stream() }, this.limits.maxFileBytes);
-        if (await digest(raster) !== display.blob.digest) return fileError('表示用画像の本体が一致しません。');
+        if (await digestOwned(raster) !== display.blob.digest) return fileError('表示用画像の本体が一致しません。');
         await inspectPortableHeic(bytes, raster, display, this.limits, this.decode);
       } else await this.inspectImage(bytes, ref);
       return this.execute(request, { image: bytes });
@@ -325,7 +327,7 @@ export class ValidationContent implements MetadataMediaPort {
     const prepared = this.preparedImages.get(record.id as string);
     if (prepared) {
       if (!same(record, prepared.record)) return fileError('追加するメディアの情報が一致しません。');
-      for (const body of prepared.blobs) await this.store.put(new Blob([body.bytes.slice().buffer]).stream(), body.ref.mediaType, body.ref);
+      for (const body of prepared.blobs) await this.store.put(fileBlob(body.bytes).stream(), body.ref.mediaType, body.ref);
     }
     // Existing catalog choices are already saved; new selections stage exact owned bytes.
     const result = await this.verifier(true).verify({ token, fact: 'media', records: [record], context: {} }) as { outcome: string };
@@ -400,14 +402,15 @@ export class ValidationContent implements MetadataMediaPort {
   async retained(record: JsonObject, preparation?: MetadataReadPorts): Promise<boolean> {
     return this.verifier(false, undefined, preparation).hasEvidence({ token: 'retained-media', fact: 'media', records: [record], context: {} });
   }
-  verifier(allowNewEvidence: boolean, timing?: ContentEvidenceTiming, preparation?: MetadataReadPorts): PersistentContentVerifier {
+  verifier(allowNewEvidence: boolean, timing?: ContentEvidenceTiming, preparation?: MetadataReadPorts, singleReceipt = false,
+    presentBody?: Parameters<typeof blobInventory>[3]): PersistentContentVerifier {
     if (preparation && allowNewEvidence) throw Error('text-preparation-read-only');
     const fs = preparation ? textPreparationFS(this.fs, preparation) : this.fs;
     const existing = preparation && this.textVerifiers.get(preparation);
     if (existing) return existing;
     const executor: ProjectContentVerifier = { scope: 'development-validation', verify: q => this.execute(q) };
     const verifier = new PersistentContentVerifier(fs, validationMetadataLimits, executor, 'validation-glb-png-executor-1',
-      blobInventory(this.store, validationMetadataLimits, preparation), allowNewEvidence, timing, preparation);
+      blobInventory(this.store, validationMetadataLimits, preparation, presentBody), allowNewEvidence, timing, preparation, singleReceipt);
     if (preparation) this.textVerifiers.set(preparation, verifier);
     return verifier;
   }
@@ -480,6 +483,14 @@ export async function validationModelDeclaration(record: JsonObject, use: 'saved
 export async function inspectDeclaredValidationModel(record: JsonObject, bytes: Uint8Array, budget: ProjectFilePolicyInput,
   png?: PngDecoder, jpeg?: JpegDecoder, use: 'saved' | 'review' = 'saved', signal?: AbortSignal, photoReturnJpeg?: JpegDecoder,
   restored?: TextureInspection): Promise<ValidatedModel> {
+  if (bytes.length > projectFilePolicy(budget).nonGs.maxFileBytes) return fileError('大きなGSは元ファイルから選択してください。');
+  return inspectOwnedValidationModel(record, new Uint8Array(bytes), budget, png, jpeg, use, signal, photoReturnJpeg, restored);
+}
+
+/** Internal only. The caller transfers an exclusive, freshly read byte array. */
+export async function inspectOwnedValidationModel(record: JsonObject, bytes: Uint8Array<ArrayBuffer>, budget: ProjectFilePolicyInput,
+  png?: PngDecoder, jpeg?: JpegDecoder, use: 'saved' | 'review' = 'saved', signal?: AbortSignal, photoReturnJpeg?: JpegDecoder,
+  restored?: TextureInspection): Promise<ValidatedModel> {
   const policy=projectFilePolicy(budget), limits=policy.nonGs;
   if(bytes.length>limits.maxFileBytes)return fileError('大きなGSは元ファイルから選択してください。');
   await validationModelDeclaration(record, use);
@@ -487,12 +498,11 @@ export async function inspectDeclaredValidationModel(record: JsonObject, bytes: 
   const mesh=meshSourceFormat(record.formatProfile);if(mesh)return inspectMeshSource(mesh,bytes,limits,png,jpeg,signal,restored === 'structure' ? 'structure' : undefined);
   if (same(record.formatProfile, await pointSourceProfile()) || same(record.formatProfile, await nativePointSourceProfile())) return inspectPointPly(bytes, limits);
   if (same(record.formatProfile, await gsSourceProfile())) return inspectGsPly(bytes, policy.gs, { representationToAsset: record.representationToAsset as JsonObject, logicalBoundsAsset: record.logicalBoundsAsset as JsonObject });
-  if (same(record.formatProfile, await nativeProxySourceProfile())) return (validationGlbUsesJpeg(bytes, limits) ? inspectValidationJpegGlb : inspectValidationGlb)(bytes, limits, png, jpeg, undefined, restored);
-  const inspect = same(record.formatProfile, await occurrenceJpegGlbProfile()) ? inspectOccurrenceJpegGlb :
-    same(record.formatProfile, await jpegGlbProfile()) ? inspectValidationJpegGlb :
-    same(record.formatProfile, await occurrenceGlbProfile()) ? inspectOccurrenceGlb : inspectValidationGlb;
-  const returnTexture = use === 'saved' && signal && record.role === 'meshPrimary' && inspect === inspectValidationJpegGlb ? photoReturnJpeg : undefined;
-  return inspect(bytes, limits, png, returnTexture ?? jpeg, signal, restored);
+  if (same(record.formatProfile, await occurrenceJpegGlbProfile())) return inspectOccurrenceJpegGlb(bytes, limits, png, jpeg, signal, restored);
+  if (same(record.formatProfile, await occurrenceGlbProfile())) return inspectOccurrenceGlb(bytes, limits, png, jpeg, signal, restored);
+  const expectsJpeg = same(record.formatProfile, await nativeProxySourceProfile()) ? undefined : same(record.formatProfile, await jpegGlbProfile());
+  const returnTexture = use === 'saved' && signal && record.role === 'meshPrimary' && expectsJpeg ? photoReturnJpeg : undefined;
+  return inspectOwnedRestoreGlb(bytes, limits, png, returnTexture ?? jpeg, expectsJpeg, restored, signal);
 }
 
 /** Exact checked immutable snapshot for GS; other formats retain their byte path. */
@@ -501,7 +511,7 @@ export async function inspectDeclaredValidationBlob(input: JsonObject, inputFile
   const policy=projectFilePolicy(budget), limits=policy.nonGs;
   const record=cloneCanonicalValue(input,validationMetadataLimits) as JsonObject,file=captureGsBlob(inputFile);
   const ref=await validationModelDeclaration(record,use);
-  if(record.contentKind!=='gaussianSplat')return inspectDeclaredValidationModel(record,await readValidationBody(file,limits.maxFileBytes,signal),limits,png,jpeg,use,signal);
+  if(record.contentKind!=='gaussianSplat')return inspectOwnedValidationModel(record,await readValidationBody(file,limits.maxFileBytes,signal),limits,png,jpeg,use,signal);
   const model=await inspectGsPlyFile(file,policy.gs,{representationToAsset:record.representationToAsset as JsonObject,logicalBoundsAsset:record.logicalBoundsAsset as JsonObject},signal,boundedStream);
   if(model.digest!==ref.digest||model.byteLength!==ref.byteLength)return fileError('GSの原本が一致しません。');
   return model;

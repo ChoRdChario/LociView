@@ -9,7 +9,7 @@ import type { ModelListSource, ModelMembership } from './modelListState';
 
 export const fieldValue = <T>(f: Field<T> | undefined): T | undefined => f?.kind === 'value' ? f.value : undefined;
 type SceneRead = { state: SceneState; resources: SceneResources };
-type MemberRead = { bindings: ReadonlyMap<string, AssetProjection>; anchors: ReadonlyMap<string, Field<Anchor>>; captionMembershipIds: ReadonlyMap<string, string> };
+type MemberRead = { scene: ReturnType<typeof resolveScene>; bindings: ReadonlyMap<string, AssetProjection>; anchors: ReadonlyMap<string, Field<Anchor>>; captionMembershipIds: ReadonlyMap<string, string> };
 const memberReads = new WeakMap<SceneState, { resources: SceneResources; sceneId: string; members: MemberRead }>();
 
 /** A single immutable scene read feeds all the controls and the viewport. No global fallback for unresolved members. */
@@ -18,6 +18,7 @@ export function sceneMembers(project: SceneRead, sceneId: string): MemberRead {
   if (cached?.resources === project.resources && cached.sceneId === sceneId) return cached.members;
   const scene = resolveScene(project.state, project.resources, sceneId);
   const members: MemberRead = {
+    scene,
     bindings: new Map(scene.kind === 'ready' ? scene.composition.assets.map(asset => [asset.assetId, asset.projection] as const) : []),
     anchors: new Map(scene.kind === 'ready' ? scene.composition.captions.map(caption => [caption.captionId, caption.anchor] as const) : []),
     captionMembershipIds: new Map(scene.kind === 'ready' ? scene.composition.captions.map(caption => [caption.captionId, caption.membershipId] as const) : []),
@@ -53,7 +54,7 @@ export function projectAssetMembership(provider: WorkspaceProvider, sceneId: str
 
 export function projectModels(provider: WorkspaceProvider, sceneId: string, projectId: string, hidden: readonly string[],
   viewport: { ready: boolean; issue: string | null; assetIds?: readonly string[] }): ModelListSource {
-  if (resolveScene(provider.state, provider.resources, sceneId).kind !== 'ready') return { kind: 'unavailable', token: provider.token, projectId, sceneId, reason: 'シーンの状態を確認してください。' };
+  if (sceneMembers(provider, sceneId).scene.kind !== 'ready') return { kind: 'unavailable', token: provider.token, projectId, sceneId, reason: 'シーンの状態を確認してください。' };
   return { kind: 'ready', token: provider.token, projectId, sceneId, items: Object.values(provider.resources.assets).map(asset => {
     const membership = projectAssetMembership(provider, sceneId, asset.id);
     const shown = viewport.ready && viewport.assetIds?.includes(asset.id) && sceneMembers(provider, sceneId).bindings.has(asset.id);
@@ -141,12 +142,13 @@ function captionSearchTags(provider: WorkspaceProvider) {
   });
 }
 export function projectCaptions(provider: WorkspaceProvider, sceneId: string, hiddenAssetIds: readonly string[] = []): readonly CaptionListItem[] {
-  const scene = resolveScene(provider.state, provider.resources, sceneId);
+  const scene = sceneMembers(provider, sceneId).scene;
   if (scene.kind !== 'ready') return [];
   const models = projectModels(provider, sceneId, projectIdentity(provider), hiddenAssetIds, { ready: false, issue: null });
+  const byId = new Map(models.kind === 'ready' ? models.items.map(model => [model.id, model] as const) : []);
   const mediaCount = captionMediaCounts(provider);
   const searchTags = captionSearchTags(provider);
-  return scene.composition.captions.map(c => { const anchor = fieldValue(c.anchor), item = anchor?.kind === 'asset' && models.kind === 'ready' ? models.items.find(a => a.id === anchor.assetId) : undefined;
+  return scene.composition.captions.map(c => { const anchor = fieldValue(c.anchor), item = anchor?.kind === 'asset' ? byId.get(anchor.assetId) : undefined;
     // An outside model can be revealed using its inherited frame; an unresolved member cannot.
     const projection = anchor?.kind === 'asset' ? (item?.membership.kind === 'value' && item.membership.value.kind === 'absent'
       ? fieldValue(provider.resources.assets[anchor.assetId]?.projection) : sceneMembers(provider, sceneId).bindings.get(anchor.assetId)) : undefined;
@@ -172,7 +174,7 @@ function projectCaptionItem(provider: WorkspaceProvider, c: Pick<Caption, 'id' |
 }
 /** Whole Project inventory; unresolved raw endpoints must never become absence. */
 export function projectCaptionInventory(provider: WorkspaceProvider, sceneId: string, hiddenAssetIds: readonly string[] = []): CaptionIncludeSource {
-  const scene = resolveScene(provider.state, provider.resources, sceneId), scope = { token: provider.token, sceneId };
+  const scene = sceneMembers(provider, sceneId).scene, scope = { token: provider.token, sceneId };
   if (scene.kind !== 'ready') return { ...scope, kind: 'unavailable', reason: 'シーンの状態を確認してください。' };
   const counts = new Map<string, number>(), uncertain = new Set<string>(); let uncertainAll = false;
   const deleteEdits = new Set(provider.issues.filter(i => i.code === 'concurrent-delete-edit').map(i => `${i.path[0]}/${i.path[1]}`));

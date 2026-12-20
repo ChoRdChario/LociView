@@ -131,11 +131,11 @@ function prepared(value: RestorePrepared, id: string, limits: MetadataLimits) {
 }
 
 export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: MetadataLimits, readFirstPrepared: boolean | 'detect' = false,
-  mode: 'strict' | 'ordinary-selected' = 'strict') {
+  mode: 'strict' | 'ordinary-selected' | 'inspection' = 'strict', additionalEntries = 0) {
   const prefix = `${restoreRoot(fs)}v2/local-restore/`, paths = await fs.list(prefix), readLimits = restoreLimits(limits);
   if (paths.length > L.entryCount || new Set(paths).size !== paths.length) fail('restore-control-budget');
   const byJob = new Map<string, Map<string, string>>(), selectionPaths: string[] = [], sizes = new Map<string, number>();
-  const openedControls = mode === 'ordinary-selected' ? new Map<string, WorkspaceReadableFile>() : undefined;
+  const openedControls = mode !== 'strict' ? new Map<string, WorkspaceReadableFile>() : undefined;
   let controlBytes = 0, nodes = 0, work = 0;
   // Check the aggregate sizes before consuming any JSON, even when a normal
   // fence reads the same file snapshot. Never consume input.zip here.
@@ -191,6 +191,9 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
     error => ({ ok: false as const, error }),
   );
   const jobs: RestoreControlJob[] = [], jobMap = new Map<string, RestoreControlJob>(), chain: GenerationSelection[] = [];
+  // All indexes are confined to this one fresh audit.
+  const startRefs = new Map<string, EvidenceRef>();
+  const selectedByJob = new Map<string, GenerationSelection>();
   let previous: EvidenceRef | null = null;
   let generationResult: Awaited<typeof generationsDone>;
   try {
@@ -248,6 +251,7 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
       } else if (description.schema !== 'lociview-local-restore-prepared-1') fail('restore-prepared');
       if (!files.has('input.zip') || sizes.get(files.get('input.zip')!) !== description.archive.byteLength) fail('restore-input-missing');
       const indexed = files.has('index'), dbOpened = files.has('db-opened.json'), startRef = restoreRef(start);
+      startRefs.set(id, startRef);
       if (indexed && !restoreEqual(await read(files.get('index')!), { schema: 'lociview-local-restore-index-1', jobId: id, start: startRef })) fail('restore-index');
       if (dbOpened && (!indexed || !restoreEqual(await read(files.get('db-opened.json')!), {
         schema: 'lociview-local-restore-db-opened-1', jobId: id, start: startRef, generationId: id }))) fail('restore-db-opened');
@@ -264,7 +268,9 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
       jobs.push({ id, prepared: description, start, indexed, dbOpened, result, abandoned: false, destinationFiles: [] });
     }
     for (const job of jobs) jobMap.set(job.id, job);
-    const selections: GenerationSelection[] = [], selectionRefs = new Map<GenerationSelection, EvidenceRef>();
+    const selectionRefs = new Map<GenerationSelection, EvidenceRef>();
+    const byReference = new Map<string, GenerationSelection>();
+    const successors = new Map<string, GenerationSelection[]>();
     for (const path of selectionPaths) {
       const s = await read<GenerationSelection>(path), selfRef = restoreRef(s);
       shape(s, 'destination,jobId,previous,schema,start');
@@ -272,29 +278,33 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
       technicalId(s.jobId); reference(s.start); if (s.previous !== null) reference(s.previous);
       shape(s.destination, 'baseBinding,journal,publication'); for (const r of Object.values(s.destination)) reference(r);
       const job = jobMap.get(s.jobId);
-      if (!job?.start || !job.indexed || !job.dbOpened || job.result?.detail.kind === 'cancelled' || !restoreEqual(s.start, restoreRef(job.start)) ||
-        !restoreEqual(s.previous, job.start.previousSelection) || selections.some(v => v.jobId === s.jobId)) fail('restore-selection-job');
-      selections.push(s); selectionRefs.set(s, selfRef);
+      if (!job?.start || !job.indexed || !job.dbOpened || job.result?.detail.kind === 'cancelled' || !restoreEqual(s.start, startRefs.get(job.id)!) ||
+        !restoreEqual(s.previous, job.start.previousSelection) || selectedByJob.has(s.jobId)) fail('restore-selection-job');
+      selectionRefs.set(s, selfRef);
+      byReference.set(json(selfRef), s);
+      selectedByJob.set(s.jobId, s);
+      const key = json(s.previous), children = successors.get(key);
+      if (children) children.push(s); else successors.set(key, [s]);
     }
     for (;;) {
-      const next = selections.filter(s => restoreEqual(s.previous, previous));
+      const next: GenerationSelection[] = successors.get(json(previous)) ?? [];
       if (next.length > 1) fail('restore-selection-fork'); if (!next.length) break;
-      chain.push(next[0]!); previous = selectionRefs.get(next[0]!)!; if (chain.length > selections.length) fail('restore-selection-cycle');
+      chain.push(next[0]!); previous = selectionRefs.get(next[0]!)!; if (chain.length > selectedByJob.size) fail('restore-selection-cycle');
     }
-    if (chain.length !== selections.length) fail('restore-selection-predecessor');
+    if (chain.length !== selectedByJob.size) fail('restore-selection-predecessor');
     for (const job of jobs) {
       if (!job.start) continue;
-      const parent = job.start.previousSelection === null ? null : chain.find(s => restoreEqual(selectionRefs.get(s)!, job.start!.previousSelection));
+      const parent = job.start.previousSelection === null ? null : byReference.get(json(job.start.previousSelection));
       if (parent === undefined || (job.start.schema === 'lociview-local-restore-start-2' ? parent !== null : job.start.current.generationId !== (parent?.jobId ?? null))) fail('restore-start-selection');
       if (job.result?.detail.kind === 'selected') {
-        const selected = chain.find(s => s.jobId === job.id);
+        const selected = selectedByJob.get(job.id);
         if (!selected || !restoreEqual(selectionRefs.get(selected)!, job.result.detail.selection)) fail('restore-selected-missing');
       }
     }
     generationResult = await generationsDone;
     if (!generationResult.ok) throw generationResult.error;
     const generationFiles = generationResult.files;
-    if (paths.length + generationFiles.length > L.entryCount) fail('restore-entry-budget');
+    if (!Number.isSafeInteger(additionalEntries) || additionalEntries < 0 || paths.length + generationFiles.length + additionalEntries > L.entryCount) fail('restore-entry-budget');
     for (const path of generationFiles) {
       if (!path.startsWith(generations)) fail('restore-generation-path');
       const match = /^([0-9a-f]{32})\/(.+)$/.exec(path.slice(generations.length)), job = match && jobMap.get(match[1]!);
@@ -324,7 +334,7 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
           prior.prepared = await read<RestorePrepared>(restoreJobPath(fs, prior.id, 'prepared.json')); prepared(prior.prepared, prior.id, limits);
         }
         if (prior.prepared.schema !== 'lociview-local-restore-prepared-2' || !restoreEqual(prior.prepared.backup.proof, p.backup.proof)) fail('restore-absence-history');
-        const startRef = prior.start ? restoreRef(prior.start) : null;
+        const startRef = prior.start ? startRefs.get(prior.id)! : null;
         if (prior.start && prior.start.schema !== 'lociview-local-restore-start-2' || !restoreEqual(observation.prepared, restoreRef(prior.prepared)) ||
           !restoreEqual(observation.start, startRef) || !restoreEqual(observation.terminal, prior.abandoned ?
             { kind: 'abandoned', evidence: restoreRef({ schema: 'lociview-local-restore-abandoned-1', jobId: prior.id, stage: 'beforeStart' }) } :
@@ -340,7 +350,7 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
   } finally {
     await generationsDone;
   }
-  const pending = jobs.filter(job => !job.abandoned && !job.result && !chain.some(s => s.jobId === job.id));
+  const pending = jobs.filter(job => !job.abandoned && !job.result && !selectedByJob.has(job.id));
   if (pending.length > 1 || pending.some(job => job.start && !restoreEqual(job.start.previousSelection, previous))) fail('restore-pending-chain');
   return { jobs, selections: chain, tail: chain.at(-1) ?? null, selection: previous, pending: pending[0] ?? null };
 }

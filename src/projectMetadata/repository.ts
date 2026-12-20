@@ -156,10 +156,20 @@ export class MetadataRepository {
     if (allowUninitialized && !await this.factory().load(['storage-adapter-id'])) return null;
     return this.use(false, async storage => {
       const doc = await storage.loadDoc(this.documentId(id)); if (!doc) return null;
-      const parts = checkedChanges(A.getAllChanges(doc), this.limits);
-      if (!heads) return ProjectMetadataSource.reopen(parts, proof, this.limits);
+      const original = A.getAllChanges(doc);
+      if (!heads) return ProjectMetadataSource.reopen(original, proof, this.limits);
       // 3.4.1 getAllChanges(view) ignores the view heads. Select causal ancestors from exact source instead.
-      if (!heads.length || json([...heads].sort()) !== json([...new Set(heads)].sort())) fail('read-heads');
+      if (!heads.length || new Set(heads).size !== heads.length) fail('read-heads');
+      const requested = json([...heads].sort());
+      // Only a complete, freshly loaded document can skip the ancestor walk.
+      // Reopen still validates every original, dependency and work budget.
+      if (json(A.getHeads(doc).sort()) === requested) {
+        const source = ProjectMetadataSource.reopen(original, proof, this.limits);
+        if (heads.length + source.originalCounts.dependencies > this.limits.maxWork) fail('read-heads-budget');
+        if (json(source.heads) !== requested) fail('read-heads-mismatch');
+        return source;
+      }
+      const parts = checkedChanges(original, this.limits);
       const decoded = parts.map(bytes => ({ bytes, change: A.decodeChange(bytes) }));
       const byHash = new Map(decoded.map(({ change }) => [change.hash, change]));
       const selected = new Set<string>(), pending = [...heads]; let work = 0;
@@ -171,7 +181,7 @@ export class MetadataRepository {
       }
       const exact = decoded.filter(({ change }) => selected.has(change.hash)).map(({ bytes }) => bytes);
       const source = ProjectMetadataSource.reopen(exact, proof, this.limits);
-      if (json(source.heads) !== json([...heads].sort())) fail('read-heads-mismatch');
+      if (json(source.heads) !== requested) fail('read-heads-mismatch');
       return source;
     });
   }

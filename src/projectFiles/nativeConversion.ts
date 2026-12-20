@@ -24,7 +24,7 @@ import type { JpegDecoder } from './jpeg';
 import { identityPlacement } from './initialProject';
 import { readValidationBody } from './content';
 import { readValidationInitialRecord, writeValidationInitial, validationInitialOrigin } from './creation';
-import { checkFileLimits, fileError, occurrenceGlbProfile, occurrenceJpegGlbProfile, validationMetadataLimits as metadata, type FileValidationLimits } from './validation';
+import { checkFileLimits, fileBlob, fileError, occurrenceGlbProfile, occurrenceJpegGlbProfile, validationMetadataLimits as metadata, type FileValidationLimits } from './validation';
 
 interface ByteProof { byteLength: number; digest: string }
 /** File-open display data; no archive, storage or private witness authority. */
@@ -281,7 +281,7 @@ export async function prepareNativeConversion(input: Blob, budget: ProjectFilePo
         if (appearance) await verifyMaterialWitness(receipt, retained.source, snapshot, models, sourceWitness, limits);
         await verifyAdditiveMapping(receipt, retained.source, snapshot, models, sourceWitness);
       }
-      for (const body of blobs) await store.put(new Blob([body.bytes.slice().buffer]).stream(), body.ref.mediaType, body.ref);
+      for (const body of blobs) await store.put(fileBlob(body.bytes).stream(), body.ref.mediaType, body.ref);
       return session.createFromSource(source);
     } };
   }
@@ -315,7 +315,7 @@ export async function resumeNativeConversion(fs: ProjectWorkspaceFS, store: Orig
   if (await digest(original) !== receipt.original.digest) return fileError('変換元ファイルの記録が一致しません。');
   let checkedNative: NonNullable<Awaited<ReturnType<typeof readNativePortableConversionV1>>> | undefined;
   if (nativeRecipeHasAppearance(receipt.recipe) || nativeRecipeHasOrigin(receipt.recipe)) {
-    checkedNative = await readNativePortableConversionV1(new Blob([original.slice().buffer]), limits) ?? undefined;
+    checkedNative = await readNativePortableConversionV1(fileBlob(original), limits) ?? undefined;
     if (!checkedNative || json(await proof(checkedNative.manifestBytes)) !== json(receipt.manifest) || json(await proof(checkedNative.snapshotBytes)) !== json(receipt.snapshot)) return fileError('変換元の内容が記録と一致しません。');
     if((receipt.recipe===nativeOpaqueMaterialRecipe||receipt.recipe===nativeStandardMaterialRecipe)&&nativeSourceIsSpatial(checkedNative.snapshot))return fileError('変換元と復旧記録の経路が一致しません。');
     const models = new Map<string, ValidatedGlb>(), rows = new Map<string, readonly NativeOccurrence[]>(); let occurrenceCount = 0;
@@ -353,7 +353,7 @@ export async function resumeNativeConversion(fs: ProjectWorkspaceFS, store: Orig
     return before;
   }
   if (before.state !== 'pending' && before.state !== 'empty') return fileError('変換が未完了です。修復が必要です。');
-  const native = checkedNative ?? await readNativePortableConversionV1(new Blob([original.slice().buffer]), limits);
+  const native = checkedNative ?? await readNativePortableConversionV1(fileBlob(original), limits);
   if (!native || json(await proof(native.manifestBytes)) !== json(receipt.manifest) || json(await proof(native.snapshotBytes)) !== json(receipt.snapshot))
     return fileError('変換元の内容が記録と一致しません。');
   if (!!native.snapshot.meshMaterialAppearances?.length !== (nativeRecipeHasAppearance(receipt.recipe)))
@@ -361,7 +361,7 @@ export async function resumeNativeConversion(fs: ProjectWorkspaceFS, store: Orig
   for (const item of [...native.manifest.representations, ...native.manifest.media ?? []]) {
     const ref: StoredBlobRef = { algorithm: item.algorithm, digest: item.digest, byteLength: item.byteLength, mediaType: item.mediaType };
     const presence = await store.inspect(ref);
-    if (presence === 'unverified') await store.put(new Blob([native.bodies.get(item.entry)!.slice().buffer]).stream(), ref.mediaType, ref);
+    if (presence === 'unverified') await store.put(fileBlob(native.bodies.get(item.entry)!).stream(), ref.mediaType, ref);
     else if (presence !== 'verified-present') return fileError('記録済みのモデルまたは画像に修復が必要です。');
   }
   return before.state === 'pending' ? session.recoverInitialization(source) : session.createFromSource(source);

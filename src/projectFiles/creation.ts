@@ -12,7 +12,7 @@ import { captureGsBlob, gsBlobStream } from './gsPly';
 import type { ValidationBody, PreparedValidationProject } from './initialProject';
 import type { PngDecoder } from './png';
 import type { JpegDecoder } from './jpeg';
-import { fileError, validationMetadataLimits as metadataLimits, type ProjectFilePolicyInput } from './validation';
+import { fileBlob, fileError, validationMetadataLimits as metadataLimits, type ProjectFilePolicyInput } from './validation';
 
 const initialOriginRecipes = [
   'locimyu-project-scene-migration-recipe-7',
@@ -81,7 +81,8 @@ export async function writeValidationInitial(fs: ProjectWorkspaceFS, source: Pro
   if (previous && !equalBytes(previous, bytes)) return fileError('作成途中の記録が一致しません。上書きはしていません。');
   if (!previous) await fs.writeBytes(initialPath(fs), bytes);
   const saved = await readValidationInitial(fs);
-  if (saved.token !== source.token || saved.originalChanges().some((b, i) => !equalBytes(b, source.originalChanges()[i]!)))
+  const expected = source.originalChanges(), actual = saved.originalChanges();
+  if (saved.token !== source.token || actual.length !== expected.length || actual.some((b, i) => !equalBytes(b, expected[i]!)))
     return fileError('初期記録の保存を確認できません。');
 }
 export function validationProjectService(fs: ProjectWorkspaceFS, storage: MetadataStorageFactory, store: OriginBlobStore,
@@ -89,8 +90,8 @@ export function validationProjectService(fs: ProjectWorkspaceFS, storage: Metada
   timing?: import('../projectMetadata/session').MetadataTiming) {
   const content = new ValidationContent(fs, store, limits, decode, checkContentRead, jpeg, photo,mediaDecoders);
   return { content, session: new MetadataProjectSession(fs, storage, metadataLimits,
-    (allow, preparation) => content.verifier(allow, preparation && timing
-      ? (stage, ms) => timing(`io.text-preparation.${stage}`, ms) : undefined, preparation),
+    (allow, preparation, singleReceipt, presentBody) => content.verifier(allow, preparation && timing
+      ? (stage, ms) => timing(`io.text-preparation.${stage}`, ms) : undefined, preparation, singleReceipt, presentBody),
     content, validationModelFacts(content, timing), timing) };
 }
 /** Capture once; repeated execution uses identical source/IDs/bytes after a failed attempt. */
@@ -102,7 +103,7 @@ export function prepareValidationCreation(input: PreparedValidationProject<Valid
   return { source, async persist(fs: ProjectWorkspaceFS, store: OriginBlobStore, session: MetadataProjectSession) {
     const before = await session.read();
     if (before.state !== 'empty') return fileError('作成先が空ではありません。保存済みProjectは変更していません。');
-    for (const b of blobs) await store.put(b.file ? gsBlobStream(b.file) : new Blob([b.bytes.slice().buffer]).stream(), b.ref.mediaType, b.ref);
+    for (const b of blobs) await store.put(b.file ? gsBlobStream(b.file) : fileBlob(b.bytes).stream(), b.ref.mediaType, b.ref);
     await underWriteLease(fs, () => writeValidationInitial(fs, source));
     return session.createFromSource(source);
   } };

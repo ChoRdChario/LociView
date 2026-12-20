@@ -64,7 +64,13 @@ export function avoidStageCameraOverlap(
   }
 
   let best = rect;
-  let bestScore: readonly [number, number, number, number, number] | null = null;
+  let bestScore: readonly number[] | null = null;
+  function better(score: readonly number[], prior: readonly number[]) {
+    for (let i = 0; i < score.length; i++) {
+      if (score[i] !== prior[i]) return score[i]! < prior[i]!;
+    }
+    return false;
+  }
   const origArea = rect.width * rect.height;
   for (const candidate of candidates) {
     const camOv = overlap(candidate, cameraBox);
@@ -80,17 +86,14 @@ export function avoidStageCameraOverlap(
       closeOv += overlap(closeRect, obs);
       otherOv += overlap(candidate, obs);
     }
-    // Keep comparisons apart, but a rear window cannot block the front close button.
-    for (const rear of behind) otherOv += overlap(candidate, rear);
+    // During recovery the active record can cover a rear card, but tools
+    // above the window layer can hide its text. Avoid those controls first.
+    let rearOv = 0;
+    for (const rear of behind) rearOv += overlap(candidate, rear);
     const areaLoss = origArea - (candidate.width * candidate.height);
     const disp = Math.abs(candidate.left - rect.left) + Math.abs(candidate.top - rect.top);
-    const score: readonly [number, number, number, number, number] = [camOv, closeOv, areaLoss, otherOv, disp];
-    if (!bestScore ||
-      score[0] < bestScore[0] ||
-      score[0] === bestScore[0] && (score[1] < bestScore[1] ||
-        score[1] === bestScore[1] && (score[2] < bestScore[2] ||
-          score[2] === bestScore[2] && (score[3] < bestScore[3] ||
-            score[3] === bestScore[3] && score[4] < bestScore[4])))) {
+    const score = [camOv, closeOv, areaLoss, otherOv, rearOv, disp];
+    if (!bestScore || better(score, bestScore)) {
       best = candidate;
       bestScore = score;
     }
@@ -140,6 +143,11 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
     if (disposed || drag) return false;
     const proposed = plan(intent); return proposed ? onPlan(proposed) : false;
   }
+  function movedRect(base: WindowContext, id: string, rect: WindowRect): WindowRect {
+    // Moving a temporarily fitted card changes only its position.
+    const size = base.memory.placements.find(p => p.captionId === id)?.rect ?? cards.get(id)?.initial;
+    return size ? { ...size, left: rect.left, top: rect.top } : rect;
+  }
   function endDrag(commit: boolean) {
     const old = drag; if (!old) return; drag = null;
     const card = cards.get(old.id); if (card) { delete card.root.dataset.gesture; if (!commit) card.skipResizeClick = true; }
@@ -149,7 +157,8 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
     const current = commit && old.extent === extentVersion;
     if (!current && card) card.skipResizeClick = true;
     if (current && Object.keys(old.base).some(k => old.base[k as keyof WindowRect] !== old.rect[k as keyof WindowRect])) {
-      const proposed = plan({ kind: 'place', captionId: old.id, rect: old.rect }, old.context); if (proposed) onPlan(proposed);
+      const rect = old.kind === 'move' ? movedRect(old.context, old.id, old.rect) : old.rect;
+      const proposed = plan({ kind: 'place', captionId: old.id, rect }, old.context); if (proposed) onPlan(proposed);
     }
     paint();
   }
@@ -281,7 +290,7 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
       const step = steps[e.key]; if (!step || !context || drag || !hasExtent()) return;
       e.preventDefault(); if (context.moveBlock) { status.textContent = context.moveBlock; return; }
       apply({ kind: 'place', captionId: id, rect: kind === 'resize' ? resizedWindowRect(card.rect, ...step, projection.width, projection.height) :
-        displayedWindowRect({ ...card.rect, left: card.rect.left + step[0], top: card.rect.top + step[1] }, projection.width, projection.height) });
+        movedRect(context, id, displayedWindowRect({ ...card.rect, left: card.rect.left + step[0], top: card.rect.top + step[1] }, projection.width, projection.height)) });
     });
     listen(target, 'pointerdown', event => {
       const e = event as PointerEvent;
@@ -347,19 +356,8 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
     cachedOtherControls = otherControls;
     return { cameraBox, otherControls };
   }
-  function paint() {
-    if (disposed || !context) return;
+  function placeCards(context: WindowContext, nextRootHidden: boolean) {
     const view = cachedView ?? captionWindowView(context.source, context.memory, context.selectedId);
-    const nextRootHidden = context.visible === false || projection.width <= 0 || projection.height <= 0;
-    if (root.hidden !== nextRootHidden) root.hidden = nextRootHidden;
-    let pinById: Map<string, WindowProjection['pins'][number]> | null = null;
-    if (projection.ready && projection.sourceToken === context.source.token && projection.sceneId === context.source.sceneId) {
-      for (const p of projection.pins) {
-        if (p.visible && cards.has(p.id) && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-          (pinById ??= new Map()).set(p.id, p);
-        }
-      }
-    }
     const { cameraBox, otherControls } = cards.size > 0 && !nextRootHidden
       ? stageObstacles()
       : { cameraBox: null, otherControls: [] as readonly WindowRect[] };
@@ -382,6 +380,18 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
           frontDuringRecovery ? otherControls : otherControls.concat(placedRects),
           frontDuringRecovery ? placedRects : undefined)
         : clamped;
+      if (frontDuringRecovery && drag?.id !== id) {
+        // Keep a readable scroll area and the bottom resize handle above a
+        // lower panel. Use the full preferred placement again after recovery.
+        for (const panel of otherControls) {
+          const bottom = panel.top - 4;
+          if (bottom < 44 + 60 + 44 + 2 || !overlap(card.rect, panel)) continue;
+          const above = displayedWindowRect(card.rect, projection.width, bottom);
+          if (cameraBox && overlap(above, cameraBox) || otherControls.some(tool => overlap(above, tool))) continue;
+          card.rect = above;
+          break;
+        }
+      }
       placedRects.push(card.rect);
       const nextLeft = `${card.rect.left}px`, nextTop = `${card.rect.top}px`;
       const nextWidth = `${card.rect.width}px`, nextHeight = `${card.rect.height}px`, nextZIndex = String(index + 2);
@@ -390,6 +400,23 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
       if (card.width !== nextWidth) { card.width = nextWidth; card.root.style.width = nextWidth; }
       if (card.height !== nextHeight) { card.height = nextHeight; card.root.style.height = nextHeight; }
       if (card.zIndex !== nextZIndex) { card.zIndex = nextZIndex; card.root.style.zIndex = nextZIndex; }
+    }
+  }
+  function paint(layout = true) {
+    if (disposed || !context) return;
+    const nextRootHidden = context.visible === false || projection.width <= 0 || projection.height <= 0;
+    if (root.hidden !== nextRootHidden) root.hidden = nextRootHidden;
+    if (!cards.size) return;
+    if (layout) placeCards(context, nextRootHidden);
+    let pinById: Map<string, WindowProjection['pins'][number]> | null = null;
+    if (projection.ready && projection.sourceToken === context.source.token && projection.sceneId === context.source.sceneId) {
+      for (const p of projection.pins) {
+        if (p.visible && cards.has(p.id) && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          (pinById ??= new Map()).set(p.id, p);
+        }
+      }
+    }
+    for (const [id, card] of cards) {
       const item = captionById.get(id) ?? null;
       const pin = item?.pin === 'visible' || item?.pin === 'needsReview' ? pinById?.get(id) : undefined;
       const r = card.rect, x = pin ? Math.max(r.left, Math.min(pin.x, r.left + r.width)) : 0,
@@ -491,10 +518,15 @@ export function createCaptionWindowControls(document: Document, onPlan: (plan: C
       const rect = context.memory.placements.find(p => p.captionId === captionId)?.rect ?? cards.get(captionId)?.initial;
       return rect && Object.freeze({ ...rect });
     }, invalidateObstacles() { cachedObstacleKey = ''; }, project(next: WindowProjection) {
+      const wasReady = projection.ready;
       const extentChanged = projection.width !== next.width || projection.height !== next.height;
       projection = [next.width, next.height].every(n => Number.isFinite(n) && n >= 0) ? next : { ...next, ready: false, width: 0, height: 0 };
       if (extentChanged) extentVersion++;
-      if (drag && extentChanged) endDrag(false); paint(); },
+      if (drag && extentChanged) endDrag(false);
+      // Camera-only frames move the links, not the windows. Rendering, drag
+      // and release call paint() directly, including any changed placements.
+      else paint(extentChanged || wasReady !== projection.ready || !cachedObstacleKey);
+    },
     setLinkedHover(captionId: string | null) {
       if (disposed || captionId === linkedHoverId) return;
       const prev = linkedHoverId !== null ? cards.get(linkedHoverId) : undefined;

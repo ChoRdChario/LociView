@@ -26,9 +26,14 @@ export async function digestOwned(bytes: Uint8Array<ArrayBuffer> | ArrayBuffer):
 export const jsonDigest = (v: unknown) => digest(new TextEncoder().encode(json(v)));
 export const metadataPath = (fs: ProjectWorkspaceFS, suffix: string) => `${fs.projectRoot ? `${fs.projectRoot}/` : ''}v2/metadata/${suffix}`;
 
+// Only private, operation-owned read ports can consume metadata in one opening.
+// No file or verification result is kept across calls.
+const inspectionPorts = new WeakSet<ProjectWorkspaceFS>();
+
 /** Local receipts, not arbitrary package parsing. Bound before parsing; never log contents. */
 export async function readReceipt<T>(fs: ProjectWorkspaceFS, path: string, limits: MetadataLimits): Promise<T | null> {
   const file = await fs.readStream(path);
+  if (inspectionPorts.has(fs)) return readReceiptSnapshot<T>(file, limits);
   if (!file) return null;
   if (file.size > limits.maxTotalBytes) fail('receipt-budget');
   const bytes = await fs.readBytes(path);
@@ -41,27 +46,38 @@ export async function readReceiptSnapshot<T>(file: WorkspaceReadableFile | null,
   return (await readSizedReceiptSnapshot<T>(file, limits))?.value ?? null;
 }
 
-/** Decode once, retaining neither the input bytes nor an unchecked size. */
-export async function readSizedReceiptSnapshot<T>(file: WorkspaceReadableFile | null, limits: MetadataLimits) {
-  if (!file) return null;
-  if (file.size > limits.maxTotalBytes) fail('receipt-budget');
-  if (!Number.isSafeInteger(file.size) || file.size < 0) fail('receipt-read');
-  const bytes = new Uint8Array(file.size), reader = file.stream().getReader();
-  let offset = 0, failed = false, failure: unknown, value!: T;
+/** The caller has already bounded the expected size against its descriptor. */
+export function readInspectedBytes(fs: ProjectWorkspaceFS, path: string, file: WorkspaceReadableFile) {
+  return inspectionPorts.has(fs) ? consumeSnapshot(file) : fs.readBytes(path);
+}
+
+async function consumeSnapshot(file: WorkspaceReadableFile) {
+  const size = file.size;
+  if (!Number.isSafeInteger(size) || size < 0) fail('receipt-read');
+  const bytes = new Uint8Array(size), reader = file.stream().getReader();
+  let offset = 0, failed = false, failure: unknown;
   try {
     for (;;) {
       const part = await reader.read(); if (part.done) break;
       if (!(part.value instanceof Uint8Array) || !part.value.length || part.value.length > bytes.length - offset) fail('receipt-read');
       bytes.set(part.value, offset); offset += part.value.length;
     }
-    if (offset !== file.size) fail('receipt-read');
-    value = decodeReceipt<T>(bytes, limits);
+    if (offset !== size || file.size !== size) fail('receipt-read');
   } catch (error) { failed = true; failure = error; }
   finally {
     try { await reader.cancel(); } catch (error) { if (!failed) { failed = true; failure = error; } }
     try { reader.releaseLock(); } catch (error) { if (!failed) { failed = true; failure = error; } }
   }
   if (failed) throw failure;
+  return bytes;
+}
+
+/** Decode once, retaining neither the input bytes nor an unchecked size. */
+export async function readSizedReceiptSnapshot<T>(file: WorkspaceReadableFile | null, limits: MetadataLimits) {
+  if (!file) return null;
+  if (file.size > limits.maxTotalBytes) fail('receipt-budget');
+  const bytes = await consumeSnapshot(file);
+  const value = decodeReceipt<T>(bytes, limits);
   // The fatal UTF-8 decoder and canonical JSON check guarantee exact bytes,
   // except that TextDecoder strips a leading UTF-8 BOM.
   const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
@@ -147,6 +163,36 @@ export function selectedTextCommit(fs: ProjectWorkspaceFS, factory: MetadataStor
   }, assertLease);
   return { prepare, write };
 }
+/** Only the issuing generation can supply a faster writer for its current lease. */
+export type BackupPhase =
+  | { kind: 'evidence'; entries: number }
+  | { kind: 'originals'; jobId: string; entries: number; evidence: readonly string[] }
+  | { kind: 'changes'; jobId: string; entries: number }
+  | { kind: 'inputs'; jobId: string; entries: number }
+  | { kind: 'archive'; jobId: string; sinkId: string };
+type BackupAction<T> = (fs: ProjectWorkspaceFS, live?: () => Promise<void>) => Promise<T>;
+type PhaseRunner = <T>(phase: BackupPhase, assertLease: () => void, action: BackupAction<T>) => Promise<T>;
+type BackupOwner = { kind: 'first' | 'manual'; enabled(): boolean };
+const backupPhases = new WeakMap<ProjectWorkspaceFS, { owner: BackupOwner; run: PhaseRunner }>();
+export function registerBackupPhases(fs: ProjectWorkspaceFS, owner: BackupOwner, run: PhaseRunner) {
+  if (backupPhases.has(fs)) fail('backup-phase-binding');
+  backupPhases.set(fs, { owner, run });
+}
+export function hasBackupLease(fs: ProjectWorkspaceFS, kind: BackupOwner['kind'], lease?: object) {
+  const owner = backupPhases.get(fs)?.owner;
+  return !!lease && activeLeases.get(fs) === lease && owner?.kind === kind && owner.enabled();
+}
+export function withBackupPhase<T>(fs: ProjectWorkspaceFS, lease: object | undefined, phase: BackupPhase,
+  action: BackupAction<T>): Promise<T> {
+  const run = backupPhases.get(fs)?.run;
+  if (!lease || !run) return action(fs);
+  const assertLease = () => {
+    if (activeLeases.get(fs) !== lease) fail('backup-phase-lease');
+  };
+  assertLease();
+  return run({ ...phase }, assertLease, action);
+}
+
 type ReadOperation = <T>(action: (ports: MetadataReadPorts) => Promise<T>) => Promise<T>;
 export type StagingReadConsumer = 'journal.entries' | 'journal.validateParts' | 'journal.readRestoredBases' | 'repository.read' | 'content.readonlyInspection';
 type MetadataReadConsumer = StagingReadConsumer | 'localEditRecovery.inspect';
@@ -168,8 +214,25 @@ export function withMetadataRead<T>(fs: ProjectWorkspaceFS, factory: MetadataSto
   if (operation?.staging && consumer === 'localEditRecovery.inspect') return Promise.reject(Error('local-recovery-staging'));
   if (!operation || operation.staging && (!consumer || !stagingConsumers.has(consumer))) return action({ fs, factory });
   if (factory && operation.factory !== factory) return Promise.reject(Error('generation-storage-binding'));
-  return operation.run(action);
+  return operation.run(ports => {
+    if (ports.fs !== fs && consumer !== 'localEditRecovery.inspect') inspectionPorts.add(ports.fs);
+    return action(ports);
+  });
 }
+/** Read one stored restore input, within the first initialization lease only. */
+export async function withFirstRestoreInput<T>(fs: ProjectWorkspaceFS, lease: object,
+  read: (files: ProjectWorkspaceFS) => Promise<T>): Promise<T> {
+  const operation = readOperations.get(fs);
+  if (!operation?.staging || !backupPhases.has(fs)) return read(fs);
+  if (!hasBackupLease(fs, 'first', lease)) return fail('backup-phase-lease');
+  const result = await operation.run(ports => {
+    if (ports.fs !== fs) inspectionPorts.add(ports.fs);
+    return read(ports.fs);
+  });
+  if (!hasBackupLease(fs, 'first', lease)) return fail('backup-phase-lease');
+  return result;
+}
+
 /** Fresh selected-generation boundaries only; no fast FS escapes and no staging extension. */
 export async function auditMetadataReadBoundary(fs: ProjectWorkspaceFS): Promise<void> {
   fs.mutationAuthority.assertEditable();

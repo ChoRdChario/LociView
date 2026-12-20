@@ -295,7 +295,7 @@ describe('disconnected Scene domain (pure portions of SCN-DOM-01–09, not devic
             './receiveJobs', './outputJobs', './zipChecks', './restoreControls', '../projectMetadata/repository', '../projectMetadata/packageRemote', './manifest'],
           contract: ['../projectMetadata/requiredCapabilities', '../domain/projectProfile'], manifest: ['../projectMetadata/requiredCapabilities', '../core/json', '../domain/values', '../domain/projectGraphSupport',
             '../domain/projectRecordFields', '../domain/projectRecords', '../nativeGs/sha256', './contract'],
-          backupEvidence: ['../projectMetadata/requiredCapabilities', '@automerge/automerge/slim', '../domain/projectGraphSupport', '../domain/projectRecordFields', '../domain/values',
+          backupEvidence: ['../projectMetadata/requiredCapabilities', '../domain/projectGraphSupport', '../domain/projectRecordFields', '../domain/values',
             '../projectMetadata/source', '../projectMetadata/blobStore', './workspaceBases', './contract', './manifest',
             './contributionEvidence', './historySummary', './closure', './protectedInventory', './zipChecks'],
           backupSource: ['../projectMetadata/session', '../projectMetadata/source', '../projectMetadata/blobStore', '../projectMetadata/blobStream',

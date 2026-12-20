@@ -64,9 +64,13 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
     request({ kind: 'scroll', top: list.scrollTop });
   });
   const colors = new Map<string, { node: HTMLButtonElement; mark: HTMLSpanElement; cleanup: () => void }>();
-  const rows = new Map<string, { node: HTMLLIElement; select: HTMLButtonElement; title: HTMLSpanElement;
+  type RowEntry = { node: HTMLLIElement; select: HTMLButtonElement; title: HTMLSpanElement;
     owner: HTMLSpanElement; note: HTMLSpanElement; excerpt: HTMLSpanElement; swatch: HTMLSpanElement; action: HTMLButtonElement;edit:HTMLButtonElement;remove:HTMLButtonElement;
-    cleanup: () => void; effect: 'review' | 'showModel' }>();
+    attach: () => void; cleanup: () => void; effect: 'review' | 'showModel' };
+  const rows = new Map<string, RowEntry>();
+  // Filtered small lists keep only their own detached rows, without listeners.
+  // A virtual list always releases rows outside its window.
+  const filtered = new Map<string, RowEntry>();
   const Observer = document.defaultView?.ResizeObserver;
   const observer = Observer ? new Observer(() => {
     if (disposed || rendering || !virtual || list.clientHeight === 0) return;
@@ -92,6 +96,14 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
   function updateRow(row: CaptionListRow) {
     const { item } = row;
     let entry = rows.get(item.id);
+    const retained = filtered.get(item.id);
+    if (retained) {
+      filtered.delete(item.id);
+      entry = retained;
+      rows.set(item.id, entry);
+      entry.attach();
+      observer?.observe(entry.node);
+    }
     if (!entry) {
       const node = make('li'), select = button(''), title = make('span'), ownerText = make('span');
       const note = make('span'), excerpt = make('span'), swatch = make('span'), action = button(''), edit=button('編集'),remove=button('削除');edit.setAttribute('data-lv-edit-only','');remove.setAttribute('data-lv-edit-only','');
@@ -124,10 +136,13 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
           rowFocusId = null; presentation?.onHover?.(rowHoverId);
         }
       };
-      select.addEventListener('click', selectClick); action.addEventListener('click', actionClick);edit.addEventListener('click',editClick);remove.addEventListener('click',deleteClick);
-      node.addEventListener('pointerenter', pointerEnter); node.addEventListener('pointerleave', pointerLeave);
-      node.addEventListener('focusin', focusIn); node.addEventListener('focusout', focusOut);
-      entry = { node, select, title, owner: ownerText, note, excerpt, swatch, action, edit, remove, effect: 'review', cleanup: () => {
+      const attach = () => {
+        select.addEventListener('click', selectClick); action.addEventListener('click', actionClick);edit.addEventListener('click',editClick);remove.addEventListener('click',deleteClick);
+        node.addEventListener('pointerenter', pointerEnter); node.addEventListener('pointerleave', pointerLeave);
+        node.addEventListener('focusin', focusIn); node.addEventListener('focusout', focusOut);
+      };
+      attach();
+      entry = { node, select, title, owner: ownerText, note, excerpt, swatch, action, edit, remove, effect: 'review', attach, cleanup: () => {
         select.removeEventListener('click', selectClick); action.removeEventListener('click', actionClick);edit.removeEventListener('click',editClick);remove.removeEventListener('click',deleteClick);
         node.removeEventListener('pointerenter', pointerEnter); node.removeEventListener('pointerleave', pointerLeave);
         node.removeEventListener('focusin', focusIn); node.removeEventListener('focusout', focusOut);
@@ -150,13 +165,16 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
     const text = body ?? (item.body.kind === 'value' ? item.body.value : '');
     const match = captionMatchExcerpt(title ?? captionTitle(item), text, context!.memory.search);
     label(entry.excerpt, match || text.slice(0, 160).replace(/\s+/g, ' ').trim().replace(/[\uD800-\uDBFF]$/, ''));
-    entry.excerpt.dataset.match = String(!!match);
-    entry.excerpt.hidden = !entry.excerpt.textContent;
-    entry.node.dataset.selected = String(item.id === context!.memory.selectedCaptionId);
+    if (entry.excerpt.dataset.match !== String(!!match)) entry.excerpt.dataset.match = String(!!match);
+    if (entry.excerpt.hidden !== !entry.excerpt.textContent) entry.excerpt.hidden = !entry.excerpt.textContent;
+    const selected = String(item.id === context!.memory.selectedCaptionId);
+    if (entry.node.dataset.selected !== selected) entry.node.dataset.selected = selected;
     label(entry.title, title === undefined ? captionTitle(item) : title.trim() ? title : '無題'); label(entry.owner, captionOwnerLabel(item));
-    entry.owner.hidden = item.pin === 'visible' && item.owner.kind === 'value';
-    entry.select.setAttribute('aria-current', String(item.id === context!.memory.selectedCaptionId));
-    entry.swatch.style.backgroundColor = row.color ?? ''; entry.swatch.hidden = row.color === null;
+    const hideOwner = item.pin === 'visible' && item.owner.kind === 'value';
+    if (entry.owner.hidden !== hideOwner) entry.owner.hidden = hideOwner;
+    if (entry.select.getAttribute('aria-current') !== selected) entry.select.setAttribute('aria-current', selected);
+    entry.swatch.style.backgroundColor = row.color ?? '';
+    if (entry.swatch.hidden !== (row.color === null)) entry.swatch.hidden = row.color === null;
     const notes: string[] = [];
     if (item.body.kind !== 'value') notes.push('本文を確認');
     if (item.mediaCount.kind !== 'value') notes.push('メディアを確認');
@@ -174,8 +192,10 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
       item.mediaCount.kind !== 'value' || !row.color || row.uncertainMatch || item.needsReview || item.pin === 'needsReview' || item.pin === 'unavailable';
     const showModel = item.pin === 'ownerHidden' && item.owner.kind === 'value' && item.owner.value.kind === 'asset';
     entry.effect = showModel ? 'showModel' : 'review'; label(entry.action, showModel ? 'モデルを表示' : '状態を確認');
-    entry.action.hidden = !showModel && !needsReview;
-    entry.action.disabled = (showModel && context!.showModelPending !== undefined ? context!.showModelPending : context!.pending) !== null || (showModel && context!.mutationBlock !== null);
+    const hideAction = !showModel && !needsReview;
+    const disableAction = (showModel && context!.showModelPending !== undefined ? context!.showModelPending : context!.pending) !== null || (showModel && context!.mutationBlock !== null);
+    if (entry.action.hidden !== hideAction) entry.action.hidden = hideAction;
+    if (entry.action.disabled !== disableAction) entry.action.disabled = disableAction;
     if (showModel && context!.mutationBlock) notes.push(context!.mutationBlock);
     label(entry.note, notes.join(' · '));
     return entry.node;
@@ -186,7 +206,7 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
     for (const [id, row] of rows) changed = layout.measure(id, row.node.offsetHeight) || changed;
     if (changed) layout.rebuild();
   }
-  function drawRows(top: number) {
+  function drawRows(top: number, retain?: ReadonlySet<string>) {
     const view = currentView!;
     // A retained focused row may be outside the scrolling window; retain only that
     // row, not the thousands of intervening nodes.
@@ -198,6 +218,7 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
         if (rowHoverId === id) { rowHoverId = null; hoverCleared = true; }
         if (rowFocusId === id) { rowFocusId = null; hoverCleared = true; }
         observer?.unobserve(entry.node); entry.cleanup(); entry.node.remove(); rows.delete(id);
+        if (retain?.has(id)) filtered.set(id, entry);
       }
       if (hoverCleared && !disposed) presentation?.onHover?.(rowHoverId ?? rowFocusId);
       const nodes: HTMLElement[] = [], updateSpaces: (() => void)[] = []; let end = 0, gap = 0;
@@ -212,7 +233,8 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
       for (const index of indices) {
         if (virtual) space(end, index);
         const node = updateRow(view.rows[index]!);
-        node.setAttribute('aria-posinset', String(index + 1)); node.setAttribute('aria-setsize', String(view.rows.length));
+        if (node.getAttribute('aria-posinset') !== String(index + 1)) node.setAttribute('aria-posinset', String(index + 1));
+        if (node.getAttribute('aria-setsize') !== String(view.rows.length)) node.setAttribute('aria-setsize', String(view.rows.length));
         nodes.push(node); end = index + 1;
       }
       if (virtual) space(end, view.rows.length);
@@ -276,9 +298,14 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
     const saved = changingScene ? scenePositions.get(next.source.sceneId) : undefined;
     const oldAnchor = visiblePosition && samePosition ? layout.anchor(list.scrollTop) :
       saved?.top === next.memory.listScrollTop ? saved.anchor : undefined;
+    const sameSource = context && !changingScene && context.source.token === next.source.token;
     context = next; rendering = true; emptyMessage = whenEmpty;
     const view = captionListView(next.source, next.memory), active = document.activeElement;
     currentView = view; virtual = view.rows.length > 100;
+    const retain = sameSource && !view.issue && view.total <= 100 && view.rows.length < view.total && next.source.kind === 'ready'
+      ? new Set(next.source.captions.map(c => c.id)) : undefined;
+    if (!sameSource || view.issue || view.total > 100) filtered.clear();
+    else if (retain) for (const id of filtered.keys()) if (!retain.has(id)) filtered.delete(id);
     root.dataset.fewRows = String(view.rows.length <= 3);
     // A hidden task has zero width; it has not changed the wrapping width.
     const width = list.clientWidth || measuredWidth;
@@ -311,7 +338,8 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
     orderChildren(colorChoices, view.colors.map(color => colors.get(color)!.node));
     const unknownCount = next.source.kind === 'ready' ? next.source.captions.filter(item => !captionColorKey(item.color)).length : 0;
     unknown.textContent = unknownCount ? `色未確認 ${unknownCount}件` : '';
-    const measuredTop = drawRows(virtual && oldAnchor ? layout.restore(oldAnchor, next.memory.listScrollTop) : next.memory.listScrollTop);
+    const measuredTop = drawRows(virtual && oldAnchor ? layout.restore(oldAnchor, next.memory.listScrollTop) : next.memory.listScrollTop, retain);
+    if (!retain) filtered.clear();
     // Ignore the browser's async scroll event for this possibly clamped restore.
     // A shorter filtered list must not replace the user's remembered position.
     observedScrollTop = list.scrollTop;
@@ -333,7 +361,7 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
   function dispose(): void {
     disposed = true; observer?.disconnect(); for (const cleanup of cleanups) cleanup();
     for (const entry of colors.values()) entry.cleanup(); for (const entry of rows.values()) entry.cleanup();
-    colors.clear(); rows.clear(); linkedHoverId = null; rowHoverId = null; rowFocusId = null;
+    colors.clear(); rows.clear(); filtered.clear(); linkedHoverId = null; rowHoverId = null; rowFocusId = null;
     root.remove(); if (composing) onComposition(false); composing = false;
   }
   function setLinkedHover(captionId: string | null): void {

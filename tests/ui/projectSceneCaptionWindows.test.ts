@@ -278,15 +278,32 @@ describe('window DOM ownership, not rendered GPU acceptance', () => {
     expect(tiny.height).toBeGreaterThan(0);
   });
 
+  it('prioritizes the front record over the overlap with a rear window during recovery', () => {
+    const camera = { left: 602, top: 8, width: 110, height: 204 };
+    const tools = [
+      { left: 12, top: 255, width: 98, height: 44 },
+      { left: 332, top: 12, width: 240, height: 138 },
+      { left: 140, top: 158, width: 440, height: 141 },
+    ];
+    const rear = { left: 36, top: 16, width: 280, height: 200 };
+    const rect = avoidStageCameraOverlap({ left: 440, top: 111, width: 280, height: 200 }, 720, 311, camera, tools, [rear]);
+    expect(rect).toEqual({ left: 0, top: 0, width: 280, height: 200 });
+  });
+
   it('keeps the front window accessible above another record while retry and position controls are shown', () => {
     const document = new RecordedDocument(), stage = document.createElement('div');
     const node = (left: number, top: number, width: number, height: number) =>
       ({ getBoundingClientRect: () => ({ left, top, width, height }) });
+    let panelTop = 150;
     Object.assign(stage, node(0, 0, 720, 311), {
       querySelectorAll: (selector: string) => selector === '.lv-project-camera'
-        ? [node(602, 8, 110, 204)] : [node(332, 16, 240, 126), node(140, 150, 440, 149)],
+        ? [node(602, 8, 110, 204)] : [node(332, 16, 240, 126), node(140, panelTop, 440, 299 - panelTop)],
     });
-    const controls = createCaptionWindowControls(document.asDocument(), () => true, () => {});
+    let moved: CaptionWindowMemory | undefined;
+    const controls = createCaptionWindowControls(document.asDocument(), plan => {
+      if (plan.kind === 'change') moved = plan.memory;
+      return true;
+    }, () => {});
     stage.append(record(controls.root));
     const preferred = { left: 510, top: 720, width: 280, height: 200 };
     let memory = run(newCaptionWindowMemory(sceneA), a, { kind: 'open', captionId: a });
@@ -299,6 +316,14 @@ describe('window DOM ownership, not rendered GPU acceptance', () => {
     expect(windows).toHaveLength(2);
     const front = windows.find(n => n.dataset.active === 'true')!;
     expect([front.style.left, front.style.top, front.style.height]).toEqual(['0px', '0px', '200px']);
+    panelTop = 158;
+    controls.invalidateObstacles();
+    controls.project({ ready: false, width: 720, height: 311, sourceToken: source.token, sceneId: sceneA, pins: [] });
+    expect([front.style.left, front.style.top, front.style.height]).toEqual(['0px', '0px', '154px']);
+    front.children[0]!.children[0]!.fire('keydown', { key: 'ArrowRight', preventDefault() {} });
+    expect(moved?.placements.find(p => p.captionId === b)?.rect).toEqual({ left: 20, top: 0, width: 280, height: 200 });
+    controls.project({ ready: true, width: 720, height: 311, sourceToken: source.token, sceneId: sceneA, pins: [] });
+    expect(front.style.height).toBe('200px');
     expect(controls.placement(b)).toEqual(preferred);
     controls.dispose();
   });
@@ -337,7 +362,9 @@ describe('window DOM ownership, not rendered GPU acceptance', () => {
     let memory = run(newCaptionWindowMemory(sceneA), a, { kind: 'open', captionId: a });
     const preferred = { left: 880, top: 450, width: 280, height: 200 };
     memory = run(memory, a, { kind: 'place', captionId: a, rect: preferred });
-    controls.render({ source, memory, selectedId: a, moveBlock: null });
+    let placementReads = 0;
+    const tracked = { ...memory, get placements() { placementReads++; return memory.placements; } };
+    controls.render({ source, memory: tracked, selectedId: a, moveBlock: null });
 
     const card = record(controls.root).children.find(n => n.className === 'lv-caption-window')!;
     expect([card.style.left, card.style.top, card.style.height]).toEqual(['880px', '450px', '200px']);
@@ -350,11 +377,13 @@ describe('window DOM ownership, not rendered GPU acceptance', () => {
     expect(memory.placements[0]?.rect).toEqual(preferred);
 
     // Subsequent per-frame project() calls at the same 720x335 extent perform 0 extra stage measurements.
-    const baselineMeasure = measureCalls, baselineQuery = queryCalls;
+    const baselineMeasure = measureCalls, baselineQuery = queryCalls, baselineReads = placementReads;
+    expect(baselineReads).toBeGreaterThan(0);
     controls.project({ ready: true, width: 720, height: 335, sourceToken: source.token, sceneId: sceneA, pins: [{ id: a, x: 100, y: 120, visible: true }] });
     controls.project({ ready: true, width: 720, height: 335, sourceToken: source.token, sceneId: sceneA, pins: [{ id: a, x: 140, y: 150, visible: true }] });
     expect(measureCalls).toBe(baselineMeasure);
     expect(queryCalls).toBe(baselineQuery);
+    expect(placementReads).toBe(baselineReads);
 
     // A late error panel changes obstacles without another content render or resize.
     noticeVisible = true;

@@ -40,7 +40,7 @@ class ReadonlyEvidence {
   private readonly textFacts?: Map<string, JsonObject>;
   constructor(private readonly limits: MetadataLimits, private readonly scope: ProjectContentVerifier['scope'],
     private readonly inventory: VerifiedInventoryPort, private readonly timing?: ContentEvidenceTiming,
-    private readonly preparation?: MetadataReadPorts) {
+    private readonly preparation?: MetadataReadPorts, private readonly singleReceipt = false) {
     if (preparation) this.textFacts = new Map();
   }
   private async lookup(fs: ProjectWorkspaceFS, captured: CapturedEvidence) {
@@ -48,7 +48,7 @@ class ReadonlyEvidence {
     const key = this.textFacts ? json(captured.key) : '';
     const previous = this.textFacts?.get(key);
     if (previous) return { key, facts: previous };
-    const { receipt } = await measure(this.timing, 'receipt-read', () => readCapturedEvidence(fs, this.limits, captured, !!this.textFacts));
+    const { receipt } = await measure(this.timing, 'receipt-read', () => readCapturedEvidence(fs, this.limits, captured, this.singleReceipt || !!this.textFacts));
     if (this.preparation) assertTextPreparation(this.preparation);
     return receipt && { key, facts: receipt.facts };
   }
@@ -90,14 +90,15 @@ export class PersistentContentVerifier implements ProjectContentVerifier {
   constructor(private readonly fs: ProjectWorkspaceFS, limits: MetadataLimits,
     private readonly executor: ProjectContentVerifier, private readonly version: string,
     private readonly inventory: VerifiedInventoryPort, private readonly allowNewEvidence = false,
-    private readonly timing?: ContentEvidenceTiming, preparation?: MetadataReadPorts) {
+    private readonly timing?: ContentEvidenceTiming, preparation?: MetadataReadPorts, singleReceipt = false) {
+    if (singleReceipt && (allowNewEvidence || preparation)) fail('backup-content-read-only');
     this.scope = executor.scope; this.limits = checkLimits(limits);
     if (!version || version.length > 128) fail('verifier-version');
     if (preparation) {
       assertTextPreparation(preparation);
       if (allowNewEvidence || preparation.fs !== fs) fail('text-preparation-read-only');
     }
-    const evidence = new ReadonlyEvidence(this.limits, this.scope, inventory, preparation ? timing : undefined, preparation);
+    const evidence = new ReadonlyEvidence(this.limits, this.scope, inventory, preparation ? timing : undefined, preparation, singleReceipt);
     this.readonlyEvidence = evidence;
     if (!allowNewEvidence) {
       const ownedLimits = this.limits, scope = this.scope;

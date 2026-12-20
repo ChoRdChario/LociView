@@ -137,7 +137,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
         return original.apply(this, args);
       } as typeof original;
       document.addEventListener('click', event => {
-        if (!(event.target instanceof Element) || !event.target.matches('.lv-project-stage button[data-caption-id]')) return;
+        if (!(event.target instanceof Element) || !event.target.matches('.lv-project-stage button[data-caption-id], .lv-project-camera button[data-axis]')) return;
         const canvas = document.querySelector('canvas[aria-label="3Dモデルの表示"]')!;
         const {width, height} = canvas.getBoundingClientRect();
         console.info('photo-view:' + JSON.stringify({contexts, width, height}));
@@ -155,10 +155,10 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     if (touch) await start.tap(); else await start.press('Enter');
     await cleanResult(page, 'passed');
     expect(page.url()).toBe(server.url + path + '?v=' + stamp);
-    // Pin chosen on every round, then the same one for editing, before the deliberate reload.
+    // Each pin, the pin for editing, then the camera button after autosave, before reload.
     const rounds = touch ? 8 : 1;
-    expect(photoViews.length).toBeGreaterThanOrEqual(rounds + 1);
-    expect(new Set(photoViews.slice(0, rounds + 1)).size).toBe(1);
+    expect(photoViews.length).toBeGreaterThanOrEqual(rounds + 2);
+    expect(new Set(photoViews.slice(0, rounds + 2)).size).toBe(1);
     await expect(page.locator('#steps li').filter({hasText:'同じピンに戻る'})).toHaveCount(touch ? 8 : 1);
     await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
     const oneCopy = await copyOnce(page, touch);

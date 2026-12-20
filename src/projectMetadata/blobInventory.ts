@@ -7,7 +7,8 @@ import { recordBlobRefs } from '../domain/portableMedia';
 import { assertTextPreparation, json, type MetadataReadPorts } from './persistence';
 
 /** Known self-contained Representation/Media body closure only; no decoder/profile authority. */
-export function blobInventory(store: OriginBlobStore, inputLimits: MetadataLimits, preparation?: MetadataReadPorts): VerifiedInventoryPort {
+export function blobInventory(store: OriginBlobStore, inputLimits: MetadataLimits, preparation?: MetadataReadPorts,
+  presentBody?: (store: OriginBlobStore, ref: JsonObject) => void): VerifiedInventoryPort {
   const limits = checkLimits(inputLimits);
   const present = preparation && new Set<string>();
   return { async inspect(input: ContentRequest) {
@@ -26,6 +27,7 @@ export function blobInventory(store: OriginBlobStore, inputLimits: MetadataLimit
         if (preparation) assertTextPreparation(preparation);
         if (state !== 'verified-present') return state;
         present?.add(key);
+        presentBody?.(store, ref);
       }
     }
     return found ? 'verified-present' : 'unverified';

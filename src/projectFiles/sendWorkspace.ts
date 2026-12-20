@@ -66,6 +66,7 @@ export class WorkspaceSender {
     return workspaceFileOperation(this.locks, () => this.session.createContributionOutput(token, owned, this.store, '0.0.1', signal));
   }
   private async key(id: string) {
+    this.session.invalidateBackupHistory();
     const key = (await outputJobKeys(this.fs)).find(k => k.id === id);
     if (!key) return fileError('生成データを確認できません。'); return key;
   }
@@ -95,6 +96,7 @@ export class WorkspaceSender {
   }
   /** One read-only display observation; never supplies output-command authority. */
   async outputOverview(current?: MetadataSessionRead, backupDisplayRead?: MetadataSessionRead): Promise<{ jobs: WorkspaceOutputState[]; bases: ContributionBaseChoice[] }> {
+    this.session.invalidateBackupHistory();
     const commandProof = current?.state === 'ready' && current.source ? structuredClone(current.source.proof) : undefined;
     const currentSource = current?.source ?? undefined;
     const backupSource: BackupDisplaySource | undefined = current && backupDisplayRead === current && current.state === 'ready' && current.source && current.publication &&
@@ -102,9 +104,11 @@ export class WorkspaceSender {
       { source: current.source, proof: structuredClone(current.source.proof), token: current.source.token } : undefined;
     return readOutputArtifacts(this.locks, () => this.session.withOutputOverview(this.fs, async ({ fs, read }) => {
       const sender = new WorkspaceSender(fs, this.session, this.store, this.limits, this.locks);
-      let observed: MetadataProof | null | undefined;
-      const jobs = await sender.jobsDirect(proof => { observed = proof; }, backupSource, read);
-      const bases = await sender.availableBasesDirect(settledOutputDisplay(jobs) && observed !== null ? observed ?? commandProof : undefined, currentSource, read);
+      let observed: MetadataProof | null | undefined, empty = false;
+      const jobs = await sender.jobsDirect((proof, noBases) => { observed = proof; empty = noBases; }, backupSource, read);
+      const settled = settledOutputDisplay(jobs);
+      const bases = settled && observed && empty && (!commandProof || json(commandProof) === json(observed)) ? []
+        : await sender.availableBasesDirect(settled && observed !== null ? observed ?? commandProof : undefined, currentSource, read);
       return { jobs, bases };
     }));
   }
@@ -146,10 +150,11 @@ export class WorkspaceSender {
       return artifact.blob;
   }
   async jobs(): Promise<WorkspaceOutputState[]> {
+    this.session.invalidateBackupHistory();
     return readOutputArtifacts(this.locks, () => withMetadataRead(this.fs, undefined, ({ fs }) =>
       new WorkspaceSender(fs, this.session, this.store, this.limits, this.locks).jobsDirect()));
   }
-  private async jobsDirect(observe?: (proof: MetadataProof | null) => void, backupSource?: BackupDisplaySource, readCurrent = () => this.session.read()): Promise<WorkspaceOutputState[]> {
+  private async jobsDirect(observe?: (proof: MetadataProof | null, empty: boolean) => void, backupSource?: BackupDisplaySource, readCurrent = () => this.session.read()): Promise<WorkspaceOutputState[]> {
     return withProtectedOutputJobDiscovery(this.fs, this.limits, this.store, async rows => {
     const result: WorkspaceOutputState[] = [];
     let bases: ReturnType<WorkspaceBaseStore['read']> | undefined;
@@ -161,7 +166,7 @@ export class WorkspaceSender {
       const snapshot = json(proof) === json(protection.proof) ? protection.snapshot : await currentBases.snapshot();
       const inspection = await source.inspectOriginal({ maxNodes: L.inspectionNodes, maxWork: L.inspectionWork });
       const inventory = protectedWorkspaceInventory(inspection.candidates, await currentBases.payloads(snapshot.records));
-      return { token: supplied?.token ?? source.token, snapshot: json(snapshot), inventory: json(inventory),
+      return { token: supplied?.token ?? source.token, snapshot: json(snapshot), empty: !snapshot.records.length, inventory: json(inventory),
         proof: supplied || fresh?.state === 'ready' ? proof : undefined };
     };
     // Only a complete successful projection lives inside this one read callback.
@@ -194,7 +199,7 @@ export class WorkspaceSender {
           kinds.includes(key.kind === 'workspace' ? 'baseRecorded' : 'artifactVerified') ? 'generated' : 'incomplete' });
       } catch { result.push({ id, purpose, state: 'repair-required' }); }
     }
-    if (currentBackup && settledOutputDisplay(result)) observe?.(currentBackup.proof ? structuredClone(currentBackup.proof) : null);
+    if (currentBackup && settledOutputDisplay(result)) observe?.(currentBackup.proof ? structuredClone(currentBackup.proof) : null, currentBackup.empty);
     return result;
     });
   }

@@ -1,6 +1,6 @@
 import type { ProjectWorkspaceFS, WorkspaceReadableFile, WorkspaceTextCreation } from '../platform/fs';
 import { fail } from './format';
-import { metadataPath, registerReadOperation, registerStagingReadOperation, registerTextCommit, registerWriteFence, technicalId, type MetadataReadPorts, type TextCommitPhase, type TextCommitPorts } from './persistence';
+import { metadataPath, registerBackupPhases, type BackupPhase, registerReadOperation, registerStagingReadOperation, registerTextCommit, registerWriteFence, technicalId, type MetadataReadPorts, type TextCommitPhase, type TextCommitPorts } from './persistence';
 import type { MetadataStorageFactory, MetadataStoragePort } from './repository';
 
 /** Local storage identity only; Project identity and its logical-root lease do not change. */
@@ -34,7 +34,7 @@ function canonicalPath(path: string, prefix: boolean): string {
 
 /** No read starts before the fence; an already opened lazy handle is fenced again. */
 function fencedStream(open: () => ReadableStream<Uint8Array>, check: () => Promise<void>,
-  cancelUnused?: (reason: unknown) => Promise<void>): ReadableStream<Uint8Array> {
+  cancelUnused?: (reason: unknown) => Promise<void>, beforeEnd?: () => Promise<void>): ReadableStream<Uint8Array> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined, closed = false;
   const release = () => { reader?.releaseLock(); reader = undefined; };
   const cancel = async (reason: unknown) => {
@@ -51,6 +51,7 @@ function fencedStream(open: () => ReadableStream<Uint8Array>, check: () => Promi
         const part = await reader.read();
         const bytes = part.done ? undefined : part.value.slice();
         await check(); if (closed) return;
+        if (part.done && beforeEnd) { await beforeEnd(); if (closed) return; }
         if (part.done) { closed = true; release(); controller.close(); }
         else controller.enqueue(bytes!);
       } catch (error) {
@@ -63,6 +64,105 @@ function fencedStream(open: () => ReadableStream<Uint8Array>, check: () => Promi
   }, { highWaterMark: 0 });
 }
 
+/** A private phase cannot write a Journal receipt, index, start/step receipt or database.
+ * Root selection is audited at both boundaries. Each operation still checks
+ * the live lease and is restricted to this phase's uncommitted files. */
+async function runBackupPhase<T>(root: ProjectWorkspaceFS, fs: ProjectWorkspaceFS, phase: BackupPhase,
+  assertOwner: () => void, audit: (additional: number) => Promise<void>,
+  action: (files: ProjectWorkspaceFS, live: () => Promise<void>) => Promise<T>): Promise<T> {
+  const { projectRoot, mutationAuthority } = fs;
+  const entries = phase.kind === 'archive' ? 1 : phase.entries;
+  if (!Number.isSafeInteger(entries) || entries < 1) return fail('backup-phase-budget');
+  const prefix = phase.kind === 'evidence' ? metadataPath(fs, 'evidence/')
+    : phase.kind === 'originals' || phase.kind === 'changes' ? metadataPath(fs, `journal/${technicalId(phase.jobId)}/`)
+    : `${projectRoot}/v2/packages/backup-output/${technicalId(phase.jobId)}/`;
+  const evidence = phase.kind === 'originals' ? new Set(phase.evidence) : undefined;
+  const artifact = phase.kind === 'archive' ? `artifacts/${technicalId(phase.sinkId)}.zip` : undefined;
+  const allowed = (path: string, type: 'text' | 'bytes' | 'stream') => {
+    if (!path.startsWith(prefix)) return false;
+    const name = path.slice(prefix.length);
+    if (phase.kind === 'archive') return type === 'stream' && name === artifact;
+    if (phase.kind === 'evidence') return type === 'text' && /^[0-9a-f]{64}\.json$/.test(name);
+    if (phase.kind === 'originals') return type === 'bytes' && (
+      /^(source-manifest\.(json|sha256)|source-metadata\.am|source-protected-inventory\.json|source-exchange-bases\.json)$/.test(name) ||
+      /^base-evidence\/[0-9a-f]{64}$/.test(name) && !!evidence?.has(name.slice('base-evidence/'.length)));
+    if (phase.kind === 'changes') return type === 'bytes' && /^changes\/[0-9]{8}\.amchange$/.test(name) &&
+      Number(name.slice(8, 16)) < entries;
+    if (type === 'text') return name === 'capture.json' || name === 'prepared.json';
+    return type === 'bytes' && /^(manifest\.json|metadata\.am|protected-inventory\.json|exchange-bases\.json|base-evidence\/sha256\/[0-9a-f]{64})$/.test(name);
+  };
+  let active = true, reachedEnd = false;
+  const check = () => {
+    if (!active) fail('backup-phase-expired');
+    assertOwner();
+    mutationAuthority.assertEditable();
+    mutationAuthority.assertWorkspaceWriteAuthorized();
+  };
+  const live = async () => check();
+  const pendingInputs = phase.kind === 'originals' || phase.kind === 'changes' ? new Set<string>() : undefined;
+  const written = new Set<string>(), pending = new Set<Promise<unknown>>();
+  let failure: { error: unknown } | undefined;
+  const perform = <R>(path: string, write: 'text' | 'bytes' | 'stream' | undefined, work: () => Promise<R>) => {
+    const task = (async () => {
+      check();
+      if (write) {
+        if (!allowed(path, write) || written.has(path) || written.size >= entries) return fail('backup-phase-path');
+        if (pendingInputs && !pendingInputs.delete(path)) return fail('backup-phase-creation');
+        written.add(path);
+      } else if (!allowed(path, 'text') && !allowed(path, 'bytes')) return fail('backup-phase-path');
+      const result = await work(); check();
+      if (!write && pendingInputs) {
+        if (result === null) pendingInputs.add(path); else pendingInputs.delete(path);
+      }
+      return result;
+    })();
+    pending.add(task);
+    void task.then(() => pending.delete(task), error => { failure ??= { error }; pending.delete(task); });
+    return task;
+  };
+  const deny = async (): Promise<never> => fail('backup-phase-path');
+  const files: ProjectWorkspaceFS = Object.freeze({
+    projectRoot, mutationAuthority,
+    readText: deny, readBytesFrom: deny, list: deny, exists: deny, remove: deny, appendBytes: deny, appendText: deny,
+    readBytes: (path: string) => perform(path, undefined, async () => (await root.readBytes(path))?.slice() ?? null),
+    readStream: (path: string) => perform(path, undefined, async () => {
+      const file = await root.readStream(path);
+      return file && { size: file.size, stream: () => fencedStream(() => file.stream(), live) };
+    }),
+    writeText: (path: string, value: string, creation?: WorkspaceTextCreation) => perform(path, 'text', () => {
+      if (!creation) return fail('backup-phase-creation');
+      return root.writeText(path, value, { assertOwned() { check(); creation.assertOwned(); } });
+    }),
+    writeBytes: (path: string, bytes: Uint8Array) => perform(path, 'bytes', () => root.writeBytes(path, bytes.slice())),
+    writeStream: (path: string, stream: ReadableStream<Uint8Array>) => perform(path, 'stream', async () => {
+      const guarded = fencedStream(() => stream, live, reason => stream.cancel(reason), async () => {
+        await audit(1); check(); reachedEnd = true;
+      });
+      try { await root.writeStream(path, guarded); }
+      finally { if (!guarded.locked) await guarded.cancel().catch(() => undefined); }
+    }),
+  });
+  // Inputs still need index, start, ZIP and its receipt. The stream still
+  // needs its receipt. These slots never increase this writer's capability.
+  const later = phase.kind === 'inputs' ? 4 : phase.kind === 'archive' ? 1 : 0;
+  check(); await audit(entries + later); check();
+  let result!: T;
+  try { result = await action(files, live); }
+  catch (error) { failure ??= { error }; }
+  active = false;
+  if (pending.size) {
+    failure ??= { error: Error('backup-phase-unfinished') };
+    await Promise.allSettled([...pending]);
+  }
+  await audit(later);
+  assertOwner();
+  mutationAuthority.assertEditable();
+  mutationAuthority.assertWorkspaceWriteAuthorized();
+  if (failure) throw failure.error;
+  if (phase.kind === 'archive' && !reachedEnd) fail('backup-phase-incomplete');
+  return result;
+}
+
 /**
  * Internal preparation boundary, not a selector or permission to restore.
  * The root controller supplies an exact selection/staging-job fence reading the
@@ -72,7 +172,8 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
   input: Readonly<{ generationId: WorkspaceGenerationId; allowCreate: boolean; assertSelected: () => Promise<void>;
     assertWritable?: () => Promise<void>; assertOriginalWritable?: () => Promise<void>; assertSelectedWritable?: () => Promise<void>;
     auditReadOperations?: boolean; stagingReadOwner?: StagingReadOwner; ordinaryTextCommit?: () => boolean;
-    assertOriginalTextWritable?: () => Promise<void> }>,
+    assertOriginalTextWritable?: () => Promise<void>;
+    backupPhase?: { kind: 'first' | 'manual'; enabled(): boolean; audit(additional: number, kind: BackupPhase['kind']): Promise<void> } }>,
   openStorage: GenerationStorageOpener) {
   const generationId = checkedId(input.generationId), allowCreate = input.allowCreate,
     assertSelected = input.assertSelected, assertWritable = input.assertWritable,
@@ -345,6 +446,23 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
   };
   if (auditReadOperations) registerReadOperation(fs, factory, scopedOperation);
   else if (stagingReadOwner) registerStagingReadOperation(fs, factory, scopedOperation);
+  const backup = input.backupPhase;
+  if (backup && generationId !== null) {
+    registerBackupPhases(fs, backup, (phase, assertLease, action) => {
+      if (!backup.enabled()) return action(fs);
+      const staging = phase.kind === 'originals' || phase.kind === 'changes';
+      if (staging && phase.jobId !== generationId) return fail('backup-phase-binding');
+      if (backup.kind === 'first'
+        ? !stagingReadOwner || !allowCreate || !(staging || phase.kind === 'evidence')
+        : !assertSelectedWritable || staging || phase.kind === 'evidence') return fail('backup-phase-binding');
+      const assertOwner = () => {
+        assertLease();
+        if (disposed || !backup.enabled()) fail('backup-phase-expired');
+        stagingReadOwner?.(fs, factory);
+      };
+      return runBackupPhase(root, fs, phase, assertOwner, additional => checkState(() => backup.audit(additional, phase.kind)), action);
+    });
+  }
   if (input.ordinaryTextCommit && (originalTextWritable || assertSelectedWritable && generationId !== null))
     registerTextCommit(fs, factory, input.ordinaryTextCommit, (action, assertLease) =>
       scopedOperation(action, undefined, assertLease), (transaction, documentKey, action, assertLease) =>

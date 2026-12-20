@@ -85,6 +85,7 @@ export function createDeferredViewport() {
       },
       observePresentation(listener){if(closed)return()=>{};presentationListeners.add(listener);bindPresentation();return()=>{presentationListeners.delete(listener);if(!presentationListeners.size)detachPresentation();};},
       update(next) { display = next; runtime?.update(next); },
+      isDragging: () => runtime?.isDragging?.() ?? read().dragging,
       setActive(next, ...context) { active = next; runtime?.setActive(next, ...context); },
       read,
       revealPin: (display, captionId, destination) => runtime?.revealPin?.(display, captionId, destination) ?? false,

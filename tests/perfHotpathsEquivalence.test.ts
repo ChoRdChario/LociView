@@ -226,7 +226,11 @@ describe('Hot-path optimizations preserve exact bit-for-bit contracts', () => {
       override slice() { return this; }
       override subarray(start = 0, end = this.length) { return new Uint8Array(end - start).fill(255); }
     }
-    const borrowed = new AlteredView(raw);
+    const parent = new Uint8Array(raw.length + 8);
+    parent.set(raw, 4);
+    const borrowed = new AlteredView(parent.buffer, 4, raw.length);
+    Object.defineProperty(borrowed, 'constructor', { get() { throw Error('untrusted species'); } });
+    Object.defineProperty(borrowed, 'byteOffset', { value: 0 });
     const input = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(borrowed); c.close(); } }, { highWaterMark: 0 });
     const complete = (d: { digest: string; byteLength: number }) => {
       expect(d).toEqual({ digest: expected.sha256, byteLength: raw.length });

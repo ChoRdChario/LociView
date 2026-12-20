@@ -5,7 +5,7 @@ import { MetadataProjectSession, measureMetadata, type MetadataSessionRead } fro
 import { MetadataRepository, type MetadataStorageFactory, type MetadataStoragePort } from '../src/projectMetadata/repository';
 import { PersistentContentVerifier, type VerifiedInventoryPort } from '../src/projectMetadata/contentEvidence';
 import { TransactionJournal } from '../src/projectMetadata/journal';
-import { digest, json, jsonDigest, metadataPath, selectedTextCommit, textPreparationFS, underWriteLease, withMetadataRead, writeReceipt, type MetadataReadPorts, type TextCommitPorts } from '../src/projectMetadata/persistence';
+import { digest, json, jsonDigest, metadataPath, selectedTextCommit, textPreparationFS, underWriteLease, hasBackupLease, withBackupPhase, withMetadataRead, writeReceipt, type MetadataReadPorts, type TextCommitPorts } from '../src/projectMetadata/persistence';
 import type { ContentRequest, ProjectContentVerifier } from '../src/domain/projectContentChecks';
 import { ProjectMetadataSource, type MetadataLimits } from '../src/projectMetadata/source';
 import { planRemoteChanges, type FullMetadataSource } from '../src/projectMetadata/remote';
@@ -310,9 +310,21 @@ describe('local generation capabilities (ports only, not backup restore/selectio
     const state: { presence: Awaited<ReturnType<VerifiedInventoryPort['inspect']>> } = { presence: 'verified-present' };
     const inspect = vi.fn(async (_request: ContentRequest) => state.presence);
     const execute = vi.fn(async (request: ContentRequest) => ({ request, scope, outcome: 'unsupported' }));
-    const verifier = (allow = false) => new PersistentContentVerifier(fs, limits, { scope, verify: execute }, version, { inspect }, allow);
+    const verifier = (allow = false, snapshot = false) => new PersistentContentVerifier(fs, limits, { scope, verify: execute }, version, { inspect }, allow, undefined, undefined, snapshot);
     return { request, path, facts, write, state, inspect, execute, verifier };
   }
+
+  it('opens each backup evidence receipt once per observation and rejects later changes', async () => {
+    const f = local(), e = await evidence(f.fs, f.fs), verifier = e.verifier(false, true);
+    expect(() => e.verifier(true, true)).toThrow('backup-content-read-only');
+    const opened = vi.spyOn(f.fs, 'readStream'), reread = vi.spyOn(f.fs, 'readBytes');
+    await expect(verifier.verify(e.request)).resolves.toMatchObject({ outcome: 'verified' });
+    await f.fs.writeText(e.path, '{}');
+    await expect(verifier.verify(e.request)).rejects.toThrow('content-evidence');
+    expect(opened).toHaveBeenCalledTimes(2);
+    expect(reread).not.toHaveBeenCalled();
+    expect(e.execute).not.toHaveBeenCalled();
+  });
 
   it('readonly content evidence reads a fresh owned receipt with two audits, keeping hasEvidence and new-evidence calls strict', async () => {
     const f = local(); let audits = 0;
@@ -670,6 +682,114 @@ describe('local generation capabilities (ports only, not backup restore/selectio
       await expect(perform()).rejects.toThrow('Retired'); expect(events).toEqual(['audit', 'write', 'audit']);
       events.length = 0; await expect(perform()).rejects.toThrow('Retired'); expect(events).toEqual(['audit']);
     } finally { fsWrite.mockRestore(); await scope.dispose(); }
+  });
+
+  it('isolates original and change staging and rejects closing loss before acknowledgment', async () => {
+    const f = local(), audit = vi.fn(async (_entries: number, _kind: string) => {});
+    const scope = await openWorkspaceGeneration(f.fs, { generationId: nextId, allowCreate: true,
+      assertSelected: async () => {}, stagingReadOwner: { assertOwner() {} },
+      backupPhase: { kind: 'first', enabled: () => true, audit } },
+      async () => ({ factory: f.original.storage, dispose: async () => {} }));
+    const prefix = metadataPath(scope.fs, `journal/${nextId}/`), original = prefix + 'source-metadata.am';
+    const change = prefix + 'changes/00000000.amchange', bytes = new Uint8Array([3, 4]);
+    const originals = { kind: 'originals', jobId: nextId, entries: 5, evidence: [] } as const;
+    const changes = { kind: 'changes', jobId: nextId, entries: 1 } as const;
+    let expired!: ProjectWorkspaceFS;
+    try {
+      await underWriteLease(scope.fs, async lease => {
+        await withBackupPhase(scope.fs, lease, originals, async files => {
+          expired = files;
+          expect(await files.readStream(original)).toBeNull();
+          await files.writeBytes(original, bytes);
+        });
+        expect(audit.mock.calls).toEqual([[5, 'originals'], [0, 'originals']]);
+        await expect(expired.readBytes(original)).rejects.toThrow('backup-phase-expired');
+        expect(() => withBackupPhase(scope.fs, lease, { ...changes, jobId: 'a'.repeat(32) },
+          async () => {})).toThrow('backup-phase-binding');
+        for (const path of [change, prefix + 'published.json', prefix + 'base-evidence/' + 'a'.repeat(64)]) {
+          await expect(withBackupPhase(scope.fs, lease, originals, files => files.readBytes(path))).rejects.toThrow('backup-phase-path');
+        }
+        for (const path of [original, prefix + 'changes/00000001.amchange', prefix + 'blobsVerified.json']) {
+          await expect(withBackupPhase(scope.fs, lease, changes, files => files.readBytes(path))).rejects.toThrow('backup-phase-path');
+        }
+        await expect(withBackupPhase(scope.fs, lease, originals, files => files.writeBytes(original, bytes))).rejects.toThrow('backup-phase-creation');
+        audit.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('generation retired'));
+        await expect(withBackupPhase(scope.fs, lease, changes, async files => {
+          expect(await files.readBytes(change)).toBeNull();
+          await files.writeBytes(change, bytes);
+          expect(await files.readBytes(change)).toEqual(bytes);
+        })).rejects.toThrow('generation retired');
+        expect(await f.fs.readBytes(prefix + 'blobsVerified.json')).toBeNull();
+      });
+    } finally { await scope.dispose(); }
+  });
+
+  it('bounds backup writes to one lease, one input set and one audited stream irrespective of chunks', async () => {
+    const f = local(), audit = vi.fn(async (_entries: number) => {}), selected = vi.fn(async () => {});
+    let ordinary = true;
+    const scope = await openWorkspaceGeneration(f.fs, { generationId: nextId, allowCreate: false, auditReadOperations: true,
+      assertSelected: selected, assertSelectedWritable: selected, backupPhase: { kind: 'manual', enabled: () => ordinary, audit } },
+      async () => ({ factory: f.original.storage, dispose: async () => {} }));
+    const root = `${scope.fs.projectRoot}/v2/packages/backup-output/${nextId}/`, payload = root + 'metadata.am';
+    const inputs = { kind: 'inputs', jobId: nextId, entries: 2 } as const;
+    const archive = { kind: 'archive', jobId: nextId, sinkId: nextId } as const, path = root + `artifacts/${nextId}.zip`;
+    const stream = () => new ReadableStream<Uint8Array>({
+      start(controller) { for (let i = 0; i < 20; i++) controller.enqueue(new Uint8Array([i])); controller.close(); },
+    });
+    let expired!: ProjectWorkspaceFS, oldLease!: object;
+    try {
+      await underWriteLease(scope.fs, async lease => {
+        oldLease = lease;
+        expect(hasBackupLease(scope.fs, 'manual', lease)).toBe(true);
+        expect(hasBackupLease(scope.fs, 'first', lease)).toBe(false);
+        await withBackupPhase(scope.fs, lease, inputs, async files => {
+          expired = files;
+          await files.writeBytes(payload, new Uint8Array([1, 2]));
+          await writeReceipt(files, root + 'prepared.json', { version: 1 }, limits);
+          selected.mockClear();
+          expect(await scope.fs.readBytes(payload)).toEqual(new Uint8Array([1, 2]));
+          expect(selected).toHaveBeenCalledTimes(2);
+        });
+        expect(audit.mock.calls).toEqual([[6, 'inputs'], [4, 'inputs']]);
+        await expect(expired.readBytes(payload)).rejects.toThrow('backup-phase-expired');
+        audit.mockClear();
+        await withBackupPhase(scope.fs, lease, archive, files => files.writeStream(path, stream()));
+        expect(audit.mock.calls).toEqual([[2, 'archive'], [1, 'archive'], [1, 'archive']]);
+        expect(await f.fs.readBytes(path)).toHaveLength(20);
+      });
+      await expect(underWriteLease(scope.fs, () => withBackupPhase(scope.fs, oldLease, inputs, async () => {}))).rejects.toThrow('backup-phase-lease');
+      for (const invalid of [root + 'start.json', root + '../metadata.am', root + 'steps/x.json']) {
+        await expect(underWriteLease(scope.fs, lease => withBackupPhase(scope.fs, lease, inputs, async files =>
+          writeReceipt(files, invalid, { version: 1 }, limits)))).rejects.toThrow('backup-phase-path');
+        expect(await f.fs.exists(invalid)).toBe(false);
+      }
+      audit.mockClear();
+      audit.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('retired before close'));
+      const newId = 'b'.repeat(32), next = root + `artifacts/${newId}.zip`;
+      await expect(underWriteLease(scope.fs, lease => withBackupPhase(scope.fs, lease, { ...archive, sinkId: newId },
+        files => files.writeStream(next, stream())))).rejects.toThrow('retired before close');
+      expect(audit.mock.calls).toEqual([[2, 'archive'], [1, 'archive'], [1, 'archive']]);
+      expect(await f.fs.exists(next)).toBe(false);
+      const cancel = vi.fn();
+      const revoked = new ReadableStream<Uint8Array>({
+        pull(controller) { ordinary = false; controller.enqueue(new Uint8Array([3])); },
+        cancel,
+      }, { highWaterMark: 0 });
+      await expect(underWriteLease(scope.fs, lease => withBackupPhase(scope.fs, lease, { ...archive, sinkId: newId },
+        files => files.writeStream(next, revoked)))).rejects.toThrow('backup-phase-expired');
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(await f.fs.exists(next)).toBe(false);
+      ordinary = true;
+      await expect(underWriteLease(scope.fs, lease => withBackupPhase(scope.fs, lease, inputs, async files => {
+        ordinary = false;
+        await files.writeBytes(payload, new Uint8Array([5]));
+      }))).rejects.toThrow('backup-phase-expired');
+      expect(await f.fs.readBytes(payload)).toEqual(new Uint8Array([1, 2]));
+      await underWriteLease(scope.fs, async lease => {
+        expect(hasBackupLease(scope.fs, 'manual', lease)).toBe(false);
+        await withBackupPhase(scope.fs, lease, inputs, async files => { expect(files).toBe(scope.fs); });
+      });
+    } finally { await scope.dispose(); }
   });
 
   it('runs one fresh combined audit at each selected write fence and refuses stale success', async () => {
@@ -1082,6 +1202,23 @@ describe('streamed bodies connected to metadata creation (memory FS/fake origin 
     await expect(readerStore.openReadOnly(ref)).rejects.toMatchObject({ code: 'unverified' });
   });
 
+  it('checks a fresh backup inventory snapshot on every call without hiding a removed body or changed receipt', async () => {
+    const fs = new MemoryFS(), store = new OriginBlobStore(fs, budget, locks().manager);
+    const ref = await store.put(chunks(new Uint8Array([1, 2, 3])), 'application/octet-stream');
+    const object = (await fs.list('v2/cas/objects/'))[0]!, receipt = (await fs.list('v2/cas/sha256/'))[0]!;
+    const reread = vi.spyOn(fs, 'readBytes');
+    const opened = vi.spyOn(fs, 'readStream');
+    expect(await store.inspect(ref)).toBe('verified-present');
+    await store.openReadOnly(ref);
+    await store.open(ref);
+    expect(opened.mock.calls.filter(([key]) => key === receipt)).toHaveLength(3);
+    await fs.remove(object);
+    expect(await store.inspect(ref)).toBe('missing');
+    await fs.writeText(receipt, '{}');
+    expect(await store.inspect(ref)).toBe('suspect');
+    expect(reread).not.toHaveBeenCalled();
+  });
+
   it('store.open observes receipt and object once while preserving corrupt/unverified/suspect handling', async () => {
     const fs = new MemoryFS(), lock = locks(), store = new OriginBlobStore(fs, budget, lock.manager);
     const ref = await store.put(chunks(new Uint8Array([1, 2, 3, 4])), 'application/octet-stream');
@@ -1198,6 +1335,7 @@ describe('streamed bodies connected to metadata creation (memory FS/fake origin 
         return (this.fake ?? new Uint8Array(new ArrayBuffer(this.length)).fill(255)).subarray(start, end);
       }
     }
+    const pieces = new Map<ArrayBufferLike, number[]>();
     class LargeSingleChunkFS extends MemoryFS {
       mode: 'valid' | 'corrupt' | 'cancel' = 'valid';
       override async readStream(path: string) {
@@ -1220,25 +1358,31 @@ describe('streamed bodies connected to metadata creation (memory FS/fake origin 
           : new BoundedAlteredView(stored);
         return {
           size: payload.length,
-          stream: () => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(payload); c.close(); } }),
+          stream: () => new ReadableStream<Uint8Array>({ start(c) {
+            pieces.set(payload.buffer, []);
+            c.enqueue(payload); c.close();
+          } }),
         };
       }
     }
 
     const fs = new LargeSingleChunkFS(), storeLimits = { ...budget, maxBlobBytes: 2_000_000, maxChunkBytes: 32_768, maxChunks: 20 };
     const store = new OriginBlobStore(fs, storeLimits, locks().manager);
-    const sliceSizes: number[] = [], origSlice = Uint8Array.prototype.slice;
+    const origSlice = Uint8Array.prototype.slice;
     const sliceSpy = vi.spyOn(Uint8Array.prototype, 'slice').mockImplementation(function(this: Uint8Array, start?: number, end?: number) {
       const out = origSlice.call(this, start, end);
-      if (this.length === raw.length && Object.getPrototypeOf(this) !== Uint8Array.prototype) sliceSizes.push(out.length);
+      // Track the supplied storage, including plain views of a subclass buffer.
+      pieces.get(this.buffer)?.push(out.length);
       return out;
     });
     let ref;
     try {
       ref = await store.put(chunks(raw, 32_768), 'application/octet-stream');
-      expect(sliceSizes.length).toBeGreaterThan(1);
-      expect(Math.max(...sliceSizes)).toBeLessThanOrEqual(32_768);
+      expect(pieces.size).toBeGreaterThan(0);
+      const passes = pieces.size;
       await store.verify(ref);
+      expect(pieces.size).toBeGreaterThan(passes);
+      for (const sizes of pieces.values()) expect(sizes).toEqual([32_768, 32_768, 32_768, 1_696]);
     } finally { sliceSpy.mockRestore(); }
 
     fs.mode = 'cancel';

@@ -1,4 +1,4 @@
-import { inspectDeclaredValidationModel, inspectDeclaredValidationBlob, readValidationBody } from '../projectFiles/content';
+import { inspectOwnedValidationModel, inspectDeclaredValidationBlob, readValidationBody } from '../projectFiles/content';
 import { isPointModel, isGsModel, isGlbModel, type ValidatedModel } from '../projectFiles/pointPly';
 import type { ValidatedGlb } from '../projectFiles/glb';
 import { nativeSpatialModelBounds } from '../projectFiles/nativeSpatial';
@@ -67,7 +67,7 @@ export async function prepareReviewView(file: Blob | PackageArchive | ReviewArch
     for(const record of reps){const blob = object(record.blob);
     const file=inspection.archive.entryBlob(`blobs/sha256/${string(blob.digest)}`);
     const source = record.contentKind==='gaussianSplat' ? await inspectDeclaredValidationBlob(record,file,policy,decode,jpeg,'review') :
-      await inspectDeclaredValidationModel(record,await readValidationBody(file,limits.maxFileBytes),limits,decode,jpeg,'review');
+      await inspectOwnedValidationModel(record,await readValidationBody(file,limits.maxFileBytes),limits,decode,jpeg,'review');
     const slots = isGsModel(source)&&record.materialCatalog===undefined?[]:list(object(record.materialCatalog).slots).map(object);
     const actual = new Set(source.materials.map(canonical));
     if (!same(record.logicalBoundsAsset, nativeSpatialModelBounds(record, source)) || slots.length !== source.materials.length ||
@@ -171,7 +171,7 @@ export async function prepareReviewView(file: Blob | PackageArchive | ReviewArch
         const bytes = await readValidationBody(file, limits.maxFileBytes);
         if (await hashOwnedBytes(bytes) !== ref.digest) throw Error('モデルの原本が一致しません。');
         const admitted = admittedGlbs.has(string(record.id));
-        const source = await inspectDeclaredValidationModel(expected, bytes, policy, decode, admitted ? reviewTextureJpeg : jpeg, 'review');
+        const source = await inspectOwnedValidationModel(expected, bytes, policy, decode, admitted ? reviewTextureJpeg : jpeg, 'review');
         if (admitted && isGlbModel(source) && source.jpeg && !source.occurrences) reinspectedGlbs.add(source);
         return source;
       }

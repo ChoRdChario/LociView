@@ -265,6 +265,42 @@ describe('OPFS one readonly parent hint with fresh file lookup', () => {
     expect(f.fileHandle).toHaveBeenCalledTimes(4); expect(f.file).toHaveBeenCalledTimes(4);
     expect(f.directory).toHaveBeenCalledTimes(2); expect(f.root.resolve).toHaveBeenCalledTimes(3);
   });
+  it('walks to consecutive siblings once but always opens each file independently', async () => {
+    const f = await readParentFixture(); f.put('deep/parent/b', 'different');
+    expect(await Promise.all(['a', 'b', 'a'].map(name => f.fs.readText('deep/parent/' + name))))
+      .toEqual(['1234', 'different', '1234']);
+    expect(f.directory).toHaveBeenCalledTimes(2);
+    expect(f.fileHandle).toHaveBeenCalledTimes(3); expect(f.file).toHaveBeenCalledTimes(3);
+    f.put('deep/parent/a', 'later');
+    expect(await f.fs.readText('deep/parent/a')).toBe('later');
+    expect(f.root.resolve).toHaveBeenCalledTimes(1);
+  });
+  it('closes admission before entering native code even with an already queued sibling', async () => {
+    const f = await readParentFixture(); f.put('deep/parent/b', 'other');
+    const queued = Promise.resolve().then(() => f.fs.readText('deep/parent/b'));
+    const first = f.fs.readText('deep/parent/a');
+    expect(f.directory).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(f.directory).toHaveBeenCalledOnce();
+    const independent = f.fs.readText('deep/parent/a');
+    expect(await Promise.all([first, queued, independent])).toEqual(['1234', 'other', '1234']);
+    expect(f.directory).toHaveBeenCalledTimes(4);
+    expect(f.file).toHaveBeenCalledTimes(3);
+  });
+  it('forgets pending traversal after the batch, on mutation and on refusal', async () => {
+    const f = await readParentFixture(), error = new DOMException('denied', 'NotAllowedError');
+    f.directory.mockRejectedValueOnce(error);
+    const failed = await Promise.allSettled([f.fs.readText('deep/parent/a'), f.fs.readText('deep/parent/b')]);
+    expect(failed).toEqual([0, 1].map(() => ({ status: 'rejected', reason: error })));
+    const first = f.fs.readText('deep/parent/a');
+    await Promise.resolve();
+    const second = f.fs.readText('deep/parent/a');
+    const write = f.fs.writeText('scratch', 'x');
+    const third = f.fs.readText('deep/parent/a');
+    expect(await Promise.all([first, second, third])).toEqual(['1234', '1234', '1234']);
+    await write;
+    expect(f.directory).toHaveBeenCalledTimes(7);
+  });
   it('keeps root files and unsupported resolve on the original path', async () => {
     const f = await readParentFixture();
     await f.fs.readText('scratch'); await f.fs.readText('scratch'); expect(f.root.resolve).not.toHaveBeenCalled();

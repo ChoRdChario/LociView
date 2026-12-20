@@ -94,7 +94,7 @@ export function inspectPhysical(doc: PhysicalDoc, inputProof: MetadataProof, lim
 export function inspectPhysicalSource(doc: PhysicalDoc, inputProof: MetadataProof, limits: MetadataLimits) {
   const result = inspectPhysicalDetail(doc, inputProof, limits);
   return { input: result.input, portableChanges: result.portableChanges, scenePlacementChanges: result.scenePlacementChanges,
-    mediaRecords: result.mediaRecords, declarations: result.declarations };
+    mediaRecords: result.mediaRecords, declarations: result.declarations, counts: result.counts };
 }
 /** Encoding witness only, never a selected/default View. Include overwritten original scalars. */
 export function originalEntryWitness(doc: PhysicalDoc, proof: MetadataProof, limits: MetadataLimits, sceneId: string): string {
@@ -115,7 +115,9 @@ function inspectPhysicalDetail(doc: PhysicalDoc, inputProof: MetadataProof, limi
   if (!bytes.length) fail('empty-history');
   const decoded = bytes.map(b => A.decodeChange(b));
   const declarations: Readonly<{ changeId: string; declaration: EditorDeclaration }>[] = [];
+  let dependencies = 0;
   for (const change of decoded) {
+    dependencies += change.deps.length;
     const declaration = inspectEditorMessage(change.message, limits);
     if (declaration) declarations.push(Object.freeze({ changeId: change.hash, declaration }));
   }
@@ -252,5 +254,5 @@ function inspectPhysicalDetail(doc: PhysicalDoc, inputProof: MetadataProof, limi
     }
   }
   const input = Object.freeze({ ...(map2 ? { semanticProfile: profile } : {}), schema: schema!, recordMaps: Object.freeze(Object.keys(projectRecordMaps)), history: read.history });
-  return { input, portableChanges, scenePlacementChanges, mediaRecords, declarations: Object.freeze(declarations), scalars: Object.freeze(originals), nodesUsed, workUsed: work + nodesUsed + read.workUsed };
+  return { input, portableChanges, scenePlacementChanges, mediaRecords, counts: Object.freeze({ operations, dependencies }), declarations: Object.freeze(declarations), scalars: Object.freeze(originals), nodesUsed, workUsed: work + nodesUsed + read.workUsed };
 }

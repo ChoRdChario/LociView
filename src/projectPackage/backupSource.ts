@@ -1,6 +1,6 @@
 import type { MetadataProjectSession, MetadataSessionRead } from '../projectMetadata/session';
 import { ProjectMetadataSource, type MetadataLimits, type MetadataProof } from '../projectMetadata/source';
-import type { OriginBlobStore } from '../projectMetadata/blobStore';
+import type { OriginBlobStore, StoredBlobRef } from '../projectMetadata/blobStore';
 import { checkedBlobStream } from '../projectMetadata/blobStream';
 import type { WorkspaceBaseStore } from './workspaceBases';
 import { PACKAGE_LIMITS as L } from './contract';
@@ -13,6 +13,8 @@ import { checkAbort } from './zipChecks';
 const fail = (code: string): never => { throw new PackageControlError(code); };
 const equal = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
 type Description = Awaited<ReturnType<typeof inspectBackupOriginals>>;
+type PresentBody = (store: Pick<OriginBlobStore, 'openReadOnly'>, ref: StoredBlobRef) => boolean;
+
 /** Owned original backup inputs, not proof of complete bodies or a saved file.
  * Body verification timing belongs to each factory; writers verify independently. */
 export class BackupSourceCapture {
@@ -37,33 +39,41 @@ export class BackupSourceCapture {
   static async prepare(session: Pick<MetadataProjectSession, 'read'>, expectedToken: string,
     bases: Pick<WorkspaceBaseStore, 'snapshot' | 'readEvidence'>, store: Pick<OriginBlobStore, 'openReadOnly'>,
     limits: MetadataLimits, signal?: AbortSignal) {
-    return this.prepareOwned(session, expectedToken, bases, store, limits, 'full', signal);
+    return this.prepareOwned({ session }, expectedToken, bases, store, limits, 'full', signal);
   }
   /** Ordinary manual output only: observe receipts/existence/size here, then let
    * the output writer verify every fixed expected body before file completion. */
   static async prepareManualOutput(session: Pick<MetadataProjectSession, 'read'>, expectedToken: string,
     bases: Pick<WorkspaceBaseStore, 'snapshot' | 'readEvidence'>, store: Pick<OriginBlobStore, 'openReadOnly'>,
     limits: MetadataLimits, signal?: AbortSignal) {
-    return this.prepareOwned(session, expectedToken, bases, store, limits, 'manual-output-preflight', signal);
+    return this.prepareOwned({ session }, expectedToken, bases, store, limits, 'manual-output-preflight', signal);
   }
-  private static async prepareOwned(session: Pick<MetadataProjectSession, 'read'>, expectedToken: string,
+  /** Internal to a new leased checkpoint. Session checks this publication and
+   * the entire bases table again after protection and before any persistence. */
+  static prepareCheckpointInput(read: MetadataSessionRead, expectedToken: string,
     bases: Pick<WorkspaceBaseStore, 'snapshot' | 'readEvidence'>, store: Pick<OriginBlobStore, 'openReadOnly'>,
-    limits: MetadataLimits, bodyCheck: 'full' | 'manual-output-preflight', signal?: AbortSignal) {
+    limits: MetadataLimits, signal?: AbortSignal, present?: PresentBody) {
+    return this.prepareOwned({ checkpoint: read }, expectedToken, bases, store, limits, 'manual-output-preflight', signal, present);
+  }
+  private static async prepareOwned(input: { session: Pick<MetadataProjectSession, 'read'> } | { checkpoint: MetadataSessionRead }, expectedToken: string,
+    bases: Pick<WorkspaceBaseStore, 'snapshot' | 'readEvidence'>, store: Pick<OriginBlobStore, 'openReadOnly'>,
+    limits: MetadataLimits, bodyCheck: 'full' | 'manual-output-preflight', signal?: AbortSignal, present?: PresentBody) {
     const ready = (read: MetadataSessionRead) => {
       if (read.state !== 'ready' || !read.source || !read.publication || read.source.token !== expectedToken ||
         read.provider?.kind !== 'scene-provider' || read.provider.token !== expectedToken) return fail('backup-not-ready');
       return { source: read.source, publication: read.publication };
     };
-    checkAbort(signal); const before = ready(await session.read()); checkAbort(signal);
+    checkAbort(signal); const before = ready('session' in input ? await input.session.read() : input.checkpoint); checkAbort(signal);
     const bytes = before.source.encodeFullSource(), source = ProjectMetadataSource.fromFullSource(bytes, before.source.proof, packageSourceLimits(limits));
     const tableBytes = backupEncode(await bases.snapshot()); checkAbort(signal);
     const { table } = readBackupBases(tableBytes, source.proof), evidence: BackupEvidenceBytes[] = [];
     for (const reference of backupEvidenceRefs(table)) {
       evidence.push({ reference, bytes: (await bases.readEvidence(reference)).slice() }); checkAbort(signal);
     }
-    const result = await this.collect(bytes, source, tableBytes, evidence, before.publication, store, limits, bodyCheck, signal);
+    const result = await this.collect(bytes, source, tableBytes, evidence, before.publication, store, limits, bodyCheck, signal, present);
+    if ('checkpoint' in input) return result;
     if (!equal(tableBytes, backupEncode(await bases.snapshot()))) fail('backup-bases-changed');
-    const after = ready(await session.read()); checkAbort(signal);
+    const after = ready(await input.session.read()); checkAbort(signal);
     if (before.publication !== after.publication) fail('backup-publication-changed'); return result;
   }
   /** Caller originals copied before the first await. No current Session assertion. */
@@ -84,8 +94,8 @@ export class BackupSourceCapture {
     return this.collect(owned, source, table, copies, null, store, limits, 'full', signal);
   }
   private static async collect(bytes: Uint8Array, source: ProjectMetadataSource, table: Uint8Array, evidence: readonly BackupEvidenceBytes[],
-    publication: string | null, store: Pick<OriginBlobStore, 'openReadOnly'>, limits: MetadataLimits,
-    bodyCheck: 'full' | 'manual-output-preflight', signal?: AbortSignal) {
+    publication: string | null, store: Pick<OriginBlobStore, 'openReadOnly'> & Partial<Pick<OriginBlobStore, 'assertReadSize'>>, limits: MetadataLimits,
+    bodyCheck: 'full' | 'manual-output-preflight', signal?: AbortSignal, present?: PresentBody) {
     const description = await inspectBackupOriginals(source, table, evidence, limits, signal);
     const refs = new Map(description.bodyRefs.map(r => [r.digest, r]));
     const streamLimits = { maxBlobBytes: L.blobBytes, maxChunkBytes: 65_536, maxChunks: L.streamChunks };
@@ -102,7 +112,12 @@ export class BackupSourceCapture {
             const entry = entries[index]!;
             try {
               checkAbort(signal);
-              const file = await store.openReadOnly(refs.get(entry.sha256)!, { ...streamLimits, maxChunkBytes: L.chunkBytes });
+              const ref = refs.get(entry.sha256)!, ceiling = { ...streamLimits, maxChunkBytes: L.chunkBytes };
+              if (store.assertReadSize && ref.byteLength === entry.byteLength && present?.(store, ref)) {
+                store.assertReadSize(ref, ceiling);
+                continue;
+              }
+              const file = await store.openReadOnly(ref, ceiling);
               checkAbort(signal);
               if (file.size !== entry.byteLength) fail('backup-body-size');
             } catch (error) { if (!failed) { failed = true; failure = error; } return; }

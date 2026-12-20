@@ -179,10 +179,10 @@ export function createProjectMedia(document: Document, host: ProjectPanelHost, c
       actionCards.set(id,{root:card,edit,moves,update});update();return card;
   }
   return { root, render, hasChanges: owned, composing: () => !!draft?.composing,
-    photosOnly(captionId: string) {
+    photosOnly(captionId: string, expectedCount: number) {
       if (stored.open) return false;
       const items = rows(captionId);
-      return items.length > 0 && items.every(item => item.media?.mediaKind === 'image');
+      return items.length === expectedCount && items.every(item => item.media?.mediaKind === 'image');
     },
     gallery(captionId: string) {
       let lifetime = scope(), read = reader(captionId);
@@ -190,7 +190,7 @@ export function createProjectMedia(document: Document, host: ProjectPanelHost, c
       return { root: thumbs.root, render(active = true) { if (lifetime !== scope()) { lifetime = scope(); read = reader(captionId); } thumbs.render(active); }, dispose: thumbs.dispose };
     },
     dispose() { disposed = true; returnFocus = null; document.removeEventListener?.('focusin', movedFocus); gallery?.dispose(); picker.dispose(); actionCards.clear();bodies.clear(); root.remove(); } } satisfies ProjectPanel & {
-      photosOnly(captionId: string): boolean;
+      photosOnly(captionId: string, expectedCount: number): boolean;
       gallery(captionId: string): { root: HTMLElement; render(active?: boolean): void; dispose(): void };
     };
 }

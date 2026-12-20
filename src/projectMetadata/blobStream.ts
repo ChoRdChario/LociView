@@ -17,6 +17,14 @@ const throwIfAborted = (signal?: AbortSignal) => {
 export function checkedBlobStream(input: ReadableStream<Uint8Array>, limits: BlobStreamLimits,
   complete: (digest: BlobDigest) => void, expected?: BlobDigest, signal?: AbortSignal,
   failed?: (error: unknown) => Promise<void>, onChunk?: (chunk: Uint8Array) => void): ReadableStream<Uint8Array> {
+  return verifyChunks(input, limits, complete, expected, signal, failed, onChunk, false);
+}
+
+// Only the private splitter below can transfer ownership of native chunks.
+function verifyChunks(input: ReadableStream<Uint8Array>, limits: BlobStreamLimits,
+  complete: (digest: BlobDigest) => void, expected: BlobDigest | undefined, signal: AbortSignal | undefined,
+  failed: ((error: unknown) => Promise<void>) | undefined, onChunk: ((chunk: Uint8Array) => void) | undefined,
+  owned: boolean): ReadableStream<Uint8Array> {
   const reader = input.getReader(), hash = new NativeSha256();
   let byteLength = 0, chunks = 0, released = false, cancelled = false;
   const onAbort = () => { void reader.cancel(signal?.reason).catch(() => {}); };
@@ -37,7 +45,7 @@ export function checkedBlobStream(input: ReadableStream<Uint8Array>, limits: Blo
           throw new BlobStoreError('limit');
         // Own the whole raw chunk before any yield. Keep input budgets and the
         // consumer's chunk unchanged while giving large digests task boundaries.
-        const chunk = new Uint8Array(r.value); let started = performance.now();
+        const chunk = owned ? r.value : new Uint8Array(r.value); let started = performance.now();
         for (let at = 0; at < chunk.length; at += 65_536) {
           hash.update(chunk.subarray(at, Math.min(at + 65_536, chunk.length)));
           if (at + 65_536 < chunk.length && performance.now() - started >= 8) {
@@ -148,13 +156,21 @@ export function storedBlobStream(input: ReadableStream<Uint8Array>, limits: Blob
         if (!pending) {
           if (++reads > maxChunks) throw new BlobStoreError('limit');
           const r = await reader.read(); if (r.done) { c.close(); release(); return; }
-          if (!(r.value instanceof Uint8Array)) throw new BlobStoreError('invalid'); pending = r.value; at = 0;
+          if (!(r.value instanceof Uint8Array)) throw new BlobStoreError('invalid');
+          // Borrow only the intrinsic byte range. A supplied subclass can
+          // override accessors and even substitute a different slice via species.
+          const proto = Uint8Array.prototype;
+          pending = new Uint8Array(Reflect.get(proto, 'buffer', r.value),
+            Reflect.get(proto, 'byteOffset', r.value), Reflect.get(proto, 'byteLength', r.value));
+          at = 0;
         }
-        const end = Math.min(at + limits.maxChunkBytes, pending.length); c.enqueue(Uint8Array.prototype.slice.call(pending, at, end)); at = end;
+        const end = Math.min(at + limits.maxChunkBytes, pending.length);
+        c.enqueue(pending.slice(at, end)); // one bounded, private copy before yielding
+        at = end;
         if (at === pending.length) pending = null;
       } catch (error) { try { await reader.cancel(error); } catch { /* Preserve failure. */ } release(); c.error(error); }
     },
     async cancel(reason) { try { await reader.cancel(reason); } finally { pending = null; release(); } },
   }, { highWaterMark: 0 });
-  return checkedBlobStream(divided, { ...limits, maxChunks }, complete, expected, signal, failed);
+  return verifyChunks(divided, { ...limits, maxChunks }, complete, expected, signal, failed, undefined, true);
 }

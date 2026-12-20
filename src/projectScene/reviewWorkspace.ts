@@ -260,7 +260,7 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     }
   }
   const list = createCaptionListControls(document, accept, active => { composing = active; paint(); }, { compact: true });
-  const searchBlocked = () => disposed || composing || moving || handoffBusy || !!runtime?.read().dragging;
+  const searchBlocked = (dragging?: boolean) => disposed || composing || moving || handoffBusy || (dragging ?? !!runtime?.read().dragging);
   searchRecords.addEventListener('click', () => {
     if (searchBlocked() || content.inert || !view.source.captions.length) return;
     list.focusSearch(); revealReading(list.root, 'nearest');
@@ -493,13 +493,17 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
     const previousSearchHidden = searchRecords.hidden, previousStatus = status.textContent,
       previousRetryHidden = retry.hidden, previousRetryLabel = retry.textContent, previousStatusHidden = renderStatus.hidden,
       previousDetailsHidden = failureDetails.root.hidden;
-    searchRecords.hidden = !view.source.captions.length; searchRecords.disabled = searchBlocked();
-    returnTo3D.disabled = searchBlocked();
+    const blocked = searchBlocked(!!observation?.dragging);
+    searchRecords.hidden = !view.source.captions.length;
+    searchRecords.disabled = blocked;
+    returnTo3D.disabled = blocked;
     if (sceneSelect) sceneSelect.disabled = handoffBusy || composing || moving || content.inert;
     const cameraReady=!!(observation?.cameraReady??observation?.ready)&&observation?.display===display;
     const cameraBlocked = !cameraReady || composing || moving || !!observation?.dragging;
     let captured: unknown=observation?.camera; try { captured ??= runtime?.capture?.().camera; } catch { /* Camera preparation remains local. */ }
-    const selectedPin = ready && display.pins.some(pin => pin.id === memory.selectedCaptionId) ? observation!.pins.find(pin => pin.id === memory.selectedCaptionId) : undefined;
+    const projected = new Map(observation?.pins.map(pin => [pin.id, pin] as const));
+    const selectedPin = ready && memory.selectedCaptionId && display.pins.some(pin => pin.id === memory.selectedCaptionId)
+      ? projected.get(memory.selectedCaptionId) : undefined;
     const pinObscured = selectedPin && (!selectedPin.visible || windows.coversPin(selectedPin));
     if (ready) {
       if (selectedPin && !pinObscured) locationNotice = '';
@@ -549,15 +553,22 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
         const node = button;
         button.addEventListener('click', event => activatePin(node, event)); pins.set(pin.id, button); overlay.append(button); }
       const title = pin.title || '無題';
-      button.textContent = title; button.setAttribute('aria-label', title);
-      button.style.setProperty?.('--lv-pin-color', pin.color); button.setAttribute('aria-current', String(memory.selectedCaptionId === pin.id));
-      button.style.setProperty?.('--lv-pin-scale', String(pin.scale ?? 1));
-      button.dataset.status = pin.status;
-      if (pin.status === 'needsReview') button.setAttribute('aria-description', '位置を要確認');
-      else button.removeAttribute('aria-description');
-      const point = observation?.pins.find(p => p.id === pin.id);
+      if (button.textContent !== title) button.textContent = title;
+      if (button.getAttribute('aria-label') !== title) button.setAttribute('aria-label', title);
+      const current = String(memory.selectedCaptionId === pin.id);
+      if (button.getAttribute('aria-current') !== current) button.setAttribute('aria-current', current);
+      if (button.style.getPropertyValue?.('--lv-pin-color') !== pin.color) button.style.setProperty?.('--lv-pin-color', pin.color);
+      const scale = String(pin.scale ?? 1);
+      if (button.style.getPropertyValue?.('--lv-pin-scale') !== scale) button.style.setProperty?.('--lv-pin-scale', scale);
+      if (button.dataset.status !== pin.status) {
+        button.dataset.status = pin.status;
+        if (pin.status === 'needsReview') button.setAttribute('aria-description', '位置を要確認');
+        else button.removeAttribute('aria-description');
+      }
+      const point = projected.get(pin.id);
       const offscreen = !ready || !point?.visible;
-      button.hidden = offscreen && gesture?.node !== button;
+      const hide = offscreen && gesture?.node !== button;
+      if (button.hidden !== hide) button.hidden = hide;
       button.style.opacity = offscreen ? '0' : '';
       if (point) { button.style.left = `${point.x}px`; button.style.top = `${point.y}px`; }
     }

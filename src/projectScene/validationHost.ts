@@ -62,7 +62,7 @@ import { MetadataSourceError } from '../projectMetadata/format';
 import { readRestoreControls } from '../projectPackage/restoreControls';
 import { PACKAGE_LIMITS, type EvidenceRef } from '../projectPackage/contract';
 import { BackupArchive } from '../projectPackage/backupArchive';
-import { openValidationGeneration, openValidationLocalEditRecovery, validationGenerationDatabases, validationGenerationService, inspectValidationFirstBackup } from './validationGeneration';
+import { openValidationGeneration, restoreAvailability, openValidationLocalEditRecovery, validationGenerationDatabases, validationGenerationService, inspectValidationFirstBackup } from './validationGeneration';
 
 export const validationArea = 'lociview-development-validation-1';
 export type { MetadataSessionRead };
@@ -172,9 +172,9 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
   if (options.firstBackup && (options.initial || options.workspaceFile || options.reviewEdit || options.mode === 'view'))
     throw Error('バックアップを一つ選択し、編集で復元してください。');
   const input = options.firstBackup ? { file: options.firstBackup.file.slice(0), archive: { ...options.firstBackup.archive } } : undefined;
-  const archive = input ? await measureValidation(options.timing, 'restore.first.inspect-input', () => BackupArchive.inspect(input.file, limits)) : undefined;
+  const archive = input ? await measureValidation(options.timing, 'restore.first.inspect-input', () => BackupRestoreJob.inspectFirstInput(input.file, limits)) : undefined;
   const inputName = options.firstBackup && 'name' in options.firstBackup.file && typeof options.firstBackup.file.name === 'string' ? options.firstBackup.file.name.slice(0, 256) : null;
-  if (archive && (archive.source.proof.identity.projectId !== `prj_${run}` || archive.archive.sha256 !== input!.archive.sha256 || archive.archive.byteLength !== input!.archive.byteLength))
+  if (archive && (archive.projectId !== `prj_${run}` || archive.archive.sha256 !== input!.archive.sha256 || archive.archive.byteLength !== input!.archive.byteLength))
     throw Error('バックアップと開く場所が一致しません。');
   const lease = options.mode === 'view' ? options.coordinator.openView(options.base, root, `${validationArea}:${run}`) :
     await options.coordinator.tryAcquire(options.base, root, `${validationArea}:${run}`);
@@ -256,16 +256,15 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
       const rootPaths = await lease.workspace.list(`${root}/`);
       if (controls.selection || rootPaths.some(path => !path.startsWith(`${root}/v2/local-restore/`)) || await databases.originalDatabasePresent?.() === true) {
         existing = await openNormalValidationHost(ordinary, lease); await existing.backupRestore.prepare(input.file);
-      } else prepared = await BackupRestoreJob.prepareFirstOpen(lease.workspace, input.file, limits, databases);
+      } else prepared = await archive!.prepare(lease.workspace, databases);
     } else if (input && control) {
       if (control.controls.pending) throw Error('先に中断したバックアップの復元を確認してください。');
-      prepared = await BackupRestoreJob.prepareFirstOpen(lease.workspace, input.file, limits, databases);
+      prepared = await archive!.prepare(lease.workspace, databases);
     }
-    const knownArchive = archive ?? (control?.controls.pending?.start ? (await BackupRestoreJob.open(lease.workspace, control.owner.id, limits, databases)).inspection : undefined);
+    const knownArchive = prepared?.inspection ?? archive?.takeForExisting() ?? (control?.controls.pending?.start ? (await BackupRestoreJob.open(lease.workspace, control.owner.id, limits, databases)).inspection : undefined);
     if (knownArchive) {
       const inspected = await knownArchive.source.inspectOriginal({ maxNodes: PACKAGE_LIMITS.inspectionNodes, maxWork: PACKAGE_LIMITS.inspectionWork });
-      if (prepared && !existing && knownArchive.archive.sha256 === prepared.inspection.archive.sha256 &&
-        knownArchive.source.token === prepared.inspection.source.token && same({ ...knownArchive.source.proof }, { ...prepared.inspection.source.proof })) {
+      if (prepared && !existing) {
         try { previewSeed = seedPreview(knownArchive, inspected, prepared.id); } catch { /* Optional text cannot reject restoration. */ }
       }
       const fields = inspected.candidates.fields,
@@ -285,9 +284,9 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
       try { await reload(); } catch { /* Keep the first failure and retained bytes. */ } throw error;
     } finally { progress = undefined; busy = false; if (operation === work) operation = undefined; }
   };
-  const adopt = async () => {
+  const adopt = async (fresh = false) => {
     if (closed) throw Error('画面を閉じました。復元先は再度開いて確認してください。');
-    const opened = await measure('adopt', () => openNormalValidationHost(ordinary, lease)); handedOff = true;
+    const opened = await measure('adopt', () => openNormalValidationHost(ordinary, lease, undefined, fresh)); handedOff = true;
     if (witness) {
       witness.producing = false;
       if (matchesPreview(witness, opened)) witness.ready = { host: opened, token: opened.read().source!.token };
@@ -307,7 +306,7 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
       if (closed) throw Error('画面を閉じました。復元記録は保持しています。');
       await measure('select', () => job.select(null, service, databases, scope => validationGenerationService(scope, options)));
     } finally { service.content.releasePreparedImages(); service.content.releasePreparedModels(); await staging.dispose(); }
-    return adopt();
+    return adopt(attempt === 'fresh');
   };
   return {
     kind: 'first-backup-recovery', run, get readOnly() { return options.mode === 'view' || !lease.holdsWriteLock; },
@@ -394,14 +393,15 @@ export async function openValidationHost(options: ValidationHostOptions) {
   if (options.firstBackup) throw Error('バックアップの初回復元用の入口を使ってください。');
   return openNormalValidationHost(options);
 }
-async function openNormalValidationHost(options: ValidationHostOptions, inheritedLease?: ProjectMutationSession, opening?: OpeningLeaseOwner) {
+async function openNormalValidationHost(options: ValidationHostOptions, inheritedLease?: ProjectMutationSession, opening?: OpeningLeaseOwner,
+  useOpeningRead = !inheritedLease || !!opening) {
   const run = technicalId(options.run), root = `${validationArea}/${run}`;
   if (options.mode === 'view' && options.initial) throw Error('閲覧ではプロジェクトを作成できません。');
   if (options.mode === 'view' && options.workspaceFile) throw Error('閲覧では作業一式を取り込めません。');
   if (options.mode === 'view' && options.reviewEdit) throw Error('閲覧中は編集コピーを作成できません。');
   if ([options.initial, options.workspaceFile, options.reviewEdit].filter(Boolean).length > 1) throw Error('作成元を一つ選択してください。');
   if (options.reviewEdit && options.reviewEdit.run !== run) throw Error('編集コピーの作成先を確認してください。');
-  const open = (reviewBootstrap?: ReviewBootstrapOperation) => openValidationHostOwned(options, run, root, inheritedLease, reviewBootstrap, opening);
+  const open = (reviewBootstrap?: ReviewBootstrapOperation) => openValidationHostOwned(options, run, root, inheritedLease, useOpeningRead, reviewBootstrap, opening);
   if (!options.reviewEdit) return open();
   // Admit the complete initial copy before activating its Project or creating a DB.
   // Only this immediate bootstrap borrows the lease; later Host actions acquire anew.
@@ -418,7 +418,7 @@ async function openNormalValidationHost(options: ValidationHostOptions, inherite
 }
 type ReviewBootstrapOperation = <T>(action: () => Promise<T>) => Promise<T>;
 async function openValidationHostOwned(options: ValidationHostOptions, run: string, root: string,
-  inheritedLease?: ProjectMutationSession, reviewBootstrap?: ReviewBootstrapOperation, opening?: OpeningLeaseOwner) {
+  inheritedLease: ProjectMutationSession | undefined, useOpeningRead: boolean, reviewBootstrap?: ReviewBootstrapOperation, opening?: OpeningLeaseOwner) {
   const measure = <T>(stage: string, action: () => Promise<T>) => measureValidation(options.timing, stage, action);
   const inspectInput = async (file: Blob | PackageArchive, observe?: Parameters<typeof WorkspaceArchive.fromSelectedArchive>[3]) => {
     const selected = file instanceof PackageArchive ? await file.reopenCapturedControl() : await PackageArchive.inspect(file);
@@ -462,13 +462,18 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
       readingShown = false;
       try { reading.show(null); } catch { /* Withdrawing optional text cannot affect storage. */ }
     };
+    // Only the normal opening and the successful first restore can consume
+    // this connection's verified destination. Preview text never supplies it.
+    let openingRead: { read: MetadataSessionRead; current: () => boolean } | undefined;
+    const initialHost = useOpeningRead && !fresh && !options.initial && !incoming && !options.reviewEdit &&
+      lease.holdsWriteLock && options.mode !== 'view' ? (read: MetadataSessionRead, current: () => boolean) => { openingRead = { read, current }; } : undefined;
     connection = await measure('host.open.generation', () => openValidationGeneration(lease.workspace, options,
       fresh && !!(options.initial || incoming || options.reviewEdit) && lease.holdsWriteLock,
-      reading ? { observeRead: read => {
+      reading ? { initialHost, observeRead: read => {
         try { openingText = validatedResumeReading(read, run); } catch { /* Keep only optional owned display text. */ }
       }, observeMetadataRead: read => {
         try { showReading(validatedResumeReading(read, run)); } catch { /* Text formatting has no Project authority. */ }
-      } } : undefined));
+      } } : { initialHost }));
     if (connection.restorePending) withdrawReading();
     if (openingText && !connection.restorePending) await measure('host.open.reading', async () => {
       await connection!.check(); showReading(openingText);
@@ -478,12 +483,12 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
     let receiver = new WorkspaceReceiver(options.base, fs, session, limits, options.packageLocks ?? null);
     let sender = new WorkspaceSender(fs, session, options.store, limits, options.packageLocks ?? null, options.timing ? (stage, ms) => options.timing!(`host.backup.${stage}`, ms) : undefined);
     const databases = validationGenerationDatabases(options), rootFs = lease.workspace;
-    let restoreControls = await readRestoreControls(rootFs, limits), restoreFailure = '', restoreRetired = false,
+    let restoreFailure = '', restoreRetired = false,
       restoreDisplayPending = false, restoreEpoch = 0, preparedRestore: BackupRestoreJob | undefined;
     const reloadRestore = async () => {
-      restoreControls = await readRestoreControls(rootFs, limits);
-      connection!.restorePending = !!restoreControls.pending || !!restoreControls.tail &&
-        !restoreControls.jobs.find(j => j.id === restoreControls.tail!.jobId)?.result;
+      const current = await readRestoreControls(rootFs, limits);
+      Object.assign(connection!, restoreAvailability(current));
+      return current;
     };
     let outputJobs: WorkspaceOutputState[] = [], outputFailure = '';
     let outputBases: ContributionBaseChoice[] = [], outputDiscoveryFailure = '';
@@ -507,6 +512,7 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
     const reviewPending = () => !!reviewCopyError || reviewCopies.some(j => !['completed', 'abandoned'].includes(j.state));
     const sceneAppendPending = () => !!sceneAppendError || sceneAppends.length > 0;
     const unfinishedReceive = () => sceneAppendPending() || reviewPending() || receiveJobs.some(j => !['completed', 'cancelled', 'abandoned'].includes(j.state));
+    const canUseOpening = () => !closed && lease.holdsWriteLock && !connection?.restorePending && openingRead?.current();
     const reloadReceive = async (current?: MetadataSessionRead) => {
       try { sceneAppends = await session.sceneAppendStates(); sceneAppendError = ''; }
       catch { sceneAppendError = 'シーン追加の再開用データを確認できません。'; }
@@ -519,17 +525,32 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
         if (children.has(job.id) || await reviewEditChildBinding(fs, job.id, limits).catch(() => true)) continue;
         receiveJobs.push(job);
       }
-      await reloadOutput(!unfinishedReceive() && current?.state === 'ready' ? current : undefined);
+      const ready = !unfinishedReceive() && current?.state === 'ready' ? current : undefined;
+      await reloadOutput(ready, ready && ready === openingRead?.read && canUseOpening() ? ready : undefined);
     };
-    let last = await measure('host.open.session', () => session.read()), project: ProjectDisplay | undefined;
-    if (last.state === 'pending' || last.state === 'repair-required') connection?.requireStrictChecks?.();
-    if (incoming instanceof CleanArchive && last.source) throw Error('この独立コピーの再開用データがあります。ファイルを取り込まず、プロジェクト一覧から再開してください。');
-    if (last.source && (last.source.proof.identity.projectId !== `prj_${run}` || incoming && json(last.source.proof) !== json(incoming.source.proof)))
-      throw Error('ファイルと再開用データのプロジェクトが一致しません。既存データは変更していません。');
+    const readSession = () => measure('host.open.session', () => session.read());
+    const reused = canUseOpening();
+    let last = reused ? openingRead!.read : await readSession();
+    let project: ProjectDisplay | undefined;
+    const checkOpening = () => {
+      if (last.state === 'pending' || last.state === 'repair-required') connection?.requireStrictChecks?.();
+      if (incoming instanceof CleanArchive && last.source) throw Error('この独立コピーの再開用データがあります。ファイルを取り込まず、プロジェクト一覧から再開してください。');
+      if (last.source && (last.source.proof.identity.projectId !== `prj_${run}` || incoming && json(last.source.proof) !== json(incoming.source.proof)))
+        throw Error('ファイルと再開用データのプロジェクトが一致しません。既存データは変更していません。');
+    };
+    checkOpening();
     if (reading && !readingShown && !connection?.restorePending) {
       try { showReading(validatedResumeReading(last, run)); } catch { /* Optional display formatting has no authority. */ }
     }
     await reloadReceive(last);
+    if (reused && (!canUseOpening() || unfinishedReceive() || unfinishedOutput() || outputDiscoveryFailure)) {
+      connection.requireStrictChecks?.();
+      openingRead = undefined;
+      last = await readSession();
+      checkOpening();
+      await reloadReceive(last);
+    }
+    openingRead = undefined;
     // Restored ready generations never carry originating-device conversion or initial-import artifacts.
     let localInitial = connection.generationId !== null && last.state === 'ready' && !!last.source && !options.initial && !connection.restorePending ? false :
       await withMetadataRead(fs, undefined, async ({ fs: readFs }) =>
@@ -843,9 +864,8 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
       get enabled() { return !!options.generations; }, get error() { return restoreFailure; },
       get pending() { return !!connection?.restorePending || restoreRetired; }, get needsDisplay() { return restoreDisplayPending; },
       get epoch() { return restoreEpoch; },
-      get cancellable() { return !!restoreControls.pending; },
-      get retryable() { return restoreRetired || restoreDisplayPending || !!restoreControls.tail &&
-        !restoreControls.jobs.find(j => j.id === restoreControls.tail!.jobId)?.result || !!restoreControls.pending?.start && restoreControls.pending.indexed; },
+      get cancellable() { return !!connection?.cancellable; },
+      get retryable() { return restoreRetired || restoreDisplayPending || !!connection?.retryable; },
       prepare: (file: Blob) => restoreAction(async () => {
         editable(); if (last.state !== 'ready' || receiveDisplayPending || unfinishedReceive() || unfinishedOutput() || outputDiscoveryFailure)
           throw Error('未完了の更新を確認してください。');
@@ -857,7 +877,7 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
         const job = await preparedRestore.persist(restorePorts(), databases); await reloadRestore(); await runRestore(job, prepare);
       }),
       retry: (prepare: PrepareRestoreDisplay) => restoreAction(async () => {
-        await reloadRestore();
+        const restoreControls = await reloadRestore();
         if (restoreControls.pending) {
           const job = await BackupRestoreJob.open(rootFs, restoreControls.pending.id, limits, databases); await runRestore(job, prepare);
         } else {
@@ -867,7 +887,7 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
         }
       }),
       cancel: () => restoreAction(async () => {
-        await reloadRestore(); const job = restoreControls.pending;
+        const job = (await reloadRestore()).pending;
         if (!job) throw Error('切替済みの復元は取り消せません。');
         if (job.start) await BackupRestoreJob.cancel(rootFs, job.id, limits, databases);
         else await BackupRestoreJob.abandon(rootFs, job.id, limits, databases);

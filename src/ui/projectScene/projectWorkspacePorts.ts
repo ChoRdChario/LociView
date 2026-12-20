@@ -79,12 +79,15 @@ export interface WorkspaceViewportState {
   /** Presentation lifetime only; metadata and editing remain available while hidden. */
   readonly visible?: boolean;
   readonly photoContext?: 'record' | 'return';
+  readonly recordEdit?: boolean;
+  readonly previousRecordToken?: string;
   readonly hiddenAssetIds?: readonly string[]; readonly model?: WorkspaceModelProposal | null;
   readonly material?: WorkspaceMaterialProposal | null;
   readonly windowMoving?: boolean;
   readonly comparison?: { token: string; captionId: string; anchor: Anchor; sceneId?: string } | null;
 }
 export interface WorkspaceViewport {
+  isDragging?(): boolean;
   /** Visual output of the exact installed state; contains no command/capture proof. */
   observePresentation?(listener: (frame: WorkspaceViewportPresentation) => boolean): () => void;
   update(state: WorkspaceViewportState): void;

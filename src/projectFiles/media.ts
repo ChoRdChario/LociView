@@ -4,7 +4,7 @@ import { jpegStructure, type JpegDecoder } from './jpeg';
 import { heicStructure, heicGuidance, isHeic } from './heic';
 export { isHeic };
 import { timedMediaStructure, type TimedMediaShape } from './mediaContainer';
-import { fileError, type FileValidationLimits } from './validation';
+import { fileBlob, fileError, type FileValidationLimits } from './validation';
 import { createPortableHeic, type HeicRasterEncoder, type HeicBitmap } from './portableHeic';
 import { RasterResourceError, type RasterResources } from '../viewer/rasterResources';
 
@@ -20,7 +20,7 @@ export const hasTimedOrHeicSignature=(b:Uint8Array)=>isHeic(b)||String.fromCharC
 /** Current-data is the first decoded media data, not just metadata/canPlayType. */
 export const browserTimedMediaDecoder:TimedMediaDecoder=async(bytes,shape)=>{
   if(typeof document==='undefined'||typeof URL.createObjectURL!=='function')return fileError('この環境では動画・音声の読み込みを確認できません。');
-  const node=document.createElement(shape.mediaKind),url=URL.createObjectURL(new Blob([bytes.slice().buffer],{type:shape.mediaType}));
+  const node=document.createElement(shape.mediaKind),url=URL.createObjectURL(fileBlob(bytes, shape.mediaType));
   let timer:ReturnType<typeof setTimeout>|undefined;
   try{return await new Promise<DecodedTimedMedia>((resolve,reject)=>{
     node.preload='auto';node.muted=true;node.autoplay=false;
@@ -31,7 +31,7 @@ export const browserTimedMediaDecoder:TimedMediaDecoder=async(bytes,shape)=>{
     node.src=url;node.load();
   });}finally{if(timer)clearTimeout(timer);node.pause();node.removeAttribute('src');node.load();URL.revokeObjectURL(url);}
 };
-export const browserHeicDecoder:HeicDecoder=async bytes=>{if(typeof createImageBitmap!=='function')return fileError(heicGuidance);return createImageBitmap(new Blob([bytes.slice().buffer],{type:'image/heic'}),{imageOrientation:'from-image',colorSpaceConversion:'default',premultiplyAlpha:'none'});};
+export const browserHeicDecoder:HeicDecoder=async bytes=>{if(typeof createImageBitmap!=='function')return fileError(heicGuidance);return createImageBitmap(fileBlob(bytes, 'image/heic'),{imageOrientation:'from-image',colorSpaceConversion:'default',premultiplyAlpha:'none'});};
 export const mediaDisplayDimensions=(bytes:Uint8Array,mime:string,limits:FileValidationLimits,resources?:RasterResources)=>{
   if(mime==='image/heic'||mime==='image/heif')return heicStructure(bytes,limits,resources);
   if(mime==='image/jpeg'){const shape=jpegStructure(bytes,limits,'photo');return shape.orientation>=5?{width:shape.height,height:shape.width}:{width:shape.width,height:shape.height};}

@@ -13,7 +13,7 @@ import { frozenV1Recipe, frozenV1JpegRecipe, frozenV1PhotoRecipe, frozenV1Defaul
 import { mapFrozenV1Project, frozenV1SourceKey, type FrozenV1MappingEntry } from './frozenV1Mapping';
 import type { PngDecoder } from './png';
 import type { JpegDecoder } from './jpeg';
-import { fileError, validationMetadataLimits as metadata, type FileValidationLimits } from './validation';
+import { fileBlob, fileError, validationMetadataLimits as metadata, type FileValidationLimits } from './validation';
 
 interface ConversionReceipt {
   recipe: FrozenV1Recipe; conversionId: string; projectId: string;
@@ -95,7 +95,7 @@ export async function prepareFrozenV1Conversion(input: Blob, limits: FileValidat
       }
       if (before.state !== 'empty') return fileError('作成先が空ではありません。既存の記録は変更していません。');
       if (frozenV1PlanHasMaterials(plan)) {
-        const actual = await inspectFrozenV1Source(new Blob([original.slice().buffer]), limits, decode, jpeg, photo);
+        const actual = await inspectFrozenV1Source(fileBlob(original), limits, decode, jpeg, photo);
         if (!actual) return fail(); await verifyRetained(receipt, source, actual.plan);
       }
       await underWriteLease(fs, async () => {
@@ -108,7 +108,7 @@ export async function prepareFrozenV1Conversion(input: Blob, limits: FileValidat
       const saved = await readReceipt<ConversionReceipt>(fs, receiptPath(fs), metadata), initial = await readValidationInitialRecord(fs);
       if (json(saved) !== json(receipt) || initial.receipt.digest !== receipt.initial.digest || initial.receipt.version !== 'validation-initial-2' || initial.receipt.originRecipe !== receipt.recipe) return fail();
       await verifyRetained(receipt, initial.source, plan);
-      for (const body of mapped.blobs) await store.put(new Blob([body.bytes.slice().buffer]).stream(), body.ref.mediaType, body.ref);
+      for (const body of mapped.blobs) await store.put(fileBlob(body.bytes).stream(), body.ref.mediaType, body.ref);
       return session.createFromSource(source);
     } };
   }
@@ -123,7 +123,7 @@ async function retained(fs: ProjectWorkspaceFS, limits: FileValidationLimits, pr
   if (initial.receipt.byteLength !== receipt.initial.byteLength || initial.receipt.digest !== receipt.initial.digest || initial.receipt.version !== 'validation-initial-2' || initial.receipt.originRecipe !== receipt.recipe) return fail();
   const raw = await fs.readStream(sourcePath(fs)); if (!raw || raw.size !== receipt.original.byteLength) return fail();
   const original = await readValidationBody(raw, limits.maxFileBytes); if (await digest(original) !== receipt.original.digest) return fail();
-  const opened = await inspectFrozenV1Source(new Blob([original.slice().buffer]), limits, decode, jpeg, photo); if (!opened) return fail();
+  const opened = await inspectFrozenV1Source(fileBlob(original), limits, decode, jpeg, photo); if (!opened) return fail();
   await verifyRetained(receipt, initial.source, opened.plan);
   return { receipt, initial, opened };
 }
@@ -135,7 +135,7 @@ export async function resumeFrozenV1Conversion(fs: ProjectWorkspaceFS, store: Or
   if (before.state !== 'pending' && before.state !== 'empty') return fail();
   for (const body of [...opened.plan.models, ...opened.plan.media]) {
     const presence = await store.inspect(body.ref);
-    if (presence === 'unverified') await store.put(new Blob([body.bytes.slice().buffer]).stream(), body.ref.mediaType, body.ref);
+    if (presence === 'unverified') await store.put(fileBlob(body.bytes).stream(), body.ref.mediaType, body.ref);
     else if (presence !== 'verified-present') return fileError('保存済みのモデルまたは画像に修復が必要です。');
   }
   return before.state === 'pending' ? session.recoverInitialization(initial.source) : session.createFromSource(initial.source);

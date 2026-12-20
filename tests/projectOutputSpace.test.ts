@@ -50,6 +50,16 @@ describe('output capacity observation', () => {
     vi.spyOn(raw, 'readStream').mockResolvedValue(size === null ? null : { size, stream: body });
     await expect(assertOutputSpace(raw, prefix, 0)).rejects.toThrow(reason); expect(body).not.toHaveBeenCalled();
   });
+  it('06e §18 includes old bytes exactly once at the overall capacity boundary', async () => {
+    const fs = new MemoryFS(), old = prefix + 'old', current = prefix + 'current';
+    vi.spyOn(fs, 'list').mockResolvedValue([old, current]);
+    const read = vi.spyOn(fs, 'readStream').mockResolvedValue({ size: 5, stream: vi.fn() });
+    const history = { check: () => new Map([[old, 17]]) };
+    const room = 2_147_483_648 - 16_777_216 - L.baseEvidenceBytes - 22;
+    await assertOutputSpace(fs, prefix, room, history);
+    await expect(assertOutputSpace(fs, prefix, room + 1, history)).rejects.toThrow('output-space-budget');
+    expect(read.mock.calls).toEqual([[current], [current]]);
+  });
   it('retains the entry-count ceiling before opening any file', async () => {
     const raw = new MemoryFS(), read = vi.spyOn(raw, 'readStream');
     vi.spyOn(raw, 'list').mockResolvedValue(Array.from({ length: L.entryCount + 1 }, (_, i) => prefix + i));

@@ -42,11 +42,19 @@ export async function inspectValidationFirstBackup(root: ProjectWorkspaceFS, opt
   return { controls, owner };
 }
 
+/** Presentation only. Retry and cancellation always open the current controls again. */
+export function restoreAvailability(current: Awaited<ReturnType<typeof readRestoreControls>>) {
+  const handoff = !!current.tail && !current.jobs.find(j => j.id === current.tail!.jobId)?.result;
+  return { restorePending: !!current.pending || handoff, cancellable: !!current.pending,
+    retryable: handoff || (!!current.pending?.start && current.pending.indexed) };
+}
+
 /** Host and catalog resolve exactly the same FS/DB generation. Never recreate an existing database. */
 export async function openValidationGeneration(root: ProjectWorkspaceFS, options: Options, create = false,
-  diagnostics?: { observeRead?: (read: MetadataSessionRead) => void; observeMetadataRead?: (read: MetadataSessionRead) => void; context?: 'catalog' | 'host' }) {
+  diagnostics?: { initialHost?: (read: MetadataSessionRead, current: () => boolean) => void; observeRead?: (read: MetadataSessionRead) => void; observeMetadataRead?: (read: MetadataSessionRead) => void; context?: 'catalog' | 'host' }) {
   const databases = validationGenerationDatabases(options);
   let service: ReturnType<typeof validationGenerationService> | undefined;
+  let openingRead: { read: MetadataSessionRead; current: () => boolean } | undefined;
   const controls = await readRestoreControls(root, limits);
   if (!controls.selection && controls.jobs.some(job => job.prepared?.schema === 'lociview-local-restore-prepared-2'))
     throw Error('バックアップの初回復元を再開してください。');
@@ -63,15 +71,19 @@ export async function openValidationGeneration(root: ProjectWorkspaceFS, options
       ordinarySession: diagnostics?.context !== 'catalog',
       reopenTextRecovery: true,
       observeCatalogRead: diagnostics?.observeRead,
+      initialHost: diagnostics?.context !== 'catalog' && diagnostics?.initialHost ? (read, current) => { openingRead = { read, current }; } : undefined,
       observeMetadataRead: diagnostics?.context !== 'catalog' ? diagnostics?.observeMetadataRead : undefined,
       timing: options.timing && ((stage, ms) => options.timing!(`${diagnostics?.context ?? 'host'}.destination.${stage}`, ms)),
     });
   try {
     service ??= validationGenerationService(scope, options);
-    const current = await readRestoreControls(root, limits);
-    const handoff = current.tail && !current.jobs.find(j => j.id === current.tail!.jobId)?.result;
+    const latest = await readRestoreControls(root, limits);
+    const availability = restoreAvailability(latest);
     const requireStrictChecks = 'requireStrictChecks' in scope ? scope.requireStrictChecks as () => void : undefined;
-    if (current.pending || handoff) requireStrictChecks?.();
-    return { ...scope, service, requireStrictChecks, restorePending: !!current.pending || !!handoff };
+    if (availability.restorePending) requireStrictChecks?.();
+    else if (openingRead && 'selection' in scope && restoreEqual(scope.selection, latest.selection) &&
+        latest.tail?.jobId === scope.generationId && root.mutationAuthority.accessState !== 'lock-lost')
+      diagnostics?.initialHost?.(openingRead.read, openingRead.current);
+    return { ...scope, service, requireStrictChecks, ...availability };
   } catch (error) { await scope.dispose(); throw error; }
 }

@@ -147,6 +147,9 @@ test('record list, pin actions and direct camera navigation remain coherent thro
     await hit(retry);await hit(pin.getByRole('button',{name:'取り消す',exact:true}));await hit(gizmo.getByRole('button',{name:'全体表示',exact:true}));
     const shortWindow=windows.filter({hasText:'確認点B'});
     await hit(shortWindow.getByRole('button',{name:'閉じる',exact:true}));
+    await hit(shortWindow.getByRole('button',{name:'大きさを変更',exact:true}));
+    const front = await shortWindow.boundingBox(), panel = await pin.boundingBox();
+    expect(front!.y + front!.height).toBeLessThanOrEqual(panel!.y);
     expect(await shortWindow.locator('.lv-caption-window-body').evaluate(n=>n.getBoundingClientRect().height)).toBeGreaterThanOrEqual(60);
     expect(await shortWindow.locator('.lv-caption-window-body').evaluate(n=>{
       const r=n.getBoundingClientRect();
