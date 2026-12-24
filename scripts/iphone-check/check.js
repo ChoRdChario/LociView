@@ -104,6 +104,8 @@ function display() {
   el('message').textContent = checking ? 'この画面を表示したままお待ちください。'
     : report.state === 'passed' || report.state === 'warning' ? '再読み込み後も同じピンに保存した本文が残っています。' : incomplete + reasons[report.reason];
   if (report.warning) el('message').textContent += warningText(report.warning);
+  if (!checking && report.current === 'check3d' && report.steps.some(([name]) => name === 'readback'))
+    el('message').textContent += '再開後の記録一覧で保存済みの本文は確認できました。';
   if (!checking && Object.hasOwn(checkpoints, report.checkpoint))
     el('message').textContent += '（' + checkpoints[report.checkpoint] + '）';
   // The text is fixed, never copy the DOM detail or database/project identifiers.
@@ -115,6 +117,8 @@ function display() {
   const when = new Date(report.created).toLocaleString('ja-JP');
   const source = report.sample ? '内蔵サンプル' : 'バックアップ' + fileSize(report.backupBytes);
   el('screen').textContent = [source, report.rounds + '回', when, report.size, report.build].join(' · ');
+  const modes = checking ? '' : renderSummary(report, reasons).composition;
+  if (modes) el('screen').prepend(modes, document.createElement('br'));
   el('breakdown').hidden = false;
   const list = el('steps');
   list.replaceChildren();
@@ -289,9 +293,22 @@ function observeRestore() {
 function observeDrawing(stage, failed, renderNote) {
   const undo = [];
   let active = true;
+  let uploadContext, uploadFence, lastSample = 0;
   const note = id => {
     if (!active || !running || leaving || report.current !== stage) return;
-    try { traceOnly(stage === 'restore' ? 'restore_image' : 'draw_phase', id); } catch { /* Diagnostics are optional. */ }
+    // Persist the first band and exceptional events immediately. Keep a
+    // rolling in-memory tail for the repeated native calls, committed on
+    // the next sample, milestone, stop or stage transition.
+    try {
+      if (uploadFence && id >= 5 && id <= 8) {
+        if (performance.now() - lastSample < 250) {
+          if (!observationsPaused) record('draw_phase', id);
+          return;
+        }
+        lastSample = performance.now();
+      }
+      traceOnly(stage === 'restore' ? 'restore_image' : 'draw_phase', id);
+    } catch { /* Diagnostics are optional. */ }
   };
   function watch(owner, key, before, after, enabled = () => true) {
     try {
@@ -313,11 +330,18 @@ function observeDrawing(stage, failed, renderNote) {
           if (!result) renderNote(args[0] === 'EXT_float_blend' ? 'noBlend' : 'noFloat');
         } else if (key === 'clientWaitSync' || key === 'fenceSync') {
           if (key === 'fenceSync' ? !result : result === this.WAIT_FAILED) renderNote('syncFailed');
+          else if (key === 'fenceSync' && this === uploadContext && !uploadFence) uploadFence = result;
+          else if (key === 'clientWaitSync' && this === uploadContext && uploadFence && args[0] === uploadFence &&
+            (result === this.ALREADY_SIGNALED || result === this.CONDITION_SATISFIED)) renderNote('uploadDrained');
         } else if (key === 'getError') {
           // Observe only the application's own reads. Never consume an error.
           if (result) note(result === this.OUT_OF_MEMORY ? 13 : result === this.CONTEXT_LOST_WEBGL ? 14 : 15);
+          if (result === this.CONTEXT_LOST_WEBGL && this.canvas?.getAttribute?.('aria-label') === '3Dモデルの表示') failed('contextLost');
         } else if (key === 'createImageBitmap') result.then(() => note(after), () => note(10));
-        else note(after);
+        else {
+          if (after === 6 && !uploadContext && this.canvas?.getAttribute?.('aria-label') === '3Dモデルの表示') uploadContext = this;
+          note(after);
+        }
         return result;
       }
       owner[key] = wrapped;
@@ -336,7 +360,8 @@ function observeDrawing(stage, failed, renderNote) {
   watch(gl, 'texSubImage2D', 11, 12, args => args.length === 9 && args[6] === gl.RGBA && args[7] === gl.FLOAT &&
     args[8] instanceof Float32Array && args[8].length === args[4] * args[5] * 4);
   watch(gl, 'getError', null, null);
-  watch(gl, 'texSubImage2D', 5, 6, args => (typeof ImageBitmap === 'function' && args.at(-1) instanceof ImageBitmap) || args.at(-1) instanceof ImageData);
+  watch(gl, 'texSubImage2D', 5, 6, args => (typeof ImageBitmap === 'function' && args.at(-1) instanceof ImageBitmap) ||
+    args.at(-1) instanceof ImageData || args.at(-1) instanceof HTMLCanvasElement);
   watch(gl, 'generateMipmap', 7, 8);
   return () => {
     active = false;
@@ -355,7 +380,7 @@ async function step(stage, work, deadline) {
   const start = performance.now();
   // Also covers hangs outside DOM polling (image.decode, OPFS and module loading).
   const timeout = deadline === undefined ? (stage === 'photo' ? 60000 : 240000) : deadline - start;
-  let graphicsFailure = false;
+  let graphicsFailure;
   const seen = new Set();
   function renderNote(code, warning) {
     if (!running || leaving || report.current !== stage || !drawing.includes(stage)) return;
@@ -369,12 +394,14 @@ async function step(stage, work, deadline) {
     }
     traceOnly('render_note', id);
   }
-  const unwatch = !report.sample && (stage === 'restore' || drawing.includes(stage)) ? observeDrawing(stage, () => { if (stage !== 'restore') graphicsFailure = true; }, renderNote) : undefined;
+  const unwatch = !report.sample && (stage === 'restore' || drawing.includes(stage)) ? observeDrawing(stage, (reason = 'transfer') => {
+    if (stage !== 'restore') graphicsFailure ??= reason;
+  }, renderNote) : undefined;
   let value;
   try {
     if (timeout <= 0) throw Error('timeout');
     value = await bounded(() => work(renderNote), timeout);
-    if (graphicsFailure) throw Error('transfer');
+    if (graphicsFailure) throw Error(graphicsFailure);
   } catch (error) {
     if (!leaving) {
       report.stoppedAfter = Math.round(performance.now() - start);
@@ -570,7 +597,7 @@ el('copy').onclick = async () => {
     }
   }
   const options = { stages, reasons, titles, checkpoints, asset: entry.split('/').pop(), freshNavigation, startError,
-    lastRestore: lastRestorePhase(copy, reasons), lastDraw: lastDrawPhase(copy, reasons), renderSummary: renderSummary(copy, reasons) };
+    lastRestore: lastRestorePhase(copy, reasons), lastDraw: lastDrawPhase(copy, reasons), renderSummary: renderSummary(copy, reasons).full };
   const text = '要約\n' + diagnosticReport(copy, options) + '\n\n実行ログ（JSON）\n' + executionLog(copy, options);
   try { await navigator.clipboard.writeText(text); el('copied').textContent = 'コピーしました'; }
   catch { el('copied').textContent = text; }

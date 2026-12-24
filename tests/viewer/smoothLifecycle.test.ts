@@ -9,7 +9,7 @@ import type {GsFrame} from '../../src/viewer/gsRender';
 /** Orchestration only. Actual shader/float/depth/pixel acceptance is in dedicated Chromium. */
 class Gl {
   MAX_DRAW_BUFFERS=1;MAX_COLOR_ATTACHMENTS=2;DEPTH_BITS=3;FRAMEBUFFER=4;FRAMEBUFFER_COMPLETE=5;COLOR_ATTACHMENT0=6;COLOR_ATTACHMENT1=7;RGBA=8;FLOAT=9;NO_ERROR=0;read=0;
-  getExtension(){return {};}
+  getExtension(_name:string):object|null{return {};}
   getParameter(key:number){return key===this.DEPTH_BITS?24:8;}
   checkFramebufferStatus(){return this.FRAMEBUFFER_COMPLETE;}
   readBuffer(){}getError(){return 0;}isContextLost(){return false;}
@@ -24,6 +24,36 @@ class Renderer {
 }
 afterEach(()=>vi.unstubAllGlobals());
 describe('01g resource ownership and presented geometry',()=>{
+  it('uses ordinary alpha on a healthy mesh only, without charging targets or hiding context loss',async()=>{
+    vi.stubGlobal('WebGL2RenderingContext',Gl);
+    const budget=createTargetBudget(),layout=targetLayout(800,600,1,budget.available,8192);
+    const renderer=new Renderer(), owner=renderer as unknown as THREE.WebGLRenderer;
+    vi.spyOn(renderer.gl,'getExtension').mockReturnValue(null);
+    const result=await createSmoothComposite(owner,budget,layout);
+    expect([result.mode,result.leaseBytes,result.layout.bytes,budget.used]).toEqual(['standard',0,0,0]);
+    const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera();
+    result.render(scene,camera,[]);
+    expect(renderer.draws).toHaveLength(1);
+    await expect(createSmoothComposite(owner,budget,layout,{} as GsFrame)).rejects.toThrow('透過');
+    vi.spyOn(renderer.gl,'isContextLost').mockReturnValue(true);
+    expect(()=>result.render(scene,camera,[])).toThrow();
+    await expect(createSmoothComposite(owner,budget,layout)).rejects.toThrow('復旧');
+    result.dispose();
+    expect(budget.used).toBe(0);
+  });
+  it('retires a clean but inaccurate 16F probe before normal blending, without masking a GL error',async()=>{
+    vi.stubGlobal('WebGL2RenderingContext',Gl);
+    const budget=createTargetBudget(),layout=targetLayout(8,8,1,budget.available,8192);
+    const renderer=new Renderer(),owner=renderer as unknown as THREE.WebGLRenderer;
+    // The fixture always reads the 32F reference value, even from 16F.
+    vi.spyOn(renderer.gl,'getExtension').mockImplementation(name=>name==='EXT_float_blend'?null:{});
+    const port=await createSmoothComposite(owner,budget,layout);
+    expect([port.mode,budget.used,renderer.target]).toEqual(['standard',0,null]);
+    port.dispose();
+    vi.spyOn(renderer.gl,'getError').mockReturnValue(1285);
+    await expect(createSmoothComposite(owner,budget,layout)).rejects.toThrow('描画');
+    expect(budget.used).toBe(0);
+  });
   it('two production compositor owners share one document budget and release independently',async()=>{
     vi.stubGlobal('WebGL2RenderingContext',Gl);const budget=createTargetBudget(),aLayout=targetLayout(1500,800,1,budget.available,8192),a=await createSmoothComposite(new Renderer() as unknown as THREE.WebGLRenderer,budget,aLayout),bLayout=targetLayout(1500,800,1,budget.available,8192),b=await createSmoothComposite(new Renderer() as unknown as THREE.WebGLRenderer,budget,bLayout);
     expect(bLayout.renderScale).toBeLessThan(aLayout.renderScale);expect(budget.used).toBe(aLayout.bytes+bLayout.bytes);expect(budget.used).toBeLessThan(64*1024*1024);a.dispose();expect(budget.used).toBe(bLayout.bytes);b.dispose();expect(budget.used).toBe(0);

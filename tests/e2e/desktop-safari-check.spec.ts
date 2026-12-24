@@ -88,7 +88,7 @@ test('A mismatched check module cannot start, resume or overwrite the previous r
   await page.addInitScript(key => localStorage.setItem(key, 'previous'), storageKey);
   await page.route('**/execution.js?*', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: (await response.text()).replace(/18-[a-f0-9]{16}/, 'stale') });
+    await route.fulfill({ response, body: (await response.text()).replace(/20-[a-f0-9]{16}/, 'stale') });
   });
   await page.goto(server.url + path);
   await expect(page.locator('#check-loading')).toContainText('検証ページが更新されました');
@@ -133,8 +133,16 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
       const proto = HTMLCanvasElement.prototype;
       const original = proto.getContext;
       proto.getContext = function (this: HTMLCanvasElement, ...args: Parameters<typeof original>) {
-        if (args[0] === 'webgl2' && this.getAttribute('aria-label') === '3Dモデルの表示') contexts++;
-        return original.apply(this, args);
+        const gl = original.apply(this, args);
+        if (args[0] === 'webgl2' && this.getAttribute('aria-label') === '3Dモデルの表示' && gl instanceof WebGL2RenderingContext) {
+          contexts++;
+          window.addEventListener('pagehide', event => {
+            if (!event.persisted && !sessionStorage.getItem('first-departure')) {
+              sessionStorage.setItem('first-departure', JSON.stringify([this.width, this.height, gl.isContextLost()]));
+            }
+          }, {once:true});
+        }
+        return gl;
       } as typeof original;
       document.addEventListener('click', event => {
         if (!(event.target instanceof Element) || !event.target.matches('.lv-project-stage button[data-caption-id], .lv-project-camera button[data-axis]')) return;
@@ -146,7 +154,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     await page.goto(server.url + path + '?mode=native-gs&run=00000000000000000000000000000000#start');
     await expect(page.locator('#start')).toBeEnabled();
     const stamp = await page.locator('script[data-desktop]').getAttribute('data-version');
-    expect(stamp).toMatch(/^18-[a-f0-9]{16}$/);
+    expect(stamp).toMatch(/^20-[a-f0-9]{16}$/);
     expect(page.url()).toBe(server.url + path + '?v=' + stamp);
     await expect(page.locator('#app')).toBeEmpty();
     await page.screenshot({path:info.outputPath('start.png')});
@@ -159,6 +167,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const rounds = touch ? 8 : 1;
     expect(photoViews.length).toBeGreaterThanOrEqual(rounds + 2);
     expect(new Set(photoViews.slice(0, rounds + 2)).size).toBe(1);
+    expect(await page.evaluate(() => sessionStorage.getItem('first-departure'))).toBe('[1,1,true]');
     await expect(page.locator('#steps li').filter({hasText:'同じピンに戻る'})).toHaveCount(touch ? 8 : 1);
     await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
     const oneCopy = await copyOnce(page, touch);
@@ -170,7 +179,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証18');
+    expect(log.build.checker).toBe('検証20');
     const milestones = (name: string, mark: number) => log.rows.filter(row => log.encoding.events[row[2]] === 'milestone' &&
       log.encoding.stages[row[3]] === name && row[4] === mark);
     expect(milestones('return', 7)).toHaveLength(rounds);
@@ -537,6 +546,29 @@ test('A downloaded backup is checked, restored and reopened using the file selec
   expect(await page.evaluate(key => localStorage.getItem(key)!.length, storageKey)).toBeLessThan(8192);
 });
 
+test('Only observed blending modes appear by stage, even when a later view is interrupted', async ({page}) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({
+      nonce:'01234567-0123-0123-0123-0123456789ab', created:Date.now(), sample:false,
+      build:'private-entry · 検証20', rounds:1, dirty:true, state:'running', current:'check3d', steps:[['stage',12]],
+      trace:{schema:'lociview.safari-check.trace/1', rows:[
+        [0,1,10,6,13], [0,1,10,6,21], [0,2,10,6,19], [0,3,10,8,20], [0,4,10,10,18],
+        [1,5,10,13,'sensitive-mode'], [1,6,10,13,99], [1,7,10,13,13],
+      ]},
+    }));
+  },storageKey);
+  await page.goto(server.url + path);
+  await expect(page.locator('#report')).toHaveAttribute('data-state','stopped');
+  const summary = '初回 16ビット ／ 写真から復帰 標準合成 ／ カメラ変更 32ビット';
+  await expect(page.locator('#screen')).toContainText(summary);
+  const text = await copyOnce(page, true);
+  expect(text).toContain(summary);
+  expect(text).toContain('初回 最初の転送分のGPU処理完了を確認');
+  expect(text).not.toContain('再開 最初の転送分');
+  expect(text).not.toMatch(/再開 (?:16ビット|32ビット|標準合成)|sensitive-mode/);
+  expect(execution(text).outcome.state).toBe('stopped');
+});
+
 test('An interrupted backup shows the last observed restore phase without trusting stored fields', async ({page}) => {
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({
@@ -820,6 +852,44 @@ test('Context loss on photo return stops the trace before a false ready mileston
   expect(marks).toContain(6);
   expect(marks).not.toContain(4);
   expect(marks).not.toContain(5);
+});
+
+for (const fault of ['lost','wrongText','wrongPin'] as const) test('Saved text and reopened 3D are independent: '+fault, async ({page}) => {
+  await page.setViewportSize({width:393,height:695});
+  await page.addInitScript(({key,fault}) => {
+    const results = localStorage;
+    const click = HTMLElement.prototype.click;
+    HTMLElement.prototype.click = function () {
+      const step = JSON.parse(results.getItem(key) ?? 'null')?.current;
+      click.call(this);
+      if (step === 'readback' && this.matches('.lv-caption-select')) {
+        if (fault === 'wrongPin') this.dataset.recordId = 'unrelated';
+        if (fault === 'wrongText') document.querySelector('.lv-caption-detail [data-caption-field="body"] p')!.textContent = 'private discrepancy';
+      }
+      if (fault === 'lost' && step === 'check3d' && this.textContent === '3D') {
+        document.querySelector('canvas[aria-label="3Dモデルの表示"]')!.dispatchEvent(new Event('webglcontextlost',{cancelable:true}));
+      }
+    };
+  },{key:storageKey,fault});
+  await page.goto(server.url + path);
+  await page.locator('#start').click();
+  await cleanResult(page,'failed');
+  const text = await copyOnce(page);
+  const log = execution(text);
+  const index = (stage:string, event:string) => log.rows.findIndex(row =>
+    log.encoding.stages[row[3]] === stage && log.encoding.events[row[2]] === event);
+  expect(text).not.toContain('private discrepancy');
+  if (fault === 'lost') {
+    expect(log.outcome).toMatchObject({stage:'check3d',reason:'contextLost'});
+    expect(index('readback','stage_complete')).toBeGreaterThan(-1);
+    expect(index('check3d','stage_start')).toBeGreaterThan(index('readback','stage_complete'));
+    expect(index('check3d','stage_complete')).toBe(-1);
+    expect(text).toContain('再開後の記録一覧で保存済みの本文は確認できました');
+  } else {
+    expect(log.outcome).toMatchObject({stage:'readback',reason:'record'});
+    expect(index('check3d','stage_start')).toBe(-1);
+    expect(text).not.toContain('保存済み本文が一致');
+  }
 });
 
 test('A normal user cancellation copies the actual stop and cleanup result', async ({page}) => {

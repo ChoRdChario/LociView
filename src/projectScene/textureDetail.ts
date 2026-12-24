@@ -102,6 +102,9 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
         demand: emptyDemand({width,height,coarse}), area: 0, retire() {} } : undefined;
       const item: Resident = { image, width, height, texture, level: coarse, coarse, release: gpu.release, pages };
       entries.set(texture, item);
+      // The record list can become usable before the first frame computes
+      // texture demand. Do not report a finished view in that interval.
+      if (coarse) canvas.dataset.textureDetail = 'pending';
       const remove = () => {
         texture.removeEventListener('dispose', remove);
         entries.delete(texture);
