@@ -1,8 +1,8 @@
 // This module describes observations, never authority to start, resume, or clean a check.
 export const maxRows = 30;
-export const revision = '検証19';
+export const revision = '検証20';
 export function knownRevision(build) {
-  return typeof build === 'string' ? /^[^ ]+ · (検証(?:[1-9]|1[0-9]))$/.exec(build)?.[1] : undefined;
+  return typeof build === 'string' ? /^[^ ]+ · (検証(?:[1-9]|1[0-9]|20))$/.exec(build)?.[1] : undefined;
 }
 export function warningText(code) {
   if (code === 'smooth') return '透過の面が非表示でした。';
@@ -24,6 +24,7 @@ export const renderNotes = [
   ['stopped', '3D表示が停止'], ['transfer', '画像転送に失敗'],
   ['extensionFailed', 'WebGLの機能確認で例外'],
   ...compositionModes,
+  ['uploadDrained', '最初の転送分のGPU処理完了を確認'],
 ];
 export const details = {
   clean: ['保存先の一覧', '検証用DBを削除', '専用フォルダを整理'],
@@ -135,6 +136,8 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
   const lines = ['LociView · Safari', [source, round, started, layout, build].join(' · '),
     startError ? '中断時の最後の保存記録：' + known(reasons, startError, reasons.error) : known(titles, report.state, titles.failed),
     result + warningText(report.warning) + (checkpoint ? '（' + checkpoint + '）' : '')
+      + (!passed && report.current === 'check3d' && report.steps?.some(row => row?.[0] === 'readback')
+        ? '再開後の記録一覧で保存済みの本文は確認できました。' : '')
       + (!passed && report.reason === 'unmatched' && detail !== -1 ? '［診断 R' + (detail + 1) + '］' : '')
       + (report.previousListing === true ? '一覧に残っていた別の検証データは分けて扱いました。' : ''), '工程：'];
   const steps = Array.isArray(report.steps) ? report.steps.slice(0, maxRows) : [];

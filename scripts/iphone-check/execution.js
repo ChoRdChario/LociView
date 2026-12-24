@@ -110,6 +110,7 @@ export function renderSummary(report, reasons) {
     if (events[row[2]] !== 'render_note') continue;
     const [key, name] = renderNotes[row[4]];
     if (compositionModes.has(key)) observed.add(labels[stages[row[3]]] + ' ' + name);
+    else if (key === 'uploadDrained') other.add(labels[stages[row[3]]] + ' ' + name);
     else other.add(name);
   }
   const composition = observed.size ? '半透明の表示方式　' + [...observed].join(' ／ ') : '';

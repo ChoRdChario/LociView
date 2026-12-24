@@ -23,7 +23,7 @@ import {smoothCoverage} from '../viewer/smoothMaterial';
 import { rasterBytes, type RasterLease } from '../viewer/rasterResources';
 
 /** Application viewport. Actual saved residents are required; geometry adapters own any non-file preview. */
-export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: GsResidency, geometry?: (model:RenderDisplay['models'][number],appearance:NonNullable<EditableDisplay['materials']>[string]|undefined)=>ResidentSurface,presentation?:SmoothPresentation): ViewportFactory => (canvas, changed, proposePin, proposeModel) => {
+export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: GsResidency, geometry?: (model:RenderDisplay['models'][number],appearance:NonNullable<EditableDisplay['materials']>[string]|undefined)=>ResidentSurface,presentation?:SmoothPresentation, departure?: AbortSignal): ViewportFactory => (canvas, changed, proposePin, proposeModel) => {
   let renderer: THREE.WebGLRenderer | null = null, controls: OrbitControls | null = null;
   let camera: THREE.PerspectiveCamera | THREE.OrthographicCamera | null = null;
   const scene = new THREE.Scene(), models = new THREE.Group(); scene.add(models); scene.background = new THREE.Color(PROJECT_SCENE_STANDARD_BACKGROUND_HEX);
@@ -585,6 +585,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
           gpuBytes: presentation.budget.available + presentation.budget.used + 1 }, '透過表示の資源');
         renderer = new THREE.WebGLRenderer({ canvas, antialias: true }); renderer.outputColorSpace = THREE.SRGBColorSpace;renderer.toneMapping=THREE.NoToneMapping;
         const owner = renderer;
+        if (departure) drawingContext = owner.getContext();
         if (saved.rasterResources && saved.bindTextureUpload) {
           detail = createTextureDetail(owner, saved.rasterResources, swapped => {
             if (swapped) { pickEpoch++; textureSwap = true; }
@@ -615,8 +616,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     } catch (e) { fail(e); }
   }
   const resize = new ResizeObserver(ensure); resize.observe(canvas);
-  const lost = (event: Event) => { event.preventDefault(); contextLost = true; fail(new Error('描画環境の復旧を待って再試行してください。')); };
-  const restored = () => { contextLost = false; issue = '描画環境が復旧しました。3D表示を再試行してください。'; serial++; notify(); };
+  const lost = (event: Event) => { if (departing) return; event.preventDefault(); contextLost = true; fail(new Error('描画環境の復旧を待って再試行してください。')); };
+  const restored = () => { if (departing) return; contextLost = false; issue = '描画環境が復旧しました。3D表示を再試行してください。'; serial++; notify(); };
   function pickSample(x: number, y: number) {
     if(presentation)renderFrame();
     const ndc = new THREE.Vector2(x * 2 / width - 1, 1 - y * 2 / height);
@@ -658,21 +659,29 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   function presentedPick<T>(action:()=>T):T{return presentation&&!smoothPresented?hideSmooth(smoothMeshes(),action):action();}
   // Workspace shutdown may await file operations. A departing document cannot
   // wait for those before the replacement page starts allocating GPU storage.
-  const ownerWindow = presentation ? canvas.ownerDocument?.defaultView : null;
+  let drawingContext: WebGLRenderingContext | WebGL2RenderingContext | undefined;
   let departing = false;
-  const retireDrawing = (event: PageTransitionEvent) => {
-    if (event.persisted || disposed || departing) return;
+  const retireDrawing = () => {
+    if (disposed || departing) return;
     departing = true;
     active = false;
     forgetPhoto();
     try { release(); }
     catch (error) { cleanupFailure ??= error; }
-    // Shrink the existing backing store even if visibilitychange already
-    // disposed the renderer. Do not create a context or synthesize loss.
+    // Only a permanently departing document can relinquish its context.
+    // visibilitychange may already have disposed the renderer.
     if (canvas.width > 1) canvas.width = 1;
     if (canvas.height > 1) canvas.height = 1;
+    const gl = drawingContext;
+    drawingContext = undefined;
+    try {
+      if (gl && !gl.isContextLost()) {
+        gl.flush();
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+      }
+    } catch (error) { cleanupFailure ??= error; }
   };
-  ownerWindow?.addEventListener('pagehide', retireDrawing);
+  departure?.addEventListener('abort', retireDrawing, { once: true });
   canvas.addEventListener('webglcontextlost', lost);
   canvas.addEventListener('webglcontextrestored', restored);
   const unsubscribeTargets=presentation?.budget.subscribe(()=>{if(!waitingBudget||disposed||!active||presentation.budget.available<=refusedAvailable)return;waitingBudget=false;smoothIssue=null;smoothLayout=null;serial++;notify();});
@@ -908,7 +917,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     dispose() {
       if (dragging || navigation) changed('stopped');
       clearTimeout(poseTimer); painted = null; forgetPhoto(); disposed = true;presentationListeners.clear();unsubscribeTargets?.();unsubscribeResidents?.();unsubscribeAdmission?.(); try { release(); }
-      finally { ownerWindow?.removeEventListener('pagehide', retireDrawing); resize.disconnect(); canvas.removeEventListener('pointerdown', mouseNavigation, true);
+      finally { departure?.removeEventListener('abort', retireDrawing); resize.disconnect(); canvas.removeEventListener('pointerdown', mouseNavigation, true);
       canvas.removeEventListener('webglcontextlost', lost); canvas.removeEventListener('webglcontextrestored', restored); } },
   };
   const unsubscribeResidents=saved.subscribe?.(()=>{if(disposed||!display&&!blockedNext)return;

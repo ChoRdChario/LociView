@@ -108,6 +108,7 @@ export function createCaptionListControls(document: Document, onPlan: (plan: Cap
       const node = make('li'), select = button(''), title = make('span'), ownerText = make('span');
       const note = make('span'), excerpt = make('span'), swatch = make('span'), action = button(''), edit=button('編集'),remove=button('削除');edit.setAttribute('data-lv-edit-only','');remove.setAttribute('data-lv-edit-only','');
       node.className = 'lv-caption-row'; select.className = 'lv-caption-select';
+      select.dataset.recordId = item.id;
       title.className = 'lv-caption-title'; title.id = `lv-caption-title-${crypto.randomUUID()}`;
       excerpt.className = 'lv-caption-excerpt'; excerpt.id = `lv-caption-excerpt-${crypto.randomUUID()}`;
       excerpt.setAttribute('aria-hidden', 'true'); select.setAttribute('aria-describedby', excerpt.id);

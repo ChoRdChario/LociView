@@ -78,8 +78,9 @@ async function drain(gl: WebGL2RenderingContext, current: () => boolean) {
 // Intersect the padded virtual rectangles with one strip at a time. Copy
 // wrapped edges from the opposite end of the same image, never from another
 // atlas entry. All cuts lie on native mip boundaries.
+type PageCopy = [level: number, x: number, y: number, sourceX: number, sourceY: number, width: number, height: number];
 function pageCopies(layout: Layout, width: number, height: number, rows: number) {
-  const strips = new Map<number, number[][]>();
+  const strips = new Map<number, PageCopy[]>();
   const { side, border } = layout;
   for (const page of layout.pages) {
     for (let j = 0; j < side;) {
@@ -159,47 +160,62 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
       canvas.width = width; canvas.height = rows;
     }
     const context = canvas?.getContext('2d', { alpha: false, willReadFrequently: true });
-    // The old document's resources can still be retiring. Wait for the
-    // first overview band by itself before queuing the next batch.
-    for (let y = 0, batch = 0; y < height; y += rows) {
-      if (!current()) throw failure();
-      const copies = strips?.get(y);
-      if (strips && !copies) continue;
-      const count = Math.min(rows, height - y);
-      if (context) context.drawImage(bitmap, 0, y, width, count, 0, 0, width, count);
-      const band = context ? context.getImageData(0, 0, width, count)
-        : await createImageBitmap(bitmap, 0, y, width, count, options);
-      try {
-        if (!current() || band.width !== width || band.height !== count) throw failure();
-        bound(gl, () => {
-          gl.bindTexture(gl.TEXTURE_2D, temp ?? target);
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, temp ? 0 : y, gl.RGBA, gl.UNSIGNED_BYTE, band);
-          if (temp) {
-            // Generate in the source colour space with the native mip filter,
-            // including alpha. Never resample through a premultiplied 2D canvas.
-            gl.generateMipmap(gl.TEXTURE_2D);
-            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
-            gl.bindTexture(gl.TEXTURE_2D, target);
-            if (!copies) gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, y / factor, 0, 0, w, count / factor);
-            else {
-              let attached = -1;
-              for (const copy of copies) {
-                const l = copy[0]!;
-                if (attached !== l) {
-                  gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, temp, l);
-                  attached = l;
-                }
-                gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, copy[1]!,copy[2]!,copy[3]!,copy[4]!,copy[5]!,copy[6]!);
-              }
+    // A batch never holds raw bindings over an await. Reuse one opaque
+    // canvas and upload its texels directly, without a second ImageData copy.
+    const transfer = (band: ImageBitmap | HTMLCanvasElement, y: number, copies?: PageCopy[]) => {
+      gl.bindTexture(gl.TEXTURE_2D, temp ?? target);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, temp ? 0 : y, gl.RGBA, gl.UNSIGNED_BYTE, band);
+      if (temp) {
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+        gl.bindTexture(gl.TEXTURE_2D, target);
+        if (!copies) gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, y / factor, 0, 0, w, band.height / factor);
+        else {
+          let attached = -1;
+          for (const [l, x, dy, sx, sy, cw, ch] of copies) {
+            if (attached !== l) {
+              gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, temp, l);
+              attached = l;
             }
+            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, x, dy, sx, sy, cw, ch);
           }
-          if (!layout && mip && y + count === height) gl.generateMipmap(gl.TEXTURE_2D);
-        });
-      } finally { if ('close' in band) band.close(); }
-      batch++;
-      if ((largeOverview && y === 0) || batch === batchSize || (!layout && y + count === height)) {
-        await drain(gl, current); batch = 0;
+        }
       }
+      if (!layout && mip && y + band.height === height) gl.generateMipmap(gl.TEXTURE_2D);
+    };
+    for (let y = 0; y < height;) {
+      // First overview band alone. Skipped atlas strips use no queue space.
+      const limit = largeOverview && y === 0 ? 1 : batchSize;
+      const batch: number[] = [];
+      for (; y < height && batch.length < limit; y += rows) {
+        if (!strips || strips.has(y)) batch.push(y);
+      }
+      if (!batch.length) break;
+      if (!current()) throw failure();
+      if (context) {
+        bound(gl, () => {
+          for (const top of batch) {
+            const count = Math.min(rows, height - top);
+            if (context.canvas.height !== count) context.canvas.height = count;
+            context.drawImage(bitmap, 0, top, width, count, 0, 0, width, count);
+            if (context.isContextLost?.()) throw failure();
+            transfer(context.canvas, top, strips?.get(top));
+            if (context.isContextLost?.()) throw failure();
+          }
+        });
+      } else {
+        // Preserve unpremultiplied alpha and check ownership after every crop.
+        for (const top of batch) {
+          if (!current()) throw failure();
+          const count = Math.min(rows, height - top);
+          const band = await createImageBitmap(bitmap, 0, top, width, count, options);
+          try {
+            if (!current() || band.width !== width || band.height !== count) throw failure();
+            bound(gl, () => transfer(band, top, strips?.get(top)));
+          } finally { band.close(); }
+        }
+      }
+      if (batch.length === limit || !layout) await drain(gl, current);
     }
     if (layout) {
       bound(gl, () => {

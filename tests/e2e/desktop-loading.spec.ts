@@ -9,7 +9,9 @@ import {validationMetadataLimits} from '../../src/projectFiles/validation';
 import {smallPng,texturedTriangleGlb} from './fixtures';
 
 
-for (const size of [2048,4096]) test(size === 2048
+for (const [size,mime] of [[2048,'image/png'],[4096,'image/png'],[4096,'image/jpeg']] as const) test(mime === 'image/jpeg'
+  ? 'A lost 2D JPEG source stops the first upload and retries in bounded bands'
+  : size === 2048
   ? 'A single large PNG streams in bounded bands and releases the close-up on zoom out'
   : 'A 4K PNG uses visible pages without a full GPU image and releases the table on zoom out', async ({ page }) => {
   const server = await ownedServer('desktop-dist');
@@ -17,9 +19,19 @@ for (const size of [2048,4096]) test(size === 2048
   page.on('pageerror', e => errors.push(e.message));
   try {
     await page.goto(server.url);
-    const png = await page.evaluate(size => {
+    const encoded = await page.evaluate(({size,mime}) => {
       const gl = WebGL2RenderingContext.prototype;
       const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, pages: 0, retired: 0, overview: [] as number[] };
+      if (mime === 'image/jpeg') {
+        const proto = CanvasRenderingContext2D.prototype, lost = proto.isContextLost;
+        proto.isContextLost = function () {
+          if (this.canvas.width === size && this.canvas.height < size) {
+            proto.isContextLost = lost;
+            return true;
+          }
+          return lost.call(this);
+        };
+      }
       let queued = 0, sourceRows = 0;
       const fence = gl.fenceSync;
       gl.fenceSync = function (condition, flags) {
@@ -31,7 +43,7 @@ for (const size of [2048,4096]) test(size === 2048
       const large = new Set<WebGLTexture>();
       gl.texSubImage2D = function (this: WebGL2RenderingContext, ...args: any[]) {
         const pixels = args.at(-1);
-        if (pixels instanceof ImageBitmap || pixels instanceof ImageData) {
+        if (pixels instanceof ImageBitmap || pixels instanceof ImageData || pixels instanceof HTMLCanvasElement) {
           if (pixels.width === size && sourceRows < size) {
             sourceRows += pixels.height;
             queued += pixels.width * pixels.height * 4;
@@ -61,12 +73,18 @@ for (const size of [2048,4096]) test(size === 2048
       const ctx = image.getContext('2d')!;
       ctx.fillStyle = '#187ba5'; ctx.fillRect(0, 0, size, size);
       ctx.fillStyle = '#feb721'; ctx.fillRect(0, size/2-23, size, 46);
-      return image.toDataURL().split(',')[1]!;
-    },size);
-    await chooseHomeFiles(page, { name:'帯.glb', mimeType:'model/gltf-binary', buffer:texturedTriangleGlb(Buffer.from(png,'base64')) });
+      return image.toDataURL(mime).split(',')[1]!;
+    },{size,mime});
+    await chooseHomeFiles(page, { name:'帯.glb', mimeType:'model/gltf-binary', buffer:texturedTriangleGlb(Buffer.from(encoded,'base64'),mime) });
     await page.getByLabel('プロジェクト名',{exact:true}).fill('画像の細部');
     await page.getByRole('button',{name:'プロジェクトを作成',exact:true}).click();
     const canvas = page.locator('canvas[aria-label="3Dモデルの表示"]');
+    if (mime === 'image/jpeg') {
+      const retry = page.getByRole('button',{name:'3D表示を再試行',exact:true});
+      await expect(retry).toBeVisible();
+      expect(await page.evaluate(() => (window as any).uploads.transfers)).toBe(0);
+      await retry.click();
+    }
     await expect(canvas).toHaveAttribute('aria-busy','false');
     await lookAlongFront(page);
     await expect.poll(() => page.evaluate(() => (window as any).uploads.transfers)).toBeGreaterThanOrEqual(4);
