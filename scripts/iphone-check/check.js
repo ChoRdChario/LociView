@@ -115,6 +115,8 @@ function display() {
   const when = new Date(report.created).toLocaleString('ja-JP');
   const source = report.sample ? '内蔵サンプル' : 'バックアップ' + fileSize(report.backupBytes);
   el('screen').textContent = [source, report.rounds + '回', when, report.size, report.build].join(' · ');
+  const modes = checking ? '' : renderSummary(report, reasons).composition;
+  if (modes) el('screen').prepend(modes, document.createElement('br'));
   el('breakdown').hidden = false;
   const list = el('steps');
   list.replaceChildren();
@@ -570,7 +572,7 @@ el('copy').onclick = async () => {
     }
   }
   const options = { stages, reasons, titles, checkpoints, asset: entry.split('/').pop(), freshNavigation, startError,
-    lastRestore: lastRestorePhase(copy, reasons), lastDraw: lastDrawPhase(copy, reasons), renderSummary: renderSummary(copy, reasons) };
+    lastRestore: lastRestorePhase(copy, reasons), lastDraw: lastDrawPhase(copy, reasons), renderSummary: renderSummary(copy, reasons).full };
   const text = '要約\n' + diagnosticReport(copy, options) + '\n\n実行ログ（JSON）\n' + executionLog(copy, options);
   try { await navigator.clipboard.writeText(text); el('copied').textContent = 'コピーしました'; }
   catch { el('copied').textContent = text; }

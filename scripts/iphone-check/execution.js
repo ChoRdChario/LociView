@@ -1,4 +1,4 @@
-import { details, recoveryCodes, restorePhases, drawPhases, renderNotes, knownRevision, warningText } from './diagnostics.js?v=__CHECK_VERSION__';
+import { details, recoveryCodes, restorePhases, drawPhases, renderNotes, compositionModes, knownRevision, warningText } from './diagnostics.js?v=__CHECK_VERSION__';
 
 // Positional IDs are part of the schema. Do not reorder or reinterpret them.
 const schema = 'lociview.safari-check.trace/1';
@@ -104,8 +104,17 @@ export function appendTrace(trace, clock, event, stage, value, reasons) {
 export function externalKind(value) { return Math.max(0, navigation.indexOf(value)); }
 export function renderSummary(report, reasons) {
   const rows = readTrace(report?.trace, reasons)?.rows ?? [];
-  const labels = rows.filter(row => events[row[2]] === 'render_note').map(row => renderNotes[row[4]][1]);
-  return labels.length ? '3Dの観測：' + [...new Set(labels)].join('、') : '';
+  const observed = new Set(), other = new Set();
+  const labels = { stage: '初回', return: '写真から復帰', camera: 'カメラ変更', check3d: '再開' };
+  for (const row of rows) {
+    if (events[row[2]] !== 'render_note') continue;
+    const [key, name] = renderNotes[row[4]];
+    if (compositionModes.has(key)) observed.add(labels[stages[row[3]]] + ' ' + name);
+    else other.add(name);
+  }
+  const composition = observed.size ? '半透明の表示方式　' + [...observed].join(' ／ ') : '';
+  const notes = other.size ? '3Dの観測：' + [...other].join('、') : '';
+  return { composition, full: [composition, notes].filter(Boolean).join('\n') };
 }
 export function lastRestorePhase(report, reasons) {
   const rows = readTrace(report?.trace, reasons)?.rows ?? [];

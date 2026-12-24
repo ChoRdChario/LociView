@@ -19,12 +19,23 @@ for (const size of [2048,4096]) test(size === 2048
     await page.goto(server.url);
     const png = await page.evaluate(size => {
       const gl = WebGL2RenderingContext.prototype;
-      const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, pages: 0, retired: 0 };
+      const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, pages: 0, retired: 0, overview: [] as number[] };
+      let queued = 0, sourceRows = 0;
+      const fence = gl.fenceSync;
+      gl.fenceSync = function (condition, flags) {
+        if (queued) state.overview.push(queued);
+        queued = 0;
+        return fence.call(this,condition,flags);
+      };
       const upload = gl.texSubImage2D, allocate = gl.texStorage2D, free = gl.deleteTexture;
       const large = new Set<WebGLTexture>();
       gl.texSubImage2D = function (this: WebGL2RenderingContext, ...args: any[]) {
         const pixels = args.at(-1);
         if (pixels instanceof ImageBitmap || pixels instanceof ImageData) {
+          if (pixels.width === size && sourceRows < size) {
+            sourceRows += pixels.height;
+            queued += pixels.width * pixels.height * 4;
+          }
           state.max = Math.max(state.max, pixels.width * pixels.height * 4);
           state.transfers++;
         }
@@ -71,7 +82,10 @@ for (const size of [2048,4096]) test(size === 2048
     await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
     await expect(canvas).toHaveAttribute('aria-busy','false');
     if (size === 4096) {
-      const { full, pages, retired } = await page.evaluate(() => (window as any).uploads);
+      const { full, pages, retired, overview } = await page.evaluate(() => (window as any).uploads);
+      expect(overview[0]).toBeLessThanOrEqual(2*1024*1024);
+      expect(Math.max(...overview)).toBeLessThanOrEqual(8*1024*1024);
+      expect(overview.reduce((n:number,b:number)=>n+b,0)).toBe(size*size*4);
       expect(full).toBe(0);
       expect(retired).toBe(pages);
     }

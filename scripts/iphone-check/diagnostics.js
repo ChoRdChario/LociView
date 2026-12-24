@@ -1,8 +1,8 @@
 // This module describes observations, never authority to start, resume, or clean a check.
 export const maxRows = 30;
-export const revision = '検証18';
+export const revision = '検証19';
 export function knownRevision(build) {
-  return typeof build === 'string' ? /^[^ ]+ · (検証(?:[1-9]|1[0-8]))$/.exec(build)?.[1] : undefined;
+  return typeof build === 'string' ? /^[^ ]+ · (検証(?:[1-9]|1[0-9]))$/.exec(build)?.[1] : undefined;
 }
 export function warningText(code) {
   if (code === 'smooth') return '透過の面が非表示でした。';
@@ -10,6 +10,9 @@ export function warningText(code) {
   return '';
 }
 // Fixed identifiers only. No GL strings, filenames or raw diagnostics.
+export const compositionModes = new Map([
+  ['weighted32', '32ビット'], ['weighted16', '16ビット'], ['standard', '標準合成'],
+]);
 export const renderNotes = [
   ['retry', '再試行の案内'], ['idle', '準備中の表示が終了'], ['target', '対象ピンあり'],
   ['detail', '細部を準備中'], ['partial', 'ピンを操作して続行'],
@@ -17,9 +20,10 @@ export const renderNotes = [
   ['targetFailed', '透過描画の領域不足'], ['precision', '色の精度検査で停止'],
   ['blend', '透過の重なり検査で停止'], ['depth', '奥行き検査で停止'],
   ['smoothDraw', '透過の描画検査で停止'], ['noFloat', '浮動小数点の描画先が未対応'],
-  ['noBlend', '浮動小数点の合成が未対応'], ['syncFailed', 'GPUの完了確認に失敗'],
+  ['noBlend', '32ビットの合成が未対応'], ['syncFailed', 'GPUの完了確認に失敗'],
   ['stopped', '3D表示が停止'], ['transfer', '画像転送に失敗'],
   ['extensionFailed', 'WebGLの機能確認で例外'],
+  ...compositionModes,
 ];
 export const details = {
   clean: ['保存先の一覧', '検証用DBを削除', '専用フォルダを整理'],

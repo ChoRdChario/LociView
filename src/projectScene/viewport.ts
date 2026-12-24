@@ -208,7 +208,12 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     }
     poses.set(display.sceneId, pose); backgrounds.set(display.sceneId, background); entryPending = false; axis = null;
   }
-  function clearSmooth(){if(!presentation)return;smoothGeneration++;smoothAbort?.abort();smoothAbort=null;composite?.dispose();composite=null;smoothPending=false;smoothLayout=null;smoothIssue=null;smoothPresented=false;waitingBudget=false;delete canvas.dataset.compositionBytes;delete canvas.dataset.renderScale;}
+  function forgetComposition() {
+    delete canvas.dataset.compositionMode;
+    delete canvas.dataset.compositionBytes;
+    delete canvas.dataset.renderScale;
+  }
+  function clearSmooth(){if(!presentation)return;smoothGeneration++;smoothAbort?.abort();smoothAbort=null;composite?.dispose();composite=null;smoothPending=false;smoothLayout=null;smoothIssue=null;smoothPresented=false;waitingBudget=false;forgetComposition();}
   const retiring = new Set<Promise<void>>(); let cleanupFailure: unknown;
   function trackRetirement(work: Promise<void>) {
     const owned = work.catch(error => { cleanupFailure ??= error; }).finally(() => retiring.delete(owned)); retiring.add(owned);
@@ -464,7 +469,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   }
   function syncSmoothLayout(meshes:readonly SmoothMesh[]){
     if(!renderer||!presentation)return;
-    if(!meshes.length||smoothIssue){const hadLayout=!!smoothLayout;smoothPresented=false;if(!meshes.length)clearSmooth();else{composite?.dispose();composite=null;smoothLayout=null;delete canvas.dataset.compositionBytes;delete canvas.dataset.renderScale;}
+    if(!meshes.length||smoothIssue){const hadLayout=!!smoothLayout;smoothPresented=false;if(!meshes.length)clearSmooth();else{composite?.dispose();composite=null;smoothLayout=null;forgetComposition();}
       if(hadLayout){const ratio=Math.min(rawPixelRatio||1,2);sizeDrawingBuffer(Math.max(1,Math.floor(width*ratio+.5)),Math.max(1,Math.floor(height*ratio+.5)));configurePoints();pickEpoch++;}return;}
     if(smoothLayout&&smoothLayout.cssWidth===width&&smoothLayout.cssHeight===height&&smoothLayout.devicePixelRatio===rawPixelRatio)return;
     try{const gl=renderer.getContext(),available=presentation.budget.available+(composite?.leaseBytes??0)+(gsRender?.targetBytes??0);
@@ -479,14 +484,15 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     if(!smoothLayout||smoothIssue){smoothPresented=false;fallback();return;}
     if(!composite&&!smoothPending){smoothPending=true;smoothAbort=new AbortController();const generation=smoothGeneration,current=renderer,layout=smoothLayout;
       void presentation.create(current,presentation.budget,layout,frame,smoothAbort.signal).then(created=>{
-        if(disposed||renderer!==current||generation!==smoothGeneration){created.dispose();return;}composite=created;smoothPending=false;smoothAbort=null;serial++;notify();
+        if(disposed||renderer!==current||generation!==smoothGeneration){created.dispose();return;}composite=created;smoothLayout=created.layout;smoothPending=false;smoothAbort=null;serial++;notify();
       },error=>{if(generation!==smoothGeneration||disposed)return;smoothIssue=errorText(error);waitingBudget=smoothIssue.includes('空き容量');refusedAvailable=presentation.budget.available;smoothPending=false;serial++;notify();});
     }
     if(!composite){fallback();return;}
     const helper=gizmo?.helper,wasVisible=helper?.visible;
     try{if(helper)helper.visible=false;before();composite.render(scene,camera,meshes,frame);smoothPresented=true;
+      canvas.dataset.compositionMode=composite.mode;
       canvas.dataset.compositionBytes=String(composite.layout.bytes);canvas.dataset.renderScale=String(smoothLayout.renderScale);
-    }catch(error){smoothIssue=errorText(error);const failed=composite;composite=null;failed.dispose();delete canvas.dataset.compositionBytes;delete canvas.dataset.renderScale;smoothPresented=false;fallback();serial++;notify();}
+    }catch(error){smoothIssue=errorText(error);const failed=composite;composite=null;failed.dispose();forgetComposition();smoothPresented=false;fallback();serial++;notify();}
     finally{if(helper)helper.visible=wasVisible!;}
     if(smoothPresented&&helper&&wasVisible){const parent=helper.parent,auto=renderer.autoClear;try{overlayScene.add(helper);renderer.autoClear=false;renderer.clearDepth();renderer.render(overlayScene,camera);}finally{helper.removeFromParent();parent?.add(helper);renderer.autoClear=auto;}}
   }
@@ -650,6 +656,23 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   }
   function reportPickIssue() { if (coverageIssue) { serial++; notify(); } }
   function presentedPick<T>(action:()=>T):T{return presentation&&!smoothPresented?hideSmooth(smoothMeshes(),action):action();}
+  // Workspace shutdown may await file operations. A departing document cannot
+  // wait for those before the replacement page starts allocating GPU storage.
+  const ownerWindow = presentation ? canvas.ownerDocument?.defaultView : null;
+  let departing = false;
+  const retireDrawing = (event: PageTransitionEvent) => {
+    if (event.persisted || disposed || departing) return;
+    departing = true;
+    active = false;
+    forgetPhoto();
+    try { release(); }
+    catch (error) { cleanupFailure ??= error; }
+    // Shrink the existing backing store even if visibilitychange already
+    // disposed the renderer. Do not create a context or synthesize loss.
+    if (canvas.width > 1) canvas.width = 1;
+    if (canvas.height > 1) canvas.height = 1;
+  };
+  ownerWindow?.addEventListener('pagehide', retireDrawing);
   canvas.addEventListener('webglcontextlost', lost);
   canvas.addEventListener('webglcontextrestored', restored);
   const unsubscribeTargets=presentation?.budget.subscribe(()=>{if(!waitingBudget||disposed||!active||presentation.budget.available<=refusedAvailable)return;waitingBudget=false;smoothIssue=null;smoothLayout=null;serial++;notify();});
@@ -664,6 +687,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     isDragging,
     observePresentation(listener) { if(disposed)return()=>{};presentationListeners.add(listener);return()=>{presentationListeners.delete(listener);}; },
     update(next) {
+      if (departing) return;
       if (photoPaused && !matchesPausedPhoto(next) && !retirePhoto()) return;
       requestModels(next);
       if(!admitDisplay(next))return;
@@ -703,6 +727,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if (diameter === (pointDiameters.get(assetId) ?? 3)) return;
       pointDiameters.set(assetId, diameter); configurePoints(); pickEpoch++; serial++; notify(); },
     setActive(next, photo) {
+      if (departing) return;
       if (cleanupFailure) {
         if (photoPaused) retirePhoto();
         active = false; issue = errorText(cleanupFailure); return;
@@ -883,7 +908,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     dispose() {
       if (dragging || navigation) changed('stopped');
       clearTimeout(poseTimer); painted = null; forgetPhoto(); disposed = true;presentationListeners.clear();unsubscribeTargets?.();unsubscribeResidents?.();unsubscribeAdmission?.(); try { release(); }
-      finally { resize.disconnect(); canvas.removeEventListener('pointerdown', mouseNavigation, true);
+      finally { ownerWindow?.removeEventListener('pagehide', retireDrawing); resize.disconnect(); canvas.removeEventListener('pointerdown', mouseNavigation, true);
       canvas.removeEventListener('webglcontextlost', lost); canvas.removeEventListener('webglcontextrestored', restored); } },
   };
   const unsubscribeResidents=saved.subscribe?.(()=>{if(disposed||!display&&!blockedNext)return;

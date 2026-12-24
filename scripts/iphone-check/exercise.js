@@ -1,4 +1,5 @@
 // Drive the actual controls. No access to a Session, package internals or storage.
+import { compositionModes } from './diagnostics.js?v=__CHECK_VERSION__';
 const app = document.getElementById('app');
 const shown = selector => [...app.querySelectorAll(selector)].filter(el => el.getClientRects().length && el.offsetWidth);
 const button = text => shown('button').find(el => !el.disabled && (el.getAttribute('aria-label') || el.textContent.trim()) === text);
@@ -7,6 +8,10 @@ const active = id => pins().find(pin => pin.dataset.captionId === id && pin.getA
 const stageCanvas = () => shown('canvas[aria-label="3Dモデルの表示"]')[0];
 const interactive = (canvas = stageCanvas()) => canvas?.getAttribute('aria-busy') === 'false';
 const ready = (canvas = stageCanvas()) => interactive(canvas) && canvas.dataset.textureDetail !== 'pending';
+function noteComposition(renderNote, canvas) {
+  const mode = canvas?.dataset.compositionMode;
+  if (compositionModes.has(mode)) renderNote(mode);
+}
 function noteReturn(note, offset) {
   const state = stageCanvas()?.dataset.recordView;
   if (!state) return;
@@ -109,6 +114,7 @@ async function waitForPins(id, note, renderNote, mode = 'first') {
       note?.(7);
       if (mode === 'return') noteReturn(note, 8);
       if (mode === 'camera' || ready(canvas)) {
+        if (mode !== 'camera') noteComposition(renderNote, canvas);
         if (warning) renderNote('partial', warning);
         note?.(4); note?.(5);
         return true;
@@ -254,7 +260,9 @@ async function turnCamera(note, renderNote) {
     const warning = inspectStage(renderNote);
     if (!interactive() || axis.getAttribute('aria-pressed') !== 'true' || geometry() === before) return false;
     note(5);
-    if (!ready()) return false;
+    const canvas = stageCanvas();
+    if (!ready(canvas)) return false;
+    noteComposition(renderNote, canvas);
     if (warning) renderNote('partial', warning);
     return true;
   });
