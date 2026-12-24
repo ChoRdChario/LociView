@@ -88,7 +88,7 @@ test('A mismatched check module cannot start, resume or overwrite the previous r
   await page.addInitScript(key => localStorage.setItem(key, 'previous'), storageKey);
   await page.route('**/execution.js?*', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: (await response.text()).replace(/20-[a-f0-9]{16}/, 'stale') });
+    await route.fulfill({ response, body: (await response.text()).replace(/21-[a-f0-9]{16}/, 'stale') });
   });
   await page.goto(server.url + path);
   await expect(page.locator('#check-loading')).toContainText('検証ページが更新されました');
@@ -154,7 +154,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     await page.goto(server.url + path + '?mode=native-gs&run=00000000000000000000000000000000#start');
     await expect(page.locator('#start')).toBeEnabled();
     const stamp = await page.locator('script[data-desktop]').getAttribute('data-version');
-    expect(stamp).toMatch(/^20-[a-f0-9]{16}$/);
+    expect(stamp).toMatch(/^21-[a-f0-9]{16}$/);
     expect(page.url()).toBe(server.url + path + '?v=' + stamp);
     await expect(page.locator('#app')).toBeEmpty();
     await page.screenshot({path:info.outputPath('start.png')});
@@ -179,7 +179,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証20');
+    expect(log.build.checker).toBe('検証21');
     const milestones = (name: string, mark: number) => log.rows.filter(row => log.encoding.events[row[2]] === 'milestone' &&
       log.encoding.stages[row[3]] === name && row[4] === mark);
     expect(milestones('return', 7)).toHaveLength(rounds);
@@ -753,7 +753,7 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
 
 // Change only the visible notice. Pin selection, photo decode, camera, save,
 // both reloads and cleanup still run through the packaged application.
-async function showRetry(page: Page, kind: 'smooth' | 'partial' | 'transfer' | 'transient') {
+async function showRetry(page: Page, kind: 'smooth' | 'partial' | 'transfer' | 'transient' | 'limited') {
   await page.addInitScript(kind => {
     const observer = new MutationObserver(() => {
       const tools = document.querySelector('.lv-project-viewport-tools');
@@ -768,6 +768,17 @@ async function showRetry(page: Page, kind: 'smooth' | 'partial' | 'transfer' | '
         : kind === 'transfer' ? '3D表示を停止しました。画像を転送できません。3D表示を再試行してください。 編集内容は保持しています。'
         : 'sensitive-notice.glb';
       tools.prepend(notice, control);
+      if (kind === 'limited') {
+        const mark = () => {
+          const canvas = document.querySelector<HTMLCanvasElement>('canvas[aria-label="3Dモデルの表示"]');
+          if (canvas && canvas.dataset.textureDetail !== 'limited') {
+            canvas.dataset.textureDetail = 'limited';
+            canvas.dataset.textureDetailFailure = 'source';
+          }
+        };
+        mark();
+        new MutationObserver(mark).observe(document, {childList:true, subtree:true, attributes:true, attributeFilter:['data-texture-detail']});
+      }
       if (kind === 'transient') {
         const get = HTMLCanvasElement.prototype.getAttribute;
         HTMLCanvasElement.prototype.getAttribute = function(name) {
@@ -784,7 +795,7 @@ async function showRetry(page: Page, kind: 'smooth' | 'partial' | 'transfer' | '
   }, kind);
 }
 
-for (const kind of ['smooth', 'partial', 'transient'] as const) test('A retry with live pins is distinguished from complete drawing: ' + kind, async ({page}) => {
+for (const kind of ['smooth', 'partial', 'transient', 'limited'] as const) test('A retry with live pins is distinguished from complete drawing: ' + kind, async ({page}) => {
   // A narrow fine-pointer window has a separate tab and no touch callout.
   if (kind === 'smooth') await page.setViewportSize({width:393,height:695});
   await showRetry(page,kind);
@@ -814,6 +825,10 @@ for (const kind of ['smooth', 'partial', 'transient'] as const) test('A retry wi
       expect(observed).toEqual(expect.arrayContaining(['retry','idle','target','partial']));
       expect(observed.length).toBe(new Set(observed).size);
       if (kind === 'smooth') expect(observed).toContain('unsupported');
+      if (kind === 'limited') {
+        expect(observed).toContain('limited_source');
+        expect(text).toContain('再開 細部の画像を準備できず表示を維持');
+      }
     }
   }
 });

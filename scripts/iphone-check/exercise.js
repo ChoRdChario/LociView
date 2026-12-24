@@ -69,7 +69,10 @@ function inspectStage(renderNote) {
   if (status.includes('JPEGの画像を表示できません。')) throw Error('jpeg');
   if (status.includes('PNGの画像を表示できません。')) throw Error('png');
   if (status.includes('モデルのテクスチャを表示できません。')) throw Error('texture');
-  if (!retry) return;
+  const canvas = stageCanvas();
+  const limited = canvas?.dataset.textureDetail === 'limited';
+  if (limited) renderNote('limited_' + canvas.dataset.textureDetailFailure);
+  if (!retry) return limited ? 'limited' : undefined;
   const detail = tools.querySelector('.lv-failure-details:not([hidden]) pre')?.textContent ?? '';
   if (status.includes('描画環境の復旧') || status.includes('描画環境が復旧')) throw Error('contextLost');
   if (detail.includes('Error creating WebGL')) throw Error('webgl');
@@ -81,7 +84,7 @@ function inspectStage(renderNote) {
     renderNote('stopped');
     throw Error('renderStopped');
   }
-  if (!status.includes('透過の面は非表示です。')) return 'partial';
+  if (!status.includes('透過の面は非表示です。')) return limited ? 'limited' : 'partial';
   renderNote('smooth');
   const signal = smoothSignals.find(([message]) => status.startsWith(message));
   if (signal) renderNote(signal[1]);

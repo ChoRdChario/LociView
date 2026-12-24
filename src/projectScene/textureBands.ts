@@ -4,7 +4,15 @@ import type { layoutPages } from './texturePages';
 
 type Layout = NonNullable<ReturnType<typeof layoutPages>>;
 
-const failure = () => Error('画像を転送できません。3D表示を再試行してください。');
+// Only an uncommitted candidate can fail softly. Ownership, dimensions and
+// disposal errors must still propagate through the renderer's hard stop.
+const transferMessage = '画像を転送できません。3D表示を再試行してください。';
+export class TextureTransferError extends Error {
+  constructor(readonly reason: 'source' | 'transfer' | 'sync') {
+    super(transferMessage);
+  }
+}
+const failure = () => Error(transferMessage);
 const options: ImageBitmapOptions = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
 const bandBytes = 4 * 1024 * 1024;
 
@@ -58,19 +66,31 @@ function bound(gl: WebGL2RenderingContext, work: () => void) {
   }
 }
 
+// A fence cannot signal until control has returned to the browser. Yield
+// once without chaining clamped timers, then back off if the GPU is busy.
+function nextTask() {
+  return new Promise<void>(resolve => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => { port1.close(); port2.close(); resolve(); };
+    port2.postMessage(null);
+  });
+}
+
 // WebGL calls enqueue work. Bound outstanding driver uploads as well as JS bitmaps.
 async function drain(gl: WebGL2RenderingContext, current: () => boolean) {
   const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-  if (!sync) throw failure();
+  if (!sync) throw new TextureTransferError('sync');
   try {
     const started = performance.now();
     gl.flush();
+    await nextTask();
     for (;;) {
-      await new Promise(resolve => setTimeout(resolve, 0));
       if (!current() || gl.isContextLost()) throw failure();
       const result = gl.clientWaitSync(sync, 0, 0);
       if (result === gl.ALREADY_SIGNALED || result === gl.CONDITION_SATISFIED) return;
-      if (result !== gl.TIMEOUT_EXPIRED || performance.now() - started > 15000) throw failure();
+      if (result !== gl.TIMEOUT_EXPIRED) throw failure();
+      if (performance.now() - started > 15000) throw new TextureTransferError('sync');
+      await new Promise(resolve => setTimeout(resolve, 1));
     }
   } finally { gl.deleteSync(sync); }
 }
@@ -103,6 +123,39 @@ function pageCopies(layout: Layout, width: number, height: number, rows: number)
   return strips;
 }
 
+function drawRegion(ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, x: number, y: number,
+  w: number, h: number, dx: number, dy: number) {
+  try { ctx.drawImage(bitmap, x, y, w, h, dx, dy, w, h); }
+  catch { throw new TextureTransferError('source'); }
+}
+
+// Pack only the requested opaque texels. Adjacent destinations on a shelf
+// share one GPU copy. The padding wraps in the source image, not the atlas.
+function packShelf(ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, layout: Layout, start: number) {
+  const { pages, side, border } = layout;
+  const first = pages[start]!, l = first.level;
+  let used = 0, next = start;
+  while (next < pages.length && used + side <= ctx.canvas.width) {
+    const page = pages[next]!;
+    if (page.y !== first.y || page.level !== l || page.x !== first.x + (used >> l)) break;
+    for (let j = 0; j < side;) {
+      const y = (page.top - border + j + bitmap.height) % bitmap.height;
+      const h = Math.min(side - j, bitmap.height - y);
+      for (let i = 0; i < side;) {
+        const x = (page.left - border + i + bitmap.width) % bitmap.width;
+        const w = Math.min(side - i, bitmap.width - x);
+        drawRegion(ctx, bitmap, x, y, w, h, used + i, j);
+        i += w;
+      }
+      j += h;
+    }
+    used += side;
+    next++;
+  }
+  const copy: PageCopy = [l, first.x, first.y, 0, 0, used >> l, side >> l];
+  return { next, copy };
+}
+
 export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterResources,
   texture: THREE.Texture, bitmap: ImageBitmap, level: number, current: () => boolean, opaque = false, layout?: Layout) {
   const { width, height } = bitmap, factor = 2 ** level;
@@ -113,14 +166,17 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
   const unitBytes = width * 4 * factor;
   const smallBands = largeOverview && unitBytes <= bandBytes / 2;
   const limit = smallBands ? bandBytes / 2 : bandBytes;
-  const rows = Math.min(height, Math.floor(limit / unitBytes) * factor);
-  const batchSize = largeOverview && !smallBands ? 2 : 4;
-  if (!rows || !current() || gl.isContextLost()) throw failure();
+  const packed = opaque && layout && width >= layout.side ? layout : undefined;
+  const rows = packed?.side ?? Math.min(height, Math.floor(limit / unitBytes) * factor);
+  const span = packed ? rows * Math.min(packed.pages.length, Math.floor(width / rows),
+    Math.floor(bandBytes / 2 / (rows * rows * 4))) : width;
+  const batchSize = span * rows * 4 > bandBytes / 2 ? 2 : 4;
+  if (!rows || !span || !current() || gl.isContextLost()) throw failure();
   const mip = texture.generateMipmaps;
   const format = texture.colorSpace === THREE.SRGBColorSpace ? gl.SRGB8_ALPHA8 : gl.RGBA8;
   const size = rasterBytes(w, h, mip) + (layout?.table.byteLength ?? 0);
-  const scratch = level ? rasterBytes(width, rows, true) : 0;
-  const lease = resources.reserve({ cpuBytes: rasterBytes(width, rows) * (opaque ? 2 : 1), gpuBytes: size + scratch }, 'モデル画像の分割転送');
+  const scratch = level ? rasterBytes(span, rows, true) : 0;
+  const lease = resources.reserve({ cpuBytes: rasterBytes(span, rows) * (opaque ? 2 : 1), gpuBytes: size + scratch }, 'モデル画像の分割転送');
   const target = gl.createTexture();
   const table = layout ? gl.createTexture() : null;
   const temp = level ? gl.createTexture() : null;
@@ -129,8 +185,8 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
   let canvas: HTMLCanvasElement | undefined;
   const release = () => { gl.deleteTexture(target); gl.deleteTexture(table); lease.release(); };
   try {
-    if (!target || (level && (!temp || !read)) || (layout && !table)) throw failure();
-    const strips = layout && pageCopies(layout, width, height, rows);
+    if (!target || (level && (!temp || !read)) || (layout && !table)) throw new TextureTransferError('transfer');
+    const strips = layout && !packed ? pageCopies(layout, width, height, rows) : undefined;
     bound(gl, () => {
       if (layout) {
         gl.bindTexture(gl.TEXTURE_2D, table);
@@ -146,18 +202,18 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
       sampler(gl, texture);
       if (temp) {
         gl.bindTexture(gl.TEXTURE_2D, temp);
-        gl.texStorage2D(gl.TEXTURE_2D, level + 1, format, width, rows);
+        gl.texStorage2D(gl.TEXTURE_2D, level + 1, format, span, rows);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, level);
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
         gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, temp, level);
-        if (gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw failure();
+        if (gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new TextureTransferError('transfer');
       }
     });
     // WebKit may copy the entire source on each createImageBitmap crop.
     // Only opaque JPEG can take this 1:1 path without losing alpha precision.
     if (opaque) {
       canvas = document.createElement('canvas');
-      canvas.width = width; canvas.height = rows;
+      canvas.width = span; canvas.height = rows;
     }
     const context = canvas?.getContext('2d', { alpha: false, willReadFrequently: true });
     // A batch never holds raw bindings over an await. Reuse one opaque
@@ -166,7 +222,7 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
       gl.bindTexture(gl.TEXTURE_2D, temp ?? target);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, temp ? 0 : y, gl.RGBA, gl.UNSIGNED_BYTE, band);
       if (temp) {
-        gl.generateMipmap(gl.TEXTURE_2D);
+        if (!copies || copies.some(([l]) => l > 0)) gl.generateMipmap(gl.TEXTURE_2D);
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
         gl.bindTexture(gl.TEXTURE_2D, target);
         if (!copies) gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, y / factor, 0, 0, w, band.height / factor);
@@ -183,7 +239,25 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
       }
       if (!layout && mip && y + band.height === height) gl.generateMipmap(gl.TEXTURE_2D);
     };
-    for (let y = 0; y < height;) {
+    const sendCanvas = (ctx: CanvasRenderingContext2D, top: number, copies?: PageCopy[]) => {
+      if (ctx.isContextLost?.()) throw new TextureTransferError('source');
+      transfer(ctx.canvas, top, copies);
+      if (ctx.isContextLost?.()) throw new TextureTransferError('source');
+    };
+    if (packed) {
+      if (!context) throw new TextureTransferError('source');
+      for (let next = 0; next < packed.pages.length;) {
+        if (!current()) throw failure();
+        bound(gl, () => {
+          for (let n = 0; n < batchSize && next < packed.pages.length; n++) {
+            const shelf = packShelf(context, bitmap, packed, next);
+            sendCanvas(context, 0, [shelf.copy]);
+            next = shelf.next;
+          }
+        });
+        if (next < packed.pages.length) await drain(gl, current);
+      }
+    } else for (let y = 0; y < height;) {
       // First overview band alone. Skipped atlas strips use no queue space.
       const limit = largeOverview && y === 0 ? 1 : batchSize;
       const batch: number[] = [];
@@ -197,10 +271,8 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
           for (const top of batch) {
             const count = Math.min(rows, height - top);
             if (context.canvas.height !== count) context.canvas.height = count;
-            context.drawImage(bitmap, 0, top, width, count, 0, 0, width, count);
-            if (context.isContextLost?.()) throw failure();
-            transfer(context.canvas, top, strips?.get(top));
-            if (context.isContextLost?.()) throw failure();
+            drawRegion(context, bitmap, 0, top, width, count, 0, 0);
+            sendCanvas(context, top, strips?.get(top));
           }
         });
       } else {
@@ -208,7 +280,8 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
         for (const top of batch) {
           if (!current()) throw failure();
           const count = Math.min(rows, height - top);
-          const band = await createImageBitmap(bitmap, 0, top, width, count, options);
+          const band = await createImageBitmap(bitmap, 0, top, width, count, options)
+            .catch(() => { throw new TextureTransferError('source'); });
           try {
             if (!current() || band.width !== width || band.height !== count) throw failure();
             bound(gl, () => transfer(band, top, strips?.get(top)));
@@ -242,7 +315,8 @@ export async function keepMipTail(gl: WebGL2RenderingContext, resources: RasterR
   const target = gl.createTexture(), read = gl.createFramebuffer();
   const release = () => { gl.deleteTexture(target); lease.release(); };
   try {
-    if (!target || !read || !texture.sourceTexture || !current()) throw failure();
+    if (!texture.sourceTexture || !current()) throw failure();
+    if (!target || !read) throw new TextureTransferError('transfer');
     bound(gl, () => {
       const levels = 1 + Math.floor(Math.log2(Math.max(width, height)));
       const format = texture.colorSpace === THREE.SRGBColorSpace ? gl.SRGB8_ALPHA8 : gl.RGBA8;

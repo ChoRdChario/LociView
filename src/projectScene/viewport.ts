@@ -587,8 +587,9 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         const owner = renderer;
         if (departure) drawingContext = owner.getContext();
         if (saved.rasterResources && saved.bindTextureUpload) {
-          detail = createTextureDetail(owner, saved.rasterResources, swapped => {
+          detail = createTextureDetail(owner, saved.rasterResources, (swapped, statusChanged) => {
             if (swapped) { pickEpoch++; textureSwap = true; }
+            if (statusChanged) { serial++; semanticRevision++; }
             visualDirty = true;
           }, fail);
         }
@@ -833,11 +834,12 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         display: display ?? undefined,
         pickToken: textureSwap || display?.materialPreview ? undefined : String(pickEpoch),
         placementNotice: alphaPicking && !display?.readOnly ? presentation ? '透過の面は位置指定に使えません。座標で調整できます。' : '半透明・切り抜きの面は位置指定に使えません。座標で調整できます。' : null,
-        ready: Boolean(active && renderer && camera && !issue&&!capacityIssue&&!pendingGsTarget&&!pending.length), cameraReady:Boolean(active&&renderer&&camera&&controls&&!issue&&!contextLost&&display), loading, issue,retryAvailable:failedResident||!!blockedFailures.length||!!modelFailures.size||!!capacityIssue||!!gsIssue||!!smoothIssue||[...resident.values()].some(s=>s.gs?.issue!==null&&s.gs?.issue!==undefined&&!s.gs.preparing&&s.gs.issue!=='GSの表示を準備しています。'),
+        ready: Boolean(active && renderer && camera && !issue&&!capacityIssue&&!pendingGsTarget&&!pending.length), cameraReady:Boolean(active&&renderer&&camera&&controls&&!issue&&!contextLost&&display), loading, issue,retryAvailable:detail?.limited||failedResident||!!blockedFailures.length||!!modelFailures.size||!!capacityIssue||!!gsIssue||!!smoothIssue||[...resident.values()].some(s=>s.gs?.issue!==null&&s.gs?.issue!==undefined&&!s.gs.preparing&&s.gs.issue!=='GSの表示を準備しています。'),
         drawingNotice: smoothPresented ? (smoothLayout && smoothLayout.renderScale < Math.min(1, 2 / (rawPixelRatio || 1))
           ? '透過表示（近似）　3D表示の細かさを自動調整しています。元データと記録は変わりません。'
           : '透過表示（近似）') : null,
         notice: [smoothPending?'透過表示を準備しています。':null,smoothIssue?`${smoothIssue} 透過の面は非表示です。設定と記録は保持しています。`:null,pendingGsTarget&&(blockedFailures.length?'次の表示を準備できません。前の表示と記録は保持しています。':'モデルを準備しています。前の表示を保持しています。'),blockedFailures.join(' / '),pending.join(' / '),capacityIssue, notice, coverageIssue, gsIssue, pointDiameterNotice, ...new Set([...resident.values()].flatMap(s => [s.points?.issue,s.asset.visible && s.gs ? s.gs.issue ?? (!s.gs.ready && !gsIssue ? 'GSの表示を準備しています。' : null) : null].filter(Boolean))),
+          detail?.limited && '細部を読み込めませんでした。今の表示で3Dを操作できます。',
           ...new Set(materialNotices),
           ...new Set(display?.pins.flatMap(p => p.notice ? [p.notice] : []) ?? []),
           ...(display?.materialNotices ?? []), ...Object.values(display?.materials ?? {}).flatMap(m => 'issue' in m ? [m.issue] : []),
@@ -913,7 +915,17 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       catch (e) { pose = previousPose; background = previousBackground; axis = previousAxis; throw e; }
       poses.set(display.sceneId, pose); backgrounds.set(display.sceneId, background); notice = null; serial++; notify();
     },
-    retry() { painted = null; forgetPhoto(); saved.retry?.(); if(blockedNext){this.update(blockedNext);ensure();return;} if (contextLost) throw new Error('描画環境の復旧を待って再試行してください。'); release(); issue = null; requestModels(display); ensure(); },
+    retry() {
+      if (detail?.limited && !contextLost && !blockedNext && !smoothIssue && !gsIssue && !modelFailures.size &&
+          this.read().ready && ![...resident.values()].some(s => s.gs?.issue)) {
+        detail.retry();
+        return;
+      }
+      painted = null; forgetPhoto(); saved.retry?.();
+      if (blockedNext) { this.update(blockedNext); ensure(); return; }
+      if (contextLost) throw new Error('描画環境の復旧を待って再試行してください。');
+      release(); issue = null; requestModels(display); ensure();
+    },
     dispose() {
       if (dragging || navigation) changed('stopped');
       clearTimeout(poseTimer); painted = null; forgetPhoto(); disposed = true;presentationListeners.clear();unsubscribeTargets?.();unsubscribeResidents?.();unsubscribeAdmission?.(); try { release(); }

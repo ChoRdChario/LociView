@@ -90,13 +90,51 @@ for (const [size,mime] of [[2048,'image/png'],[4096,'image/png'],[4096,'image/jp
     await expect.poll(() => page.evaluate(() => (window as any).uploads.transfers)).toBeGreaterThanOrEqual(4);
     await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
     const before = await canvas.screenshot();
+    if (size === 4096) {
+      await page.evaluate(mime => {
+        if (mime === 'image/png') {
+          const crop = window.createImageBitmap;
+          window.createImageBitmap = ((...args: unknown[]) => {
+            if (args[0] instanceof ImageBitmap) {
+              window.createImageBitmap = crop;
+              return Promise.reject(new DOMException('crop failed'));
+            }
+            return Reflect.apply(crop, window, args);
+          }) as typeof createImageBitmap;
+          return;
+        }
+        const proto = CanvasRenderingContext2D.prototype, lost = proto.isContextLost;
+        proto.isContextLost = function () {
+          if (this.canvas.height === 136) {
+            proto.isContextLost = lost;
+            return true;
+          }
+          return lost.call(this);
+        };
+      }, mime);
+    }
     await canvas.hover();
     await page.mouse.wheel(0,-2000);
     await expect.poll(() => page.evaluate(size => size === 2048 ? (window as any).uploads.full : (window as any).uploads.pages,size)).toBeGreaterThan(0);
+    if (size === 4096) {
+      await expect(canvas).toHaveAttribute('data-texture-detail','limited');
+      await expect(canvas).toHaveAttribute('data-texture-detail-failure','source');
+      await expect(canvas).toHaveAttribute('aria-busy','false');
+      await expect(page.getByText(/細部を読み込めませんでした。/)).toBeVisible();
+      const retry = page.getByRole('button',{name:'3D表示を再試行',exact:true});
+      const retained = await canvas.screenshot();
+      expect(retained).not.toEqual(before);
+      expect(await page.evaluate(() => (window as any).uploads)).toMatchObject({ pages:1, retired:1 });
+      await retry.click();
+      await expect.poll(() => page.evaluate(() => (window as any).uploads.pages)).toBe(2);
+      await expect(canvas).not.toHaveAttribute('data-texture-detail', /.+/);
+      await expect(retry).toBeHidden();
+      await expect(canvas).not.toHaveAttribute('data-texture-detail-failure', /.+/);
+    }
     await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
     expect(await canvas.screenshot()).not.toEqual(before);
     await page.mouse.wheel(0,2400);
-    await expect.poll(() => page.evaluate(() => (window as any).uploads.retired)).toBeGreaterThan(0);
+    await expect.poll(() => page.evaluate(() => (window as any).uploads.retired)).toBeGreaterThan(size === 4096 ? 1 : 0);
     await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
     await expect(canvas).toHaveAttribute('aria-busy','false');
     if (size === 4096) {
@@ -106,6 +144,40 @@ for (const [size,mime] of [[2048,'image/png'],[4096,'image/png'],[4096,'image/jp
       expect(overview.reduce((n:number,b:number)=>n+b,0)).toBe(size*size*4);
       expect(full).toBe(0);
       expect(retired).toBe(pages);
+      // A contradictory crop or a driver error must never leave a false
+      // indication that the retained view is safe.
+      await page.evaluate(mime => {
+        if (mime === 'image/png') {
+          const crop = window.createImageBitmap;
+          window.createImageBitmap = ((...args: unknown[]) => {
+            if (args[0] instanceof ImageBitmap) {
+              window.createImageBitmap = crop;
+              return crop(args[0], 0, 0, 1, 1);
+            }
+            return Reflect.apply(crop, window, args);
+          }) as typeof createImageBitmap;
+        } else {
+          const proto = WebGL2RenderingContext.prototype, allocate = proto.texStorage2D;
+          proto.texStorage2D = function (...args) {
+            const result = allocate.apply(this, args);
+            if (args[2] === this.RGBA32F && args[3] === 32 && args[4] === 32) {
+              proto.texStorage2D = allocate;
+              const read = proto.getError;
+              proto.getError = function () {
+                proto.getError = read;
+                (window as any).uploads.gpuError = true;
+                return this.OUT_OF_MEMORY;
+              };
+            }
+            return result;
+          };
+        }
+      }, mime);
+      await canvas.hover();
+      await page.mouse.wheel(0, -2400);
+      if (mime === 'image/jpeg') await expect.poll(() => page.evaluate(() => (window as any).uploads.gpuError)).toBe(true);
+      await expect(page.locator('.lv-project-viewport-status')).toContainText('3D表示を停止しました。');
+      await expect(canvas).not.toHaveAttribute('data-texture-detail','limited');
     }
     expect(await page.evaluate(() => (window as any).uploads.max)).toBeLessThanOrEqual(4*1024*1024);
     expect(errors).toEqual([]);

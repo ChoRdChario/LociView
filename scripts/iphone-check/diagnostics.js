@@ -1,12 +1,13 @@
 // This module describes observations, never authority to start, resume, or clean a check.
 export const maxRows = 30;
-export const revision = '検証20';
+export const revision = '検証21';
 export function knownRevision(build) {
-  return typeof build === 'string' ? /^[^ ]+ · (検証(?:[1-9]|1[0-9]|20))$/.exec(build)?.[1] : undefined;
+  return typeof build === 'string' ? /^[^ ]+ · (検証(?:[1-9]|1[0-9]|2[01]))$/.exec(build)?.[1] : undefined;
 }
 export function warningText(code) {
   if (code === 'smooth') return '透過の面が非表示でした。';
   if (code === 'partial') return '3Dの一部に再試行の案内が残りました。';
+  if (code === 'limited') return '一部の細部を読み込めず、直前の3D表示を維持しました。';
   return '';
 }
 // Fixed identifiers only. No GL strings, filenames or raw diagnostics.
@@ -25,6 +26,10 @@ export const renderNotes = [
   ['extensionFailed', 'WebGLの機能確認で例外'],
   ...compositionModes,
   ['uploadDrained', '最初の転送分のGPU処理完了を確認'],
+  ['limited_source', '細部の画像を準備できず表示を維持'],
+  ['limited_transfer', '細部の転送に失敗し表示を維持'],
+  ['limited_sync', '細部の転送完了を確認できず表示を維持'],
+  ['limited_capacity', '細部の表示に必要な領域が不足し表示を維持'],
 ];
 export const details = {
   clean: ['保存先の一覧', '検証用DBを削除', '専用フォルダを整理'],
