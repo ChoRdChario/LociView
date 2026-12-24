@@ -180,7 +180,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   const viewportTools = make('section'); viewportTools.className = 'lv-project-viewport-tools'; viewportTools.setAttribute('aria-label', '3D表示の操作');
   const viewportFailureDetails = createFailureDetails(document);
   viewportTools.append(viewportStatus, retryViewport, viewportFailureDetails.root);
-  const mediaWork = createMediaResidencyGate(document, render, () => viewport.idle?.() ?? Promise.resolve(), () => !disposed);
+  const mediaWork = createMediaResidencyGate(document, render, () => viewport.idle?.() ?? Promise.resolve(), () => !disposed, undefined, compactLayout);
   const mediaViewer = createMediaViewer(document, ports.rasterResources,ports.imageDimensions, mediaWork.acquire);
   let retirement: Promise<void> | undefined;
   const sidebar = make('aside'); sidebar.setAttribute('aria-label', '作業パネル');
@@ -619,7 +619,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     }
   }
   const detail = createCaptionDetailControls(document, event => {
-    if (event.kind === 'flush') { if (autosave) void flushCaption(); return; }
+    if (event.kind === 'flush') { autosave?.finishInput(); return; }
     if (event.kind === 'retry') { void runRetry(); return; }
     if (event.kind === 'draft' && autosave) {
       const blocked = captionInputBlock();
@@ -793,7 +793,8 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     const frame=observationFrame;observationFrame=null;observationEpoch++;
     if(frame!==null&&typeof globalThis.cancelAnimationFrame==='function')globalThis.cancelAnimationFrame(frame);
   }
-  function viewportChanged(){
+  function viewportChanged(camera?: 'moving' | 'stopped'){
+    if (camera && !disposed) autosave?.cameraActivity(camera);
     if(!mounted||disposed||rendering||observationFrame!==null)return;
     if(typeof globalThis.requestAnimationFrame!=='function'){render();return;}
     const epoch=observationEpoch;

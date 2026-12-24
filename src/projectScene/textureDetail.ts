@@ -54,6 +54,7 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
   const lifetime = new AbortController();
   let revision = 0, previous = '', timer: ReturnType<typeof setTimeout> | undefined;
   let ready = false, closed = false, finishing = false, pending: Promise<void> | undefined;
+  let decoding = false;
 
   async function install(root: THREE.Object3D, textures: Set<THREE.Texture>, image: Blob,
     bitmap: ImageBitmap, active: () => boolean) {
@@ -201,6 +202,7 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
   async function refresh(models: THREE.Object3D, camera: THREE.Camera, version: number) {
     const current = () => !closed && revision === version;
     const {levels, plans} = await demand(models, camera, current);
+    if (!current()) return;
     const layouts = new Map<Resident,NonNullable<ReturnType<typeof layoutPages>>>();
     for (const [item,plan] of plans) {
       const pages = item.pages!;
@@ -249,6 +251,7 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
         const valid = () => live() && !signal.aborted;
         if (!valid()) return;
         const lease = resources.reserve({ cpuBytes: rasterBytes(item.width, item.height), gpuBytes: 0 }, 'モデルの細部');
+        decoding = true;
         try {
           const bitmap = await createImageBitmap(item.image, {
             premultiplyAlpha: item.image.type === 'image/jpeg' ? 'default' : 'none', colorSpaceConversion: 'none',
@@ -280,14 +283,20 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
             }
             adopt(gpu);
           } finally { bitmap.close(); }
-        } finally { lease.release(); }
+        } finally { decoding = false; lease.release(); }
       }, () => {}, lifetime.signal);
     }
   }
 
-  function frame(models: THREE.Object3D, camera: THREE.Camera, structure: string) {
+  function frame(models: THREE.Object3D, camera: THREE.Camera, structure: string, navigating: boolean) {
     if (closed) return;
     if (!entries.size) { delete canvas.dataset.textureDetail; return; }
+    // During navigation continue painting the last valid textures. The end
+    // event invalidates the frame and requests detail for the final view once.
+    if (navigating) {
+      if (previous) pause(false);
+      return;
+    }
     const key = [structure, ...models.children.flatMap(asset => asset.matrixWorld.elements),
       gl.drawingBufferWidth, gl.drawingBufferHeight, ...camera.projectionMatrix.elements,
       ...camera.matrixWorldInverse.elements].join('/');
@@ -310,6 +319,25 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
       if (!closed && ready) redraw();
     });
   }
+  // Never discard the last fully installed overview for a superseded detail
+  // request. The owner waits for native work to drain before decoding a photo.
+  function pause(trim: boolean) {
+    if (trim) {
+      for (const item of entries.values()) {
+        if (!item.pages?.area) continue;
+        item.pages.retire();
+        item.pages.demand.fill(item.coarse);
+      }
+    }
+    if (trim || pending || canvas.dataset.textureDetail === 'pending') {
+      clearTimeout(timer);
+      revision++;
+      previous = '';
+      ready = finishing = false;
+      canvas.dataset.textureDetail = 'pending';
+    }
+    return pending;
+  }
   function dispose() {
     closed = true;
     clearTimeout(timer);
@@ -319,6 +347,5 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
     for (const texture of entries.keys()) texture.dispose();
     return pending ?? Promise.resolve();
   }
-  return { install, frame, dispose,
-    get settled() { return !closed && !pending && !ready && !finishing && canvas.dataset.textureDetail !== 'pending'; } };
+  return { install, frame, dispose, pause, get decoding() { return decoding; } };
 }

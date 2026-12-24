@@ -77,13 +77,22 @@ export interface OriginalInspectionBudget { readonly maxNodes: number; readonly 
 
 /** Optional owned inspection; never expose partial operations through a caller callback. */
 export async function inspectOriginalSource(doc: PhysicalDoc, proof: MetadataProof, limits: MetadataLimits, budget: OriginalInspectionBudget) {
-  if (![budget.maxNodes, budget.maxWork].every(n => Number.isSafeInteger(n) && n > 0)) fail('original-budget');
-  const detail = inspectPhysicalDetail(doc, proof, limits, budget);
-  const candidates = await createProjectCandidateInspector(limits)(detail.input);
-  if (candidates.kind !== 'project-candidate-inspection' || candidates.issues.some(i => i.kind === 'invalid')) return fail('original-candidates');
-  const workUsed = detail.workUsed + candidates.workUsed;
-  if (workUsed > budget.maxWork) fail('original-work-budget');
-  return Object.freeze({ input: detail.input, candidates, scalars: detail.scalars, nodesUsed: detail.nodesUsed, workUsed });
+  return prepareSourceAndOriginals(doc, proof, limits, budget).inspect();
+}
+
+/** One traversal collects both the structural proof and all physical writes.
+ * No result is carried to another load, even for an identical document. */
+export function prepareSourceAndOriginals(doc: PhysicalDoc, proof: MetadataProof, limits: MetadataLimits, budget: OriginalInspectionBudget) {
+  const { maxNodes, maxWork } = budget;
+  if (![maxNodes, maxWork].every(n => Number.isSafeInteger(n) && n > 0)) fail('original-budget');
+  const detail = inspectPhysicalDetail(doc, proof, limits, { maxNodes, maxWork });
+  return { detail, async inspect() {
+    const candidates = await createProjectCandidateInspector(limits)(detail.input);
+    if (candidates.kind !== 'project-candidate-inspection' || candidates.issues.some(i => i.kind === 'invalid')) return fail('original-candidates');
+    const workUsed = detail.workUsed + candidates.workUsed;
+    if (workUsed > maxWork) fail('original-work-budget');
+    return Object.freeze({ input: detail.input, candidates, scalars: detail.scalars, nodesUsed: detail.nodesUsed, workUsed });
+  } };
 }
 
 /** All raw structure before projection. No traversal of a materialized winner to recover paths. */
@@ -129,6 +138,17 @@ function inspectPhysicalDetail(doc: PhysicalDoc, inputProof: MetadataProof, limi
   const occupied = new Set<string>(), ancestors = new Map<string, Set<string>>();
   const changes: AtomicChange[] = [], scalars = new Map<string, { objectId: string; key: string }>();
   const checkedKeys = new Set<string>();
+  // Small repeated fields are canonical, deeply frozen values. Still count
+  // each occurrence against the work and original-node budgets below.
+  const scalarValues = new Map<string, JsonValue>();
+  const readScalar = (raw: unknown) => {
+    if (typeof raw !== 'string' || raw.length > 128) return decodeScalar(raw, limits);
+    const prior = scalarValues.get(raw);
+    if (prior !== undefined) return prior;
+    const value = decodeScalar(raw, limits);
+    if (scalarValues.size < 256) scalarValues.set(raw, value);
+    return value;
+  };
   let work = 0, operations = 0, schema: JsonObject | undefined, identity: JsonValue | undefined, profileMarker: JsonValue | undefined;
   const portableChanges = new Set<string>();
   const scenePlacementChanges = new Set<string>();
@@ -191,7 +211,7 @@ function inspectPhysicalDetail(doc: PhysicalDoc, inputProof: MetadataProof, limi
         if (hash === rootHash && (!root || !headerKeys.includes(op.key) || op.action !== 'set')) fail('populated-bootstrap');
         const value = op.action === 'del' ? { kind: 'absent' as const } : (() => {
           if (op.datatype !== undefined) fail('scalar-datatype');
-          return { kind: 'value' as const, value: decodeScalar(op.value, limits) };
+          return { kind: 'value' as const, value: readScalar(op.value) };
         })();
         if (path.length === 2 && path[0] === 'mediaResourcesById' && value.kind === 'value' && value.value &&
           typeof value.value === 'object' && !Array.isArray(value.value)) {

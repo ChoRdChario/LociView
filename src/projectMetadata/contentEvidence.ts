@@ -2,7 +2,7 @@ import { checkContentFacts, type ContentRequest, type ProjectContentVerifier } f
 import { cloneCanonicalValue, type JsonObject } from '../domain/values';
 import type { ProjectWorkspaceFS } from '../platform/fs';
 import { checkLimits, fail, type MetadataLimits } from './format';
-import { assertTextPreparation, json, jsonDigest, metadataPath, readReceipt, readReceiptSnapshot, withMetadataRead, writeReceipt, type MetadataReadPorts } from './persistence';
+import { assertTextPreparation, backupDisplayRead, json, jsonDigest, metadataPath, readReceipt, readReceiptSnapshot, withMetadataRead, writeReceipt, type MetadataReadPorts } from './persistence';
 
 export interface VerifiedInventoryPort {
   /** Exact full BlobRefs/profile closures; must read durable inventory and presence, not body bytes. */
@@ -35,9 +35,27 @@ function measure<T>(timing: ContentEvidenceTiming | undefined, stage: string, ac
   catch (error) { finished(); throw error; }
 }
 
+// §31. Only validated display facts travel to the next provider read. Keep
+// copies private, bounded and independent of both the caller and the files.
+type DisplayFact = { path: string; facts: JsonObject };
+const backupFacts = new WeakMap<object, { entries: Map<string, DisplayFact>; remaining: number }>();
+function rememberDisplayFact(scope: object, key: string, value: DisplayFact) {
+  let cache = backupFacts.get(scope);
+  if (!cache) {
+    cache = { entries: new Map(), remaining: 1_048_576 };
+    backupFacts.set(scope, cache);
+  }
+  if (cache.entries.size >= 256 || cache.entries.has(key) || key.length > cache.remaining) return;
+  const cost = key.length + value.path.length + json(value.facts).length;
+  if (cost > cache.remaining) return;
+  cache.entries.set(key, structuredClone(value));
+  cache.remaining -= cost;
+}
+
 /** Only reads saved receipts and inspects Origin presence. Holds no executor or writer. */
 class ReadonlyEvidence {
   private readonly textFacts?: Map<string, JsonObject>;
+  private evidenceNames?: Promise<Set<string>>;
   constructor(private readonly limits: MetadataLimits, private readonly scope: ProjectContentVerifier['scope'],
     private readonly inventory: VerifiedInventoryPort, private readonly timing?: ContentEvidenceTiming,
     private readonly preparation?: MetadataReadPorts, private readonly singleReceipt = false) {
@@ -47,10 +65,10 @@ class ReadonlyEvidence {
     if (this.preparation) assertTextPreparation(this.preparation);
     const key = this.textFacts ? json(captured.key) : '';
     const previous = this.textFacts?.get(key);
-    if (previous) return { key, facts: previous };
-    const { receipt } = await measure(this.timing, 'receipt-read', () => readCapturedEvidence(fs, this.limits, captured, this.singleReceipt || !!this.textFacts));
+    if (previous) return { key, facts: previous, path: undefined };
+    const { receipt, path } = await measure(this.timing, 'receipt-read', () => readCapturedEvidence(fs, this.limits, captured, this.singleReceipt || !!this.textFacts));
     if (this.preparation) assertTextPreparation(this.preparation);
-    return receipt && { key, facts: receipt.facts };
+    return receipt && { key, facts: receipt.facts, path };
   }
 
   private accept(request: ContentRequest, found: { key: string; facts: JsonObject }) {
@@ -69,13 +87,24 @@ class ReadonlyEvidence {
   async verify(fs: ProjectWorkspaceFS, captured: CapturedEvidence, live = () => {}) {
     live();
     const { request } = captured;
-    const found = await this.lookup(fs, captured);
+    const read = this.singleReceipt ? backupDisplayRead(fs) : undefined;
+    const key = read ? json(captured.key) : '';
+    const saved = read && !read.capture ? backupFacts.get(read.scope)?.entries.get(key) : undefined;
+    if (saved) {
+      // The scoped reader also compares this listing on exit. Only same-name
+      // changes to the local receipt may wait until the next independent read.
+      this.evidenceNames ??= fs.list(metadataPath(fs, 'evidence/')).then(paths => new Set(paths));
+      if (!(await this.evidenceNames).has(saved.path)) fail('content-evidence');
+    }
+    const found = saved ? { key, path: saved.path, facts: structuredClone(saved.facts) } : await this.lookup(fs, captured);
     live();
     const presence = await measure(this.timing, 'original-presence', () => this.inventory.inspect(request));
     if (this.preparation) assertTextPreparation(this.preparation);
     live();
     if (found && presence === 'verified-present') {
-      return { request, scope: this.scope, outcome: 'verified', facts: this.accept(request, found) };
+      const facts = this.accept(request, found);
+      if (read?.capture && found.path) rememberDisplayFact(read.scope, key, { path: found.path, facts });
+      return { request, scope: this.scope, outcome: 'verified', facts };
     }
     return { request, scope: this.scope, outcome: presence === 'missing' ? 'missing' : 'failed' };
   }

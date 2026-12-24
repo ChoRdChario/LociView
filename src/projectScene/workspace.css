@@ -128,8 +128,10 @@
 .lv-operation-status[data-busy="true"]::before, .lv-project-viewport-status[data-busy="true"]::before, .lv-mode-switching::before, .lv-save-state > [data-file-busy="true"]::before {
   content: ""; display: inline-block; width: 1em; height: 1em; box-sizing: border-box;
   margin-right: .5em; vertical-align: -.125em; border: 2px solid var(--lv-rule);
-  border-top-color: var(--lv-action); border-radius: 50%; animation: lv-operation-spin .9s linear infinite;
+  border-top-color: var(--lv-action); border-radius: 50%; animation: lv-operation-spin .9s steps(8, end) infinite;
 }
+/* Hidden announcements do not need a second animated indicator. */
+.lv-project-shell > .lv-operation-status[data-compact="true"]::before { content: none; }
 @keyframes lv-operation-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
   .lv-operation-status[data-busy="true"]::before, .lv-project-viewport-status[data-busy="true"]::before, .lv-mode-switching::before, .lv-save-state > [data-file-busy="true"]::before { animation: none; }

@@ -443,6 +443,24 @@ describe('complete original scalar inspection for package summaries', () => {
     expect(reopened.originalChanges()).toEqual(parts);
   });
 
+  it('06e §24 checks the same original writes and budgets in one fresh physical traversal', async () => {
+    const { source } = create();
+    const original = ProjectMetadataSource.reopen(changed(source, draft => {
+      draft.captionsById[id('cap')].title = new A.ImmutableString('"before"');
+      draft.captionsById[id('cap')].title = new A.ImmutableString('"after"');
+    }), source.proof, limits);
+    const bytes = original.encodeFullSource(), expected = await original.inspectOriginal(originalBudget);
+    const prepare = (maxNodes: number, maxWork: number) =>
+      ProjectMetadataSource.prepareFullInspection(bytes, source.proof, limits, { maxNodes, maxWork });
+    expect(() => prepare(expected.nodesUsed - 1, expected.workUsed)).toThrow(/budget/);
+    await expect(prepare(expected.nodesUsed, expected.workUsed - 1).inspect()).rejects.toThrow(/budget/);
+    const prepared = prepare(expected.nodesUsed, expected.workUsed);
+    bytes.fill(0);
+    expect(prepared.source.originalChanges()).toEqual(original.originalChanges());
+    expect(await prepared.inspect()).toEqual(expected);
+    expect(() => prepare(expected.nodesUsed, expected.workUsed)).toThrow();
+  });
+
   it('bounds cumulative original-node/work inspection and refuses unclassifiable history only in the generator', async () => {
     const { source } = create(), baseline = await source.inspectOriginal(originalBudget);
     await expect(source.inspectOriginal({ maxNodes: baseline.nodesUsed, maxWork: baseline.workUsed })).resolves.toMatchObject({ nodesUsed: baseline.nodesUsed });

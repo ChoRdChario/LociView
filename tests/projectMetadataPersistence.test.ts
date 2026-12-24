@@ -724,6 +724,143 @@ describe('local generation capabilities (ports only, not backup restore/selectio
     } finally { await scope.dispose(); }
   });
 
+  it('uses the checked journal listing for one read and refuses changes before returning it', async () => {
+    const f = local(), selected = vi.fn(async (): Promise<string[] | undefined> => undefined);
+    const scope = await openWorkspaceGeneration(f.fs, { generationId: nextId, allowCreate: false, auditReadOperations: true,
+      assertSelected: selected, assertSelectedWritable: selected },
+      async () => ({ factory: f.original.storage, dispose: async () => {} }));
+    const prefix = `${scope.fs.projectRoot}/v2/metadata/journal/`, path = prefix + nextId + '/staging.json';
+    const listing = vi.spyOn(f.fs, 'list');
+    const read = () => withMetadataRead(scope.fs, scope.factory, ({ fs }) => fs.list(prefix));
+    try {
+      selected.mockResolvedValue([path]);
+      await expect(read()).resolves.toEqual([path]);
+      expect(listing).not.toHaveBeenCalled();
+      selected.mockResolvedValueOnce([path]).mockResolvedValueOnce([]);
+      await expect(read()).rejects.toThrow('generation-list-changed');
+      selected.mockResolvedValueOnce([path]).mockResolvedValueOnce(undefined);
+      await expect(read()).rejects.toThrow('generation-list-changed');
+      selected.mockResolvedValue(undefined);
+      await expect(read()).resolves.toEqual([]);
+      expect(listing).toHaveBeenCalledWith(prefix);
+    } finally { listing.mockRestore(); await scope.dispose(); }
+  });
+
+  it('reuses only covered package folders during a selected read and checks each used range on exit', async () => {
+    const f = local(), selected = vi.fn(async (): Promise<string[] | undefined> => undefined);
+    let ordinary = true;
+    const scope = await openWorkspaceGeneration(f.fs, { generationId: nextId, allowCreate: false, auditReadOperations: true,
+      assertSelected: selected, assertSelectedWritable: selected,
+      backupPhase: { kind: 'manual', enabled: () => ordinary, audit: async () => {} } },
+      async () => ({ factory: f.original.storage, dispose: async () => {} }));
+    const root = `${scope.fs.projectRoot}/v2/packages/`;
+    const used = ['receive/', 'bases/', 'scene-append/'].map(part => root + part);
+    const names = used.map(prefix => prefix + 'file');
+    const list = vi.spyOn(f.fs, 'list');
+    const read = () => withMetadataRead(scope.fs, scope.factory, async ({ fs }) => {
+      for (const [i, path] of used.entries()) {
+        const entries = await fs.list(path);
+        expect(entries).toEqual([names[i]]);
+        entries.pop();
+        expect(await fs.list(path)).toEqual([names[i]]);
+      }
+    });
+    try {
+      selected.mockResolvedValueOnce(names).mockResolvedValueOnce([...names].reverse());
+      await read();
+      expect(list).not.toHaveBeenCalled();
+      for (const after of [[...names, used[1] + 'new'], names.slice(1), [...names, names[2]!], undefined]) {
+        selected.mockResolvedValueOnce(names).mockResolvedValueOnce(after);
+        await expect(read()).rejects.toThrow('generation-list-changed');
+      }
+      selected.mockResolvedValue(names);
+      const direct = [root, root + 'backup-output/', root + 'output/', root + 'receive'];
+      await withMetadataRead(scope.fs, scope.factory, async ({ fs }) => {
+        for (const path of direct) await fs.list(path);
+      });
+      expect(list.mock.calls.map(([path]) => path)).toEqual(direct);
+      ordinary = false;
+      await withMetadataRead(scope.fs, scope.factory, async ({ fs }) => {
+        for (const path of used) await fs.list(path);
+      });
+      expect(list.mock.calls.map(([path]) => path)).toEqual([...direct, ...used]);
+    } finally { list.mockRestore(); await scope.dispose(); }
+  });
+
+  it('06e §26 closes every private preparation on a fresh selection and never gives it writes', async () => {
+    const f = local(), selected = vi.fn(async () => [] as string[]);
+    let ordinary = true;
+    const scope = await openWorkspaceGeneration(f.fs, { generationId: nextId, allowCreate: false, auditReadOperations: true,
+      assertSelected: selected, assertSelectedWritable: selected, backupPhase: { kind: 'manual', enabled: () => ordinary, audit: async () => {} } },
+      async () => ({ factory: f.original.storage, dispose: async () => {} }));
+    const prefix = `${scope.fs.projectRoot}/v2/packages/bases/`;
+    let old!: object, expired!: ProjectWorkspaceFS;
+    const read = (lease: object) => withMetadataRead(scope.fs, scope.factory, async ({ fs }) => {
+      expired = fs;
+      await expect(fs.writeBytes(prefix + 'x', new Uint8Array())).rejects.toThrow();
+      const [first, second] = await Promise.all([fs.list(prefix), fs.list(prefix)]);
+      first.push(prefix + 'not-on-disk');
+      return second;
+    }, { manualPreparation: lease });
+    try {
+      await underWriteLease(scope.fs, async lease => {
+        old = lease;
+        selected.mockClear();
+        const list = vi.spyOn(f.fs, 'list');
+        try {
+          expect(await read(lease)).toEqual([]);
+          expect(list).toHaveBeenCalledTimes(1);
+        } finally { list.mockRestore(); }
+        expect(selected).toHaveBeenCalledTimes(1);
+        await expect(expired.list(prefix)).rejects.toThrow('generation-read-expired');
+        selected.mockResolvedValueOnce([prefix + 'added']);
+        await expect(read(lease)).rejects.toThrow('generation-list-changed');
+        selected.mockRejectedValueOnce(Error('retired'));
+        await expect(read(lease)).rejects.toThrow('retired');
+        selected.mockImplementationOnce(async () => { ordinary = false; return []; });
+        await expect(read(lease)).rejects.toThrow('backup-phase-lease');
+        ordinary = true;
+      });
+      await expect(read(old)).rejects.toThrow('backup-phase-lease');
+      await underWriteLease(scope.fs, async () => {
+        await expect(read(old)).rejects.toThrow('backup-phase-lease');
+        selected.mockClear();
+        await withMetadataRead(scope.fs, undefined, ({ fs }) => fs.list(prefix));
+        expect(selected).toHaveBeenCalledTimes(2);
+      });
+    } finally { await scope.dispose(); }
+  });
+
+  it('06e §26 uses one fresh boundary between restricted writers and stops at a failed reservation', async () => {
+    const f = local(), selected = async () => {};
+    let refuse = 4;
+    const audit = vi.fn(async (slots: number) => { if (slots === refuse) throw Error('reservation'); });
+    const scope = await openWorkspaceGeneration(f.fs, { generationId: nextId, allowCreate: false, auditReadOperations: true,
+      assertSelected: selected, assertSelectedWritable: selected, backupPhase: { kind: 'manual', enabled: () => true, audit } },
+      async () => ({ factory: f.original.storage, dispose: async () => {} }));
+    const root = `${scope.fs.projectRoot}/v2/packages/`, prefix = root + 'backup-output/' + nextId + '/';
+    const input = vi.fn(async (files: ProjectWorkspaceFS) => { await writeReceipt(files, prefix + 'prepared.json', { v: 1 }, limits); });
+    const index = vi.fn(async (files: ProjectWorkspaceFS) => {
+      await expect(input.mock.calls.at(-1)![0].readStream(prefix + 'prepared.json')).rejects.toThrow('backup-phase-expired');
+      await writeReceipt(files, root + 'backup-output-index/' + nextId + '.json', { v: 2 }, limits);
+    });
+    const start = vi.fn(async (files: ProjectWorkspaceFS) => writeReceipt(files, prefix + 'start.json', { v: 3 }, limits));
+    const commit = () => underWriteLease(scope.fs, lease =>
+      withBackupPhase(scope.fs, lease, { kind: 'inputs', jobId: nextId, entries: 1 }, input, { index, start }));
+    try {
+      await expect(commit()).rejects.toThrow('reservation');
+      expect(index).not.toHaveBeenCalled();
+      refuse = 3;
+      await expect(commit()).rejects.toThrow('reservation');
+      expect(index).toHaveBeenCalledOnce();
+      expect(start).not.toHaveBeenCalled();
+      refuse = -1; audit.mockClear();
+      await commit();
+      expect(audit.mock.calls).toEqual([[5, 'inputs'], [4, 'inputs'], [3, 'receipt'], [2, 'receipt']]);
+      expect(start).toHaveBeenCalledOnce();
+    } finally { await scope.dispose(); }
+  });
+
   it('bounds backup writes to one lease, one input set and one audited stream irrespective of chunks', async () => {
     const f = local(), audit = vi.fn(async (_entries: number) => {}), selected = vi.fn(async () => {});
     let ordinary = true;

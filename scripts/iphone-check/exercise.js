@@ -5,7 +5,14 @@ const button = text => shown('button').find(el => !el.disabled && (el.getAttribu
 const pins = () => shown('.lv-project-stage button[data-caption-id]').filter(el => !el.disabled);
 const active = id => pins().find(pin => pin.dataset.captionId === id && pin.getAttribute('aria-pressed') === 'true');
 const stageCanvas = () => shown('canvas[aria-label="3Dモデルの表示"]')[0];
-const ready = (canvas = stageCanvas()) => canvas?.getAttribute('aria-busy') === 'false' && canvas.dataset.textureDetail !== 'pending';
+const interactive = (canvas = stageCanvas()) => canvas?.getAttribute('aria-busy') === 'false';
+const ready = (canvas = stageCanvas()) => interactive(canvas) && canvas.dataset.textureDetail !== 'pending';
+function noteReturn(note, offset) {
+  const state = stageCanvas()?.dataset.recordView;
+  if (!state) return;
+  const code = ['kept', 'overview', 'budget', 'busy'].indexOf(state);
+  note(offset + (code < 0 ? 4 : code));
+}
 const modelFailed = () => app.querySelector('.lv-validation-content > button:not([hidden])')?.textContent === 'モデルを再読み込み';
 const body = () => shown('.lv-caption-detail textarea').find(el => !el.disabled && !el.readOnly);
 const saveState = () => app.querySelector('.lv-caption-detail [data-save-state]')?.dataset.saveState;
@@ -67,7 +74,11 @@ async function waitForPins(selected, note) {
     if (failure && failure !== 'render') throw Error(failure);
     if (modelFailed()) throw Error('model');
     // Loss and failure also clear aria-busy. Require the actual pin.
-    if (prepared && (selected ? active(selected) : pins().length)) { note(4); note(5); return true; }
+    if (!failure && interactive(canvas) && (selected ? active(selected) : pins().length)) {
+      note(7);
+      if (selected) noteReturn(note, 8);
+      if (prepared) { note(4); note(5); return true; }
+    }
     if (failure) waiting = failure;
     else if (!canvas) waiting = 'stageHidden';
     else if (!prepared) waiting = 'stageBusy';
@@ -191,6 +202,13 @@ async function edit(id, expected, note) {
   note(3);
 }
 
+function cameraInteractive() {
+  const failure = stageFailure();
+  if (failure) throw Error(failure);
+  if (modelFailed()) throw Error('model');
+  return interactive();
+}
+
 async function turnCamera(note) {
   const axis = await until(() => shown('.lv-project-camera button[data-axis]')
     .find(el => !el.disabled && el.dataset.sign === '1' && el.getAttribute('aria-pressed') === 'false'));
@@ -199,7 +217,11 @@ async function turnCamera(note) {
   note(2);
   axis.click();
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  await until(() => ready() && axis.getAttribute('aria-pressed') === 'true' && geometry() !== before);
+  await until(() => {
+    if (!cameraInteractive() || axis.getAttribute('aria-pressed') !== 'true' || geometry() === before) return false;
+    note(5);
+    return ready();
+  });
   note(3);
 }
 
@@ -269,7 +291,8 @@ export async function exercise({ step, file, resume, entry, report, mark, verify
   if (project() !== run) throw Error('record');
   await step('camera', async () => {
     stage(mark);
-    await until(ready, 120000);
+    await until(() => cameraInteractive() && active(pin), 120000);
+    noteReturn(mark, 6);
     await turnCamera(mark);
   });
   return { run, pin };

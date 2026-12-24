@@ -34,7 +34,7 @@ interface Durable { transactionId: string; exactChangeSetDigest: string }
 export interface Publication extends Durable { heads: string[] }
 export interface JournalEntry { start: JournalStart; prepared: PreparedJournal | null; durable: Durable | null; publication: Publication | null; closedLocal?: ClosedLocalReceipt }
 export type PublishedJournalEntry = JournalEntry & { prepared: PreparedJournal; publication: Publication };
-const tagTransactionFiles = ['staging.json', 'blobsVerified.json', 'metadataDurable.json', 'published.json', 'changes/00000000.amchange'];
+const editTransactionFiles = ['staging.json', 'blobsVerified.json', 'metadataDurable.json', 'published.json', 'changes/00000000.amchange'];
 export type JournalCommandBase = Pick<JournalStart, 'transactionId' | 'repositoryId' | 'proof' | 'requiredCapabilities'>;
 export interface JournalObservation {
   readonly entries: readonly JournalEntry[];
@@ -114,12 +114,12 @@ export class TransactionJournal {
     private readonly firstRestoreLease?: object) {}
   path(tx: string, name: string) { return metadataPath(this.fs, `journal/${technicalId(tx)}/${name}`); }
   /** Confirmed tags are supplied only by the live Session that wrote and verified them. */
-  async entries(confirmedTags?: ReadonlyMap<string, PublishedJournalEntry>): Promise<JournalEntry[]> {
+  async entries(confirmedEdits?: ReadonlyMap<string, PublishedJournalEntry>): Promise<JournalEntry[]> {
     const limits = checkLimits(this.limits);
-    return withMetadataRead(this.fs, undefined, ({ fs }) => new TransactionJournal(fs, limits).entriesDirect(confirmedTags), 'journal.entries');
+    return withMetadataRead(this.fs, undefined, ({ fs }) => new TransactionJournal(fs, limits).entriesDirect(confirmedEdits), 'journal.entries');
   }
 
-  private async entriesDirect(confirmedTags?: ReadonlyMap<string, PublishedJournalEntry>): Promise<JournalEntry[]> {
+  private async entriesDirect(confirmedEdits?: ReadonlyMap<string, PublishedJournalEntry>): Promise<JournalEntry[]> {
     const prefix = metadataPath(this.fs, 'journal/'), paths = await this.fs.list(prefix);
     const filesByTransaction = new Map<string, string[]>();
     for (const path of paths) {
@@ -131,13 +131,13 @@ export class TransactionJournal {
       else filesByTransaction.set(id, [path]);
     }
     if (filesByTransaction.size > this.limits.maxChanges) fail('journal-count');
-    for (const id of confirmedTags?.keys() ?? []) if (!filesByTransaction.has(id)) fail('journal-tag-files-changed');
+    for (const id of confirmedEdits?.keys() ?? []) if (!filesByTransaction.has(id)) fail('journal-tag-files-changed');
     const entries: JournalEntry[] = [];
     for (const [id, files] of filesByTransaction) {
-      const known = confirmedTags?.get(id);
+      const known = confirmedEdits?.get(id);
       if (known) {
-        if (files.length !== tagTransactionFiles.length ||
-          tagTransactionFiles.some(name => !files.includes(this.path(id, name)))) fail('journal-tag-files-changed');
+        if (files.length !== editTransactionFiles.length ||
+          editTransactionFiles.some(name => !files.includes(this.path(id, name)))) fail('journal-tag-files-changed');
         entries.push(known);
         continue;
       }
@@ -205,7 +205,7 @@ export class TransactionJournal {
     validateStart(start, this.limits);
     if (await readReceipt(this.fs, this.path(start.transactionId, 'closedLocal.json'), this.limits)) fail('closed-local-terminal');
     if (start.purpose === 'appendScene') await this.validateSceneAppend(start, null);
-    await writeReceipt(this.fs, this.path(start.transactionId, 'staging.json'), start, this.limits);
+    await writeReceipt(this.fs, this.path(start.transactionId, 'staging.json'), start, this.limits, this.firstRestoreLease);
   }
   /** Only the caller's fresh whole-repository proof can authorize this terminal. */
   async closeLocal(start: JournalStart, baseChangeSet: ClosedLocalReceipt['baseChangeSet'], unpreparedParts: readonly UnpreparedLocalPart[] = []): Promise<ClosedLocalReceipt> {
@@ -257,7 +257,7 @@ export class TransactionJournal {
       else if (acknowledged.remote) await this.readRemoteSource(acknowledged);
       return acknowledged; // Never refill a missing acknowledged original, even through direct staging.
     }
-    await writeReceipt(this.fs, this.path(start.transactionId, 'staging.json'), start, this.limits);
+    await writeReceipt(this.fs, this.path(start.transactionId, 'staging.json'), start, this.limits, this.firstRestoreLease);
     const lease = start.purpose === 'restoreBackup' ? this.firstRestoreLease : undefined;
     if (remote) {
       const originals = remoteEvidenceBytes(remote);
@@ -288,7 +288,7 @@ export class TransactionJournal {
     if (!lease) await this.validateParts(prepared);
     if (start.purpose === 'importWorkspace') await this.validateImport(prepared);
     if (start.purpose === 'restoreBackup') await this.validateRestore(prepared);
-    await writeReceipt(this.fs, this.path(start.transactionId, 'blobsVerified.json'), prepared, this.limits);
+    await writeReceipt(this.fs, this.path(start.transactionId, 'blobsVerified.json'), prepared, this.limits, lease);
     return prepared;
   }
 
@@ -393,8 +393,11 @@ export class TransactionJournal {
       if (!bytes || bytes.length !== ref.byteLength || await digest(bytes) !== ref.sha256) return fail('remote-source-digest');
       return bytes;
     };
-    const manifest = readManifestControl(await read('source-manifest.json', p.remote.source.manifest),
-      await read('source-manifest.sha256', p.remote.source.checksum)).manifest;
+    return this.physicalInventory(await read('source-manifest.json', p.remote.source.manifest),
+      await read('source-manifest.sha256', p.remote.source.checksum));
+  }
+  private physicalInventory(bytes: Uint8Array, checksum: Uint8Array) {
+    const manifest = readManifestControl(bytes, checksum).manifest;
     return { blobs: manifest.blobs, requiredCapabilities: readRequiredCapabilities(manifest.requiredCapabilities) };
   }
   async receivedBlobs(p: PreparedJournal) { return (await this.receivedInfo(p)).blobs; }
@@ -404,6 +407,19 @@ export class TransactionJournal {
 
   /** Recovery re-derives completeness from the retained full source and exact durable base. */
   async validateRemote(p: PreparedJournal, base: ProjectMetadataSource): Promise<ProjectMetadataSource> {
+    return (await this.inspectRemote(p, base)).final;
+  }
+
+  /** Only the bytes from the validated incoming package can witness received
+   * bodies. A contribution's reconstructed target also includes base bodies. */
+  async readBackupMerge(p: PreparedJournal, base: ProjectMetadataSource) {
+    const { parts, input } = await this.inspectRemote(p, base);
+    if (!isPackageRemote(input.proof)) return { parts, blobs: [], requiredCapabilities: [] };
+    if (!input.manifestBytes || !input.checksumBytes) return fail('remote-source-digest');
+    return { parts, ...this.physicalInventory(input.manifestBytes, input.checksumBytes) };
+  }
+
+  private async inspectRemote(p: PreparedJournal, base: ProjectMetadataSource) {
     const parts = await this.validateParts(p);
     if (p.start.purpose !== 'remotePackageMerge' || !p.remote || isBackupRestore(p.remote) || json(base.heads) !== json(p.start.baseHeads)) fail('remote-base-heads');
     const input = await this.readRemoteInput(p), target = await validateJournalRemote(input, p.start.proof, this.limits);
@@ -412,7 +428,7 @@ export class TransactionJournal {
     const expected = planRemoteChanges(base, target, this.limits);
     if (parts.length !== expected.parts.length || parts.some((b, i) => !equalBytes(b, expected.parts[i]!)) ||
       json(expected.final.heads) !== json(p.remote!.expectedFinalHeads)) fail('remote-complete-set');
-    return expected.final;
+    return { parts, input, final: expected.final };
   }
 
   /** Initial import proves the entire original history without fabricating a receiver base. */
@@ -439,8 +455,18 @@ export class TransactionJournal {
     return { source, parts, bodyRefs: description.bodyRefs, mediaRecords: description.mediaRecords,
       blobs: description.blobs, requiredCapabilities: description.requiredCapabilities };
   }
-  private async restoreOriginals(p: PreparedJournal) {
+  private async readRestorePieces(p: PreparedJournal) {
     const input = await this.readRestoreInput(p), parts = await this.validateParts(p);
+    return { input, parts };
+  }
+
+  private async restoreOriginals(p: PreparedJournal) {
+    const lease = p.start.purpose === 'restoreBackup' && this.firstRestoreLease;
+    if (lease) p = cloneCanonicalValue(p, this.limits) as unknown as PreparedJournal;
+    // Close the read operation before interpreting the backup or publishing anything.
+    const { input, parts } = lease
+      ? await withFirstRestoreInput(this.fs, lease, files => new TransactionJournal(files, this.limits).readRestorePieces(p))
+      : await this.readRestorePieces(p);
     const result = await validateBackupRestore(input, p.start.proof, this.limits), { source } = result, expected = initialWorkspaceChanges(source, this.limits);
     if (parts.length !== expected.length || parts.some((b, i) => !equalBytes(b, expected[i]!)) ||
       json(source.heads) !== json(input.proof.expectedFinalHeads)) fail('restore-complete-set');
@@ -454,16 +480,18 @@ export class TransactionJournal {
       journal: await ref(p), publication: await ref(publication), exchangeBases: p.remote.source.exchangeBases };
   }
   /** Historical authority comes from this published initialization, never from fabricated local receipts. */
-  async readRestoredBases(entries?: readonly JournalEntry[]) {
+  async readRestoredBases(entries?: readonly JournalEntry[], retainCheckedParts = false) {
     const limits = checkLimits(this.limits), owned = entries === undefined ? undefined : structuredClone(entries);
-    return withMetadataRead(this.fs, undefined, ({ fs }) => new TransactionJournal(fs, limits).readRestoredBasesDirect(owned), 'journal.readRestoredBases');
+    return withMetadataRead(this.fs, undefined, ({ fs }) => new TransactionJournal(fs, limits).readRestoredBasesDirect(owned, retainCheckedParts), 'journal.readRestoredBases');
   }
 
-  private async readRestoredBasesDirect(entries?: readonly JournalEntry[]) {
+  private async readRestoredBasesDirect(entries: readonly JournalEntry[] | undefined, retainCheckedParts: boolean) {
     const root = await this.checkRestoredBinding(entries ?? await this.entries());
     if (!root) return null;
-    const { parts: _checked, ...originals } = await this.restoreOriginals(root.entry.prepared!);
-    return { ...root, ...originals };
+    const { parts, ...originals } = await this.restoreOriginals(root.entry.prepared!);
+    // validateParts checked the hash and dependencies at each ordinal, then
+    // restoreOriginals matched this exact sequence to the complete backup.
+    return { ...root, ...originals, ...(retainCheckedParts ? { checkedParts: parts } : {}) };
   }
 
   /** Check the root's small binding independently of the original backup contents. */
@@ -486,10 +514,10 @@ export class TransactionJournal {
       const path = metadataPath(this.fs, 'restored-bases.json'), binding = await this.restoredBinding(p, receipt);
       if (await readReceipt(this.fs, this.path(p.start.transactionId, 'published.json'), this.limits)) {
         if (json(await readReceipt(this.fs, path, this.limits)) !== json(binding)) fail('restore-base-binding');
-      } else await writeReceipt(this.fs, path, binding, this.limits);
+      } else await writeReceipt(this.fs, path, binding, this.limits, this.firstRestoreLease);
     }
     await writeReceipt(this.fs, this.path(p.start.transactionId, 'metadataDurable.json'),
-      { transactionId: receipt.transactionId, exactChangeSetDigest: receipt.exactChangeSetDigest }, this.limits);
-    await writeReceipt(this.fs, this.path(p.start.transactionId, 'published.json'), receipt, this.limits);
+      { transactionId: receipt.transactionId, exactChangeSetDigest: receipt.exactChangeSetDigest }, this.limits, this.firstRestoreLease);
+    await writeReceipt(this.fs, this.path(p.start.transactionId, 'published.json'), receipt, this.limits, this.firstRestoreLease);
   }
 }

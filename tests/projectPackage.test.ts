@@ -132,9 +132,9 @@ async function unpackFixture(file: Blob) {
   return entries;
 }
 
-async function blockScanFixture() {
+async function blockScanFixture(length = 2 * 1_048_576 + 65_539) {
   const h = await workspaceFixture(), entries = await unpackFixture(h.file), old = entries.at(-1)!;
-  const body = Uint8Array.from({ length: 2 * 1_048_576 + 65_539 }, (_, i) => (i * 37 + 11) % 251);
+  const body = Uint8Array.from({ length }, (_, i) => (i * 37 + 11) % 251);
   const digest = packageByteHash(body), path = `blobs/sha256/${digest}`;
   const manifest = JSON.parse(new TextDecoder().decode(entries[0]!.bytes));
   manifest.blobs = manifest.blobs.map((e: Entry) => e.path === old.path ? { path, byteLength: body.length, sha256: digest } : e)
@@ -1132,13 +1132,18 @@ describe('complete backup originals and ZIP (not durable checkpoint or restore)'
     let activeOpens = 0, peakOpens = 0;
     const streamedDone = new Set<string>();
     const doneAtOpen = new Map<string, number>();
+    // Hold the fourth open until the first entry has streamed. No sleep or
+    // timing threshold distinguishes ordered consumption from a batch barrier.
+    let releaseFourth!: () => void;
+    const firstStreamed = new Promise<void>(resolve => { releaseFourth = resolve; });
     const groupStore: Pick<OriginBlobStore, 'openReadOnly'> = {
       openReadOnly: async ref => {
         const digestHex = String(ref.digest);
         doneAtOpen.set(digestHex, streamedDone.size);
         activeOpens++; peakOpens = Math.max(peakOpens, activeOpens);
         try {
-          await new Promise(resolve => setTimeout(resolve, 10));
+          if (indexOfSha.get(digestHex) === 3) await firstStreamed;
+          else await Promise.resolve();
           const bytes = bytesBySha.get(digestHex)!;
           return {
             size: bytes.length,
@@ -1148,6 +1153,7 @@ describe('complete backup originals and ZIP (not durable checkpoint or restore)'
                 pull(c) {
                   if (!sent) { sent = true; c.enqueue(bytes); return; }
                   streamedDone.add(digestHex);
+                  if (indexOfSha.get(digestHex) === 0) releaseFourth();
                   c.close();
                 },
               }, { highWaterMark: 0 });
@@ -1321,6 +1327,11 @@ describe('complete backup originals and ZIP (not durable checkpoint or restore)'
     expect(activeOpens).toBe(0);
     expect(dispatched).toBeLessThanOrEqual(4);
 
+    const one = makeControls([extraBlobs[0]!.entry]), simultaneous = new AbortController();
+    await expect(writeCausalArchive(one.capture, one, originals, {
+      async openReadOnly() { simultaneous.abort(); throw Error('single-open-failed'); },
+    }, new WritableStream(), { ...opts, signal: simultaneous.signal })).rejects.toThrow('single-open-failed');
+
     // 3f. Case F: 0-blob backup emits no archive-body-open and passes PackageArchive.inspect.
     const zero = makeControls([]);
     const zeroStages: string[] = [];
@@ -1435,6 +1446,42 @@ describe('connected Workspace ZIP generation and integrity (not admission or ext
     } finally { empty.releaseLock(); }
   });
 
+  it('06e §31 keeps the archive digest bound to the original input and never completes on a cancelled EOF', async () => {
+    const bytes = new Uint8Array(65_537).fill(9), sha256 = packageByteHash(bytes);
+    const entry = { path: 'blobs/sha256/' + sha256, sha256, byteLength: bytes.length };
+    for (const cancel of [true, false]) {
+      let waiting!: () => void, sent = false;
+      const blocked = new Promise<void>(resolve => { waiting = resolve; });
+      const input = new ReadableStream<Uint8Array>({ pull(c) {
+        if (!sent) { sent = true; c.enqueue(bytes); }
+        else if (cancel) waiting();
+        else c.close();
+      } }, { highWaterMark: 0 });
+      const complete = vi.fn(), expected = { ...entry };
+      const reader = workspaceInputChunks(input, new AbortController().signal, () => {}, true,
+        { entry: expected, complete }).getReader();
+      try {
+        expected.sha256 = '0'.repeat(64);
+        const first = (await reader.read()).value!;
+        expect(first.buffer.byteLength).toBe(65_536);
+        first.fill(0);
+        expect((await reader.read()).value).toEqual(new Uint8Array([9]));
+        const eof = reader.read();
+        if (cancel) { await blocked; await reader.cancel(); }
+        expect((await eof).done).toBe(true);
+        expect(complete).toHaveBeenCalledTimes(cancel ? 0 : 1);
+      } finally { reader.releaseLock(); }
+    }
+  });
+
+  it.each([65_537, 1_048_576])('06e §31 verifies a whole %d byte body against the manifest even with a valid replacement CRC', async length => {
+    const { file, path } = await blockScanFixture(length);
+    expect((await PackageArchive.inspect(file)).sha256).toBe(packageByteHash(new Uint8Array(await file.arrayBuffer())));
+    const entries = await unpackFixture(file);
+    const bytes = entries.find(row => row.path === path)!.bytes;
+    bytes[length - 1] = bytes[length - 1]! ^ 1;
+    await expect(PackageArchive.inspect(fixedZip(entries))).rejects.toThrow(/entry/);
+  });
   it('scans bounded native blocks with exact hashes and keeps buffered entry reads at64KiB', async () => {
     const f = await blockScanFixture(), expected = packageByteHash(new Uint8Array(await f.file.arrayBuffer())), reads: number[] = [];
     const original = Blob.prototype.arrayBuffer, spy = vi.spyOn(Blob.prototype, 'arrayBuffer').mockImplementation(function(this: Blob) {
@@ -1444,7 +1491,10 @@ describe('connected Workspace ZIP generation and integrity (not admission or ext
       const archive = await PackageArchive.inspect(f.file);
       expect(archive.sha256).toBe(expected); expect(reads.filter(n => n === 1_048_576)).toHaveLength(2);
       expect(Math.max(...reads)).toBe(1_048_576); reads.length = 0;
-      expect(await archive.entryBytes(f.path, L.sourceBytes)).toEqual(f.body); expect(Math.max(...reads)).toBe(65_536);
+      const body = await archive.entryBytes(f.path, L.sourceBytes);
+      expect(body).toBeInstanceOf(Uint8Array);
+      expect(Buffer.compare(body, f.body)).toBe(0);
+      expect(Math.max(...reads)).toBe(65_536);
       const crc = new ZipCrc32(); for (let at = 0; at < f.body.length; at += 31_337) crc.update(f.body.subarray(at, at + 31_337));
       expect(crc.digest()).toBe(fixtureCrc(f.body));
     } finally { spy.mockRestore(); }
@@ -1654,6 +1704,17 @@ describe('connected Workspace ZIP generation and integrity (not admission or ext
     const layout = layoutFor(largeEntries, largeFile.size);
     const { result: largeArchive, reads: largeReads } = await trackReads(largeFile, () => PackageArchive.inspect(largeFile));
     expect(largeArchive.sha256).toBe(expectedLargeSha);
+    // The digest is started during the payload scan. A malformed trailing
+    // descriptor still wins, and a digest error on a valid ZIP is fatal.
+    const fault = vi.spyOn(globalThis.crypto.subtle, 'digest').mockRejectedValue(Error('digest failed'));
+    try {
+      const broken = new Uint8Array(await largeFile.arrayBuffer());
+      const blob = layout.ranges.find(x => x.path === `blobs/sha256/${largeSha}`)!;
+      broken[blob.descStart] = 0;
+      await expect(PackageArchive.inspect(new Blob([broken]))).rejects.toThrow('zip-descriptor');
+      expect(fault).toHaveBeenCalledOnce();
+      await expect(PackageArchive.inspect(largeFile)).rejects.toThrow('digest failed');
+    } finally { fault.mockRestore(); }
     for (const r of largeReads) {
       if (overlaps(r.start, r.end, layout.centralStart, layout.fileSize)) expect(r.size).toBeLessThanOrEqual(65_536);
       for (const e of layout.ranges) {

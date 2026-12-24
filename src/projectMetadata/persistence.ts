@@ -26,9 +26,17 @@ export async function digestOwned(bytes: Uint8Array<ArrayBuffer> | ArrayBuffer):
 export const jsonDigest = (v: unknown) => digest(new TextEncoder().encode(json(v)));
 export const metadataPath = (fs: ProjectWorkspaceFS, suffix: string) => `${fs.projectRoot ? `${fs.projectRoot}/` : ''}v2/metadata/${suffix}`;
 
-// Only private, operation-owned read ports can consume metadata in one opening.
-// No file or verification result is kept across calls.
+// Private operation ports may consume one file per check, including a new open on readback.
+// No open file is kept across calls.
 const inspectionPorts = new WeakSet<ProjectWorkspaceFS>();
+const inspectionOwners = new WeakMap<ProjectWorkspaceFS, ProjectWorkspaceFS>();
+
+/** Use only a scoped reader issued for this exact workspace. Its own methods
+ * enforce expiry when the enclosing operation ends. */
+export function backupInspectionFS(owner: ProjectWorkspaceFS, reader: ProjectWorkspaceFS) {
+  if (inspectionOwners.get(reader) !== owner) return fail('backup-inspection-owner');
+  return reader;
+}
 
 /** Local receipts, not arbitrary package parsing. Bound before parsing; never log contents. */
 export async function readReceipt<T>(fs: ProjectWorkspaceFS, path: string, limits: MetadataLimits): Promise<T | null> {
@@ -95,21 +103,29 @@ export function decodeReceipt<T>(bytes: Uint8Array, limits: MetadataLimits): T {
 }
 
 /** Write-once, compare/read back. A torn file is repair state, not implicit overwrite permission. */
-export async function writeReceipt(fs: ProjectWorkspaceFS, path: string, value: unknown, limits: MetadataLimits): Promise<void> {
+export async function writeReceipt(fs: ProjectWorkspaceFS, path: string, value: unknown, limits: MetadataLimits,
+  firstRestoreLease?: object): Promise<void> {
   const checked = cloneCanonicalValue(value, limits), text = json(checked);
   if (new TextEncoder().encode(text).length > limits.maxTotalBytes) fail('receipt-budget');
-  const previous = await readReceipt(fs, path, limits);
+  // A receipt write always stays outside the two independent inspections.
+  const inspect = () => firstRestoreLease
+    ? withFirstRestoreInput(fs, firstRestoreLease, files => readReceipt(files, path, limits))
+    : readReceipt(fs, path, limits);
+  const previous = await inspect();
   if (previous !== null) { if (json(previous) !== text) fail('receipt-exists'); return; }
   fs.mutationAuthority.assertWorkspaceWriteAuthorized();
   await fs.writeText(path, text, {assertOwned:()=>fs.mutationAuthority.assertWorkspaceWriteAuthorized()});
   fs.mutationAuthority.assertWorkspaceWriteAuthorized();
-  if (json(await readReceipt(fs, path, limits)) !== text) fail('receipt-readback');
+  if (json(await inspect()) !== text) fail('receipt-readback');
 }
 
 // Serialize all service instances sharing the same project lease, not just one UI instance.
 const queues = new WeakMap<ProjectMutationAuthority, Promise<unknown>>();
-const writeFences = new WeakMap<ProjectWorkspaceFS, () => Promise<void>>();
-const activeLeases = new WeakMap<ProjectWorkspaceFS, object>();
+type ManualSelection = () => Promise<readonly string[]>;
+type WriteFence = (openingManualBackup: boolean) => Promise<void | ManualSelection>;
+const writeFences = new WeakMap<ProjectWorkspaceFS, WriteFence>();
+const activeLeases = new WeakMap<ProjectWorkspaceFS, { token: object; selection: ManualSelection | undefined;
+  display?: { binding: string; scope: object; names?: string[] } }>();
 export interface MetadataReadPorts { readonly fs: ProjectWorkspaceFS; readonly factory?: MetadataStorageFactory }
 export type TextCommitPhase = 'journal' | 'repository' | 'publication' | 'readback';
 export interface TextCommitPorts extends MetadataReadPorts {
@@ -133,31 +149,33 @@ export function assertTextPreparation(ports: MetadataReadPorts) {
 }
 type TextPreparation = <T>(action: (ports: MetadataReadPorts & Pick<TextCommitPorts, 'assertCanAcknowledge'>) => Promise<T>, assertLease: () => void) => Promise<T>;
 type BoundTextCommit = <T>(transaction: string, documentKey: string, action: (ports: TextCommitPorts) => Promise<T>, assertLease: () => void) => Promise<T>;
-const textCommits = new WeakMap<ProjectWorkspaceFS, { factory: MetadataStorageFactory; enabled(): boolean; prepare: TextPreparation; run: BoundTextCommit }>();
+const textCommits = new WeakMap<ProjectWorkspaceFS, { factory: MetadataStorageFactory; namedGeneration: boolean; enabled(): boolean; prepare: TextPreparation; run: BoundTextCommit }>();
 const liveTextDocuments = new WeakMap<ProjectWorkspaceFS, { factory: MetadataStorageFactory; key: string }>();
 export function assertTextDocumentWriter(fs: ProjectWorkspaceFS, factory: MetadataStorageFactory, key: string) {
   const owner = liveTextDocuments.get(fs);
   if (!owner || owner.factory !== factory || owner.key !== key) return fail('text-commit-document');
 }
 export function registerTextCommit(fs: ProjectWorkspaceFS, factory: MetadataStorageFactory,
-  enabled: () => boolean, prepare: TextPreparation, run: BoundTextCommit): void {
+  namedGeneration: boolean, enabled: () => boolean, prepare: TextPreparation, run: BoundTextCommit): void {
   if (textCommits.has(fs)) fail('text-commit-binding');
-  textCommits.set(fs, { factory, enabled, prepare, run });
+  textCommits.set(fs, { factory, namedGeneration, enabled, prepare, run });
 }
 export function selectedTextCommit(fs: ProjectWorkspaceFS, factory: MetadataStorageFactory, lease: object) {
   const entry = textCommits.get(fs);
   if (entry && entry.factory !== factory) return fail('generation-storage-binding');
   if (!entry?.enabled()) return;
-  if (!lease || activeLeases.get(fs) !== lease) return fail('text-commit-lease');
+  if (!lease || activeLeases.get(fs)?.token !== lease) return fail('text-commit-lease');
   const assertLease = () => {
-    if (activeLeases.get(fs) !== lease) fail('text-commit-lease');
+    if (activeLeases.get(fs)?.token !== lease) fail('text-commit-lease');
   };
   const write: TextCommitOperation = (transaction, key, action) => entry.run(transaction, key, async ports => {
+    if (entry.namedGeneration && ports.fs !== fs) inspectionPorts.add(ports.fs);
     liveTextDocuments.set(ports.fs, { factory: ports.factory, key });
     try { return await action(ports); } finally { liveTextDocuments.delete(ports.fs); }
   }, assertLease);
   const prepare = <T>(action: (ports: MetadataReadPorts) => Promise<T>) => entry.prepare(async ports => {
     const reader = Object.freeze({ fs: ports.fs, factory: ports.factory });
+    if (entry.namedGeneration && ports.fs !== fs) inspectionPorts.add(ports.fs);
     preparationOwners.set(reader, { fs, assertLive: ports.assertCanAcknowledge });
     try { return await action(reader); } finally { preparationOwners.delete(reader); }
   }, assertLease);
@@ -169,9 +187,11 @@ export type BackupPhase =
   | { kind: 'originals'; jobId: string; entries: number; evidence: readonly string[] }
   | { kind: 'changes'; jobId: string; entries: number }
   | { kind: 'inputs'; jobId: string; entries: number }
+  | { kind: 'receipt'; jobId: string; record: 'index' | 'start' | { step: string } }
   | { kind: 'archive'; jobId: string; sinkId: string };
 type BackupAction<T> = (fs: ProjectWorkspaceFS, live?: () => Promise<void>) => Promise<T>;
-type PhaseRunner = <T>(phase: BackupPhase, assertLease: () => void, action: BackupAction<T>) => Promise<T>;
+type InputReceipts = { index: BackupAction<void>; start: BackupAction<void> };
+type PhaseRunner = <T>(phase: BackupPhase, assertLease: () => void, action: BackupAction<T>, receipts?: InputReceipts) => Promise<T>;
 type BackupOwner = { kind: 'first' | 'manual'; enabled(): boolean };
 const backupPhases = new WeakMap<ProjectWorkspaceFS, { owner: BackupOwner; run: PhaseRunner }>();
 export function registerBackupPhases(fs: ProjectWorkspaceFS, owner: BackupOwner, run: PhaseRunner) {
@@ -180,20 +200,79 @@ export function registerBackupPhases(fs: ProjectWorkspaceFS, owner: BackupOwner,
 }
 export function hasBackupLease(fs: ProjectWorkspaceFS, kind: BackupOwner['kind'], lease?: object) {
   const owner = backupPhases.get(fs)?.owner;
-  return !!lease && activeLeases.get(fs) === lease && owner?.kind === kind && owner.enabled();
+  return !!lease && activeLeases.get(fs)?.token === lease && owner?.kind === kind && owner.enabled();
+}
+/** Only an issued read inside the live, selected workspace can consume the file
+ * whose size was just charged. Other readers retain their independent opens. */
+export function isSelectedBackupRead(reader: ProjectWorkspaceFS, lease?: object): boolean {
+  const owner = inspectionOwners.get(reader);
+  return !!owner && hasBackupLease(owner, 'manual', lease);
+}
+// §31. Only the two provider reads of one new backup can share a scope.
+// The reader, binding and lease come from the live selection, never from the ZIP.
+const displayReads = new WeakMap<ProjectWorkspaceFS, { scope: object; capture: boolean }>();
+export function backupDisplayRead(reader: ProjectWorkspaceFS) { return displayReads.get(reader); }
+export async function withBackupDisplayRead<T>(reader: ProjectWorkspaceFS, lease: object, binding: string,
+  capture: boolean, action: () => Promise<T>): Promise<T> {
+  const owner = inspectionOwners.get(reader);
+  const active = owner && activeLeases.get(owner);
+  if (!active?.selection || !isSelectedBackupRead(reader, lease)) return action();
+  const scope = capture ? {} : active.display?.binding === binding ? active.display.scope : undefined;
+  delete active.display;
+  if (!scope) return action();
+  displayReads.set(reader, { scope, capture });
+  try {
+    const result = await action();
+    if (capture) active.display = { binding, scope };
+    return result;
+  } finally { displayReads.delete(reader); }
+}
+// §32. Reuse the closing selection inventory, never a File or its contents.
+// Only the current job's input and index may appear between preflight and generation.
+export async function confirmBackupInventory(fs: ProjectWorkspaceFS, lease: object, added: readonly string[]) {
+  const active = activeLeases.get(fs);
+  const names = active?.display?.names;
+  if (!active?.selection || !names) return false;
+  if (!hasBackupLease(fs, 'manual', lease)) return fail('backup-phase-lease');
+  const expected = new Set([...names, ...added]);
+  if (expected.size !== names.length + added.length) return fail('output-exists');
+  let checked = false;
+  await withMetadataRead(fs, undefined, async () => undefined, { manualPreparation: lease, verifyNames(current) {
+    if (current.length !== expected.size || current.some(path => !expected.delete(path))) fail('output-stale');
+    checked = true;
+  } });
+  if (!checked) return fail('backup-phase-lease');
+  return true;
+}
+export function readBackupBytes(fs: ProjectWorkspaceFS, path: string, file: WorkspaceReadableFile, lease?: object) {
+  return isSelectedBackupRead(fs, lease) ? readInspectedBytes(fs, path, file) : fs.readBytes(path);
 }
 export function withBackupPhase<T>(fs: ProjectWorkspaceFS, lease: object | undefined, phase: BackupPhase,
-  action: BackupAction<T>): Promise<T> {
+  action: BackupAction<T>, receipts?: InputReceipts): Promise<T> {
+  if (receipts && phase.kind !== 'inputs') return Promise.reject(Error('backup-phase-binding'));
   const run = backupPhases.get(fs)?.run;
-  if (!lease || !run) return action(fs);
+  if (!lease || !run) {
+    if (!receipts) return action(fs);
+    return action(fs).then(async result => {
+      await receipts.index(fs);
+      await receipts.start(fs);
+      return result;
+    });
+  }
   const assertLease = () => {
-    if (activeLeases.get(fs) !== lease) fail('backup-phase-lease');
+    if (activeLeases.get(fs)?.token !== lease) fail('backup-phase-lease');
   };
   assertLease();
-  return run({ ...phase }, assertLease, action);
+  const manualReceipt = phase.kind === 'inputs' || phase.kind === 'receipt';
+  const owned = <R>(write: BackupAction<R>): BackupAction<R> => (files, live) => {
+    if (manualReceipt && files !== fs) inspectionPorts.add(files);
+    return write(files, live);
+  };
+  return run({ ...phase }, assertLease, owned(action), receipts && { index: owned(receipts.index), start: owned(receipts.start) });
 }
 
-type ReadOperation = <T>(action: (ports: MetadataReadPorts) => Promise<T>) => Promise<T>;
+export type ManualRead = { assertLive(): void; selection: ManualSelection | undefined };
+type ReadOperation = <T>(action: (ports: MetadataReadPorts) => Promise<T>, manual?: ManualRead) => Promise<T>;
 export type StagingReadConsumer = 'journal.entries' | 'journal.validateParts' | 'journal.readRestoredBases' | 'repository.read' | 'content.readonlyInspection';
 type MetadataReadConsumer = StagingReadConsumer | 'localEditRecovery.inspect';
 const stagingConsumers: ReadonlySet<MetadataReadConsumer> = new Set(['journal.entries', 'journal.validateParts', 'journal.readRestoredBases', 'repository.read', 'content.readonlyInspection']);
@@ -209,17 +288,43 @@ export function registerStagingReadOperation(fs: ProjectWorkspaceFS, factory: Me
   readOperations.set(fs, { factory, run, staging: true });
 }
 export function withMetadataRead<T>(fs: ProjectWorkspaceFS, factory: MetadataStorageFactory | undefined,
-  action: (ports: MetadataReadPorts) => Promise<T>, consumer?: MetadataReadConsumer): Promise<T> {
+  action: (ports: MetadataReadPorts) => Promise<T>, consumer?: MetadataReadConsumer | { manualPreparation: object; verifyNames?(names: string[]): void } | { manualReadback: object }): Promise<T> {
   const operation = readOperations.get(fs);
+  const readback = typeof consumer === 'object' && 'manualReadback' in consumer;
+  const lease = typeof consumer === 'object' ? readback ? consumer.manualReadback : consumer.manualPreparation : undefined;
+  if (lease && (!operation || operation.staging || !hasBackupLease(fs, 'manual', lease)))
+    return Promise.reject(Error('backup-phase-lease'));
   if (operation?.staging && consumer === 'localEditRecovery.inspect') return Promise.reject(Error('local-recovery-staging'));
-  if (!operation || operation.staging && (!consumer || !stagingConsumers.has(consumer))) return action({ fs, factory });
+  if (!operation || operation.staging && (typeof consumer !== 'string' || !stagingConsumers.has(consumer))) return action({ fs, factory });
   if (factory && operation.factory !== factory) return Promise.reject(Error('generation-storage-binding'));
+  const active = lease ? activeLeases.get(fs) : undefined;
+  const select = active?.selection;
+  const selection = select && typeof consumer === 'object' && 'manualPreparation' in consumer ? async () => {
+    const files = await select();
+    const display = active.display;
+    if (display && (!display.names || consumer.verifyNames)) {
+      const metadata = metadataPath(fs, ''), packages = fs.projectRoot + '/v2/packages/';
+      const names = files.filter(path => path.startsWith(metadata) || path.startsWith(packages));
+      if (consumer.verifyNames) consumer.verifyNames(names);
+      else display.names = names;
+    }
+    return files;
+  } : select;
+  // A readback outside a single, fully admitted destination retains both full fences.
+  const manual = lease && (!readback || selection) ? { selection, assertLive() {
+    if (!hasBackupLease(fs, 'manual', lease)) fail('backup-phase-lease');
+    fs.mutationAuthority.assertEditable();
+    fs.mutationAuthority.assertWorkspaceWriteAuthorized();
+  } } : undefined;
   return operation.run(ports => {
-    if (ports.fs !== fs && consumer !== 'localEditRecovery.inspect') inspectionPorts.add(ports.fs);
+    if (ports.fs !== fs && consumer !== 'localEditRecovery.inspect') {
+      inspectionPorts.add(ports.fs);
+      if (!operation.staging) inspectionOwners.set(ports.fs, fs);
+    }
     return action(ports);
-  });
+  }, manual);
 }
-/** Read one stored restore input, within the first initialization lease only. */
+/** Inspect one stored restore input or receipt during the first initialization only. */
 export async function withFirstRestoreInput<T>(fs: ProjectWorkspaceFS, lease: object,
   read: (files: ProjectWorkspaceFS) => Promise<T>): Promise<T> {
   const operation = readOperations.get(fs);
@@ -242,22 +347,23 @@ export async function auditMetadataReadBoundary(fs: ProjectWorkspaceFS): Promise
   fs.mutationAuthority.assertEditable();
 }
 /** Internal scoped-capability hook; does not grant or replace the root lease. */
-export function registerWriteFence(fs: ProjectWorkspaceFS, fence: () => Promise<void>): void {
+export function registerWriteFence(fs: ProjectWorkspaceFS, fence: WriteFence): void {
   if (writeFences.has(fs)) fail('write-fence-already-bound');
   writeFences.set(fs, fence);
 }
-export async function underWriteLease<T>(fs: ProjectWorkspaceFS, action: (lease: object) => Promise<T>, afterVerification?: () => void): Promise<T> {
+export async function underWriteLease<T>(fs: ProjectWorkspaceFS, action: (lease: object) => Promise<T>, afterVerification?: () => void,
+  purpose?: 'manualBackup'): Promise<T> {
   const authority = fs.mutationAuthority;
   const prior = queues.get(authority) ?? Promise.resolve();
   const run = prior.catch(() => undefined).then(async () => {
     authority.assertEditable(); const finish = authority.beginWorkspaceWrite();
     const fence = writeFences.get(fs);
     try {
-      if (fence) await fence();
+      const selection = fence && await fence(purpose === 'manualBackup');
       const lease = {};
-      activeLeases.set(fs, lease);
+      activeLeases.set(fs, { token: lease, selection: selection || undefined });
       const result = await action(lease);
-      if (fence) await fence();
+      if (fence) await fence(false);
       authority.assertWorkspaceWriteAuthorized();
       afterVerification?.(); return result;
     }

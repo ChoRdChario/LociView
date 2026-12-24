@@ -9,13 +9,38 @@ function isNotFoundError(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'NotFoundError';
 }
 
-async function getDir(root: FileSystemDirectoryHandle, path: string, create: boolean): Promise<{ dir: FileSystemDirectoryHandle; name: string } | null> {
+// Avoid the separate native body and EOF callbacks for a bounded small file.
+// The snapshot is still read only on demand, with at most one read in flight.
+function smallFileStream(file: File): ReadableStream<Uint8Array> {
+  let cancelled = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (cancelled) return;
+      if (bytes.length !== file.size) throw new Error('opfs: short read');
+      controller.enqueue(bytes);
+      controller.close();
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+}
+
+type ReadWalk = Map<string, Promise<FileSystemDirectoryHandle>>;
+
+async function getDir(root: FileSystemDirectoryHandle, path: string, create: boolean, walk?: ReadWalk): Promise<{ dir: FileSystemDirectoryHandle; name: string } | null> {
   const parts = path.split('/').filter((p) => p.length > 0);
   if (parts.length === 0) return null;
-  let dir = root;
+  let dir = root, prefix = '';
   for (let i = 0; i < parts.length - 1; i++) {
     try {
-      dir = await dir.getDirectoryHandle(parts[i]!, { create });
+      const part = parts[i]!;
+      if (walk) prefix += '/' + part;
+      let next = walk?.get(prefix);
+      if (!next) {
+        next = dir.getDirectoryHandle(part, { create });
+        walk?.set(prefix, next);
+      }
+      dir = await next;
     } catch (error) {
       if (!create && isNotFoundError(error)) return null;
       throw error;
@@ -27,22 +52,20 @@ async function getDir(root: FileSystemDirectoryHandle, path: string, create: boo
 export class OpfsFS implements WorkspaceFS {
   private readParentOwner = {};
   private readParentUnsupported = false;
-  private startingRead?: { root: FileSystemDirectoryHandle; parent: string; lookup: ReturnType<typeof getDir> };
+  private startingRead?: ReadWalk;
   private readParentHint?: { root: FileSystemDirectoryHandle; path: string; dir: FileSystemDirectoryHandle };
   private constructor(private readonly root: FileSystemDirectoryHandle) {}
 
   private discardReadParent(): void { this.startingRead = this.readParentHint = undefined; this.readParentOwner = {}; }
 
-  // Admit siblings only until the native walk starts. Each reader opens its own leaf.
-  private locateParent(root: FileSystemDirectoryHandle, parent: string, path: string) {
-    const pending = this.startingRead;
-    if (pending?.root === root && pending.parent === parent) return pending.lookup;
-    const lookup: ReturnType<typeof getDir> = Promise.resolve().then(() => {
-      if (this.startingRead?.lookup === lookup) this.startingRead = undefined;
-      return getDir(root, path, false);
+  // Close admission before the first native call. Readers share only their common
+  // directory segments, never a file handle, File, or a later operation.
+  private locateParent(path: string) {
+    const walk = this.startingRead ??= new Map();
+    return Promise.resolve().then(() => {
+      if (this.startingRead === walk) this.startingRead = undefined;
+      return getDir(this.root, path, false, walk);
     });
-    this.startingRead = { root, parent, lookup };
-    return lookup;
   }
 
   private async readFileHandle(path: string): Promise<FileSystemFileHandle | null> {
@@ -67,7 +90,7 @@ export class OpfsFS implements WorkspaceFS {
       }
       this.discardReadParent();
     }
-    const loc = await this.locateParent(root, key, path);
+    const loc = await this.locateParent(path);
     if (!loc) return null;
     try {
       const file = await loc.dir.getFileHandle(parts[parts.length - 1]!, { create: false });
@@ -201,7 +224,8 @@ export class OpfsFS implements WorkspaceFS {
     return {
       size: file.size,
       blob: async () => file,
-      stream: () => file.stream() as ReadableStream<Uint8Array>,
+      stream: mode => mode === 'small-snapshot' && file.size > 0 && file.size <= 1_048_576
+        ? smallFileStream(file) : file.stream() as ReadableStream<Uint8Array>,
     };
   }
 

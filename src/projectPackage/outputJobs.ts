@@ -32,7 +32,7 @@ export async function withOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, lim
         };
         add('workspace', workspace); add('contribution', contribution); add('backup', backup); add('clean', clean); add('review', review);
         return action(rows);
-      }, packagePaths), packagePaths), packagePaths, manualLease), packagePaths), packagePaths);
+      }, packagePaths), packagePaths), packagePaths, manualLease), packagePaths), packagePaths, manualLease);
 }
 /** Display only: every loaded Backup has already checked its private original inventory. */
 export function withProtectedOutputJobDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, store: Pick<OriginBlobStore, 'inspect'>,
@@ -92,21 +92,38 @@ export async function validateOutputProtection(fs: ProjectWorkspaceFS, job: Outp
   job.assertOwner(fs);
   const proof = structuredClone(job.source.proof), ownedLimits = { ...limits };
   return withMetadataRead(fs, undefined, async ({ fs: readFs }) => {
-    const current = await readProtectionSnapshot(readFs, ownedLimits, proof), { bases } = current;
-    const frozen = validateFrozenBases(job, current);
-    const payloads = await bases.payloads(frozen.records);
-    const inventory = job instanceof CleanOutputJob || job instanceof ReviewOutputJob ? await cleanProtectedInventory(job.source, payloads, ownedLimits) :
-      protectedWorkspaceInventory((await job.source.inspectOriginal({ maxWork: L.inspectionWork, maxNodes: L.inspectionNodes })).candidates, payloads);
-    job.assertOwner(fs);
-    if (json(job.source.proof) !== json(proof)) return fail('output-protected-lineage');
+    const current = await readProtectionSnapshot(readFs, ownedLimits, proof);
+    const inventory = await protectionInventory(fs, job, ownedLimits, current);
     await validateFrozenProtection(job, store, inventory, inventory.blobs);
     return { bases: new WorkspaceBaseStore(fs, ownedLimits, proof), snapshot: current.snapshot, proof: current.proof };
   });
 }
+/** Rebuild protection from the current evidence. Callers still have to check each body. */
+async function protectionInventory(fs: ProjectWorkspaceFS, job: OutputJob,
+  ownedLimits: MetadataLimits, current: Pick<Awaited<ReturnType<WorkspaceBaseStore['checkpointProtection']>>, 'bases' | 'snapshot' | 'proof'>) {
+  const { bases, proof } = current;
+  const frozen = validateFrozenBases(job, current);
+  const payloads = await bases.payloads(frozen.records);
+  const inventory = job instanceof CleanOutputJob || job instanceof ReviewOutputJob ? await cleanProtectedInventory(job.source, payloads, ownedLimits) :
+    protectedWorkspaceInventory((await job.source.inspectOriginal({ maxWork: L.inspectionWork, maxNodes: L.inspectionNodes })).candidates, payloads);
+  job.assertOwner(fs);
+  if (json(job.source.proof) !== json(proof)) return fail('output-protected-lineage');
+  return inventory;
+}
+/** New checkpoint only. Require exact coverage before writing and again
+ * before handing off the independently verified archive. */
+export async function validateArchiveCoverage(fs: ProjectWorkspaceFS, job: BackupOutputJob, limits: MetadataLimits,
+  current: Awaited<ReturnType<WorkspaceBaseStore['checkpointProtection']>>) {
+  const inventory = await protectionInventory(fs, job, limits, current);
+  if (json(inventory) !== json(job.frozenInventory())) return fail('output-frozen-inventory');
+  const entries = job.manifest().blobs;
+  if (entries.length !== inventory.blobs.length ||
+    entries.some((entry, i) => bodyIdentity(entry) !== bodyIdentity(inventory.blobs[i]!))) fail('output-frozen-inventory');
+}
 async function readProtectionSnapshot(fs: ProjectWorkspaceFS, limits: MetadataLimits, proof: OutputJob['source']['proof']) {
   const bases = new WorkspaceBaseStore(fs, limits, proof), snapshot = await bases.snapshot(); return { bases, snapshot, proof };
 }
-function validateFrozenBases(job: OutputJob, { snapshot, proof }: Awaited<ReturnType<typeof readProtectionSnapshot>>) {
+function validateFrozenBases(job: OutputJob, { snapshot, proof }: Pick<Awaited<ReturnType<typeof readProtectionSnapshot>>, 'snapshot' | 'proof'>) {
   if (json(job.source.proof) !== json(proof)) return fail('output-protected-lineage');
   const frozen = job.frozenBases();
   for (const r of frozen.records) {

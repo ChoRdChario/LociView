@@ -61,15 +61,18 @@ export function cloneCanonicalValue(input: unknown, limits: ValueLimits): JsonVa
       limits.maxNodes > 5_000_000 || limits.maxDepth > 32) reject('limit', []);
   let nodes = 0;
   const ancestors = new Set<object>();
-  const text = (item: string, path: readonly (string | number)[]) => {
+  // Only an error needs an owned path. DomainValidationError snapshots it.
+  const path: (string | number)[] = [];
+  const text = (item: string) => {
+    if (item.length <= limits.maxStringScalars && !/[^\x00-\x7f]/.test(item)) return item;
     scalarLength(item, limits.maxStringScalars, path);
     if (item !== item.normalize('NFC')) reject('canonical', path);
     return item;
   };
-  const clone = (item: unknown, depth: number, path: readonly (string | number)[]): JsonValue => {
-    if (++nodes > limits.maxNodes || depth > limits.maxDepth) return reject('limit', path);
+  const clone = (item: unknown): JsonValue => {
+    if (++nodes > limits.maxNodes || path.length > limits.maxDepth) return reject('limit', path);
     if (item === null || typeof item === 'boolean') return item;
-    if (typeof item === 'string') return text(item, path);
+    if (typeof item === 'string') return text(item);
     if (typeof item === 'number') return Number.isFinite(item) ? (Object.is(item, -0) ? 0 : item) : reject('value', path);
     if (typeof item !== 'object' || ancestors.has(item)) return reject('type', path);
     const array = Array.isArray(item), proto = Object.getPrototypeOf(item);
@@ -78,10 +81,17 @@ export function cloneCanonicalValue(input: unknown, limits: ValueLimits): JsonVa
     const count = keys.length - (array ? 1 : 0);
     if (count > limits.maxNodes - nodes) return reject('limit', path);
     if (keys.some(key => typeof key !== 'string')) return reject('key', path);
-    const property = (key: string, childPath: readonly (string | number)[]) => {
+    const property = (key: string | number) => {
+      path.push(key);
+      if (typeof key === 'string') {
+        if (dangerousKeys.has(key) || singleLineControls.test(key)) return reject('key', path);
+        text(key);
+      }
       const descriptor = Object.getOwnPropertyDescriptor(item, key);
-      if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) return reject('type', childPath);
-      return clone(descriptor.value, depth + 1, childPath);
+      if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) return reject('type', path);
+      const value = clone(descriptor.value);
+      path.pop();
+      return value;
     };
     ancestors.add(item);
     try {
@@ -90,17 +100,13 @@ export function cloneCanonicalValue(input: unknown, limits: ValueLimits): JsonVa
         const length = Object.getOwnPropertyDescriptor(item, 'length')!.value as number;
         if (count !== length) return reject('type', path);
         const out: JsonValue[] = [];
-        for (let i = 0; i < length; i++) out.push(property(String(i), [...path, i]));
+        for (let i = 0; i < length; i++) out.push(property(i));
         return Object.freeze(out);
       }
       const out: Record<string, JsonValue> = Object.create(null);
-      for (const key of keys as string[]) {
-        if (dangerousKeys.has(key) || singleLineControls.test(key)) return reject('key', [...path, key]);
-        text(key, [...path, key]);
-        out[key] = property(key, [...path, key]);
-      }
+      for (const key of keys as string[]) out[key] = property(key);
       return Object.freeze(out);
     } finally { ancestors.delete(item); }
   };
-  return clone(input, 0, []);
+  return clone(input);
 }

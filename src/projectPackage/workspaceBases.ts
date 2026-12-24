@@ -2,11 +2,11 @@ import { checkRequiredCapabilities, PORTABLE_MEDIA_CAPABILITY, SCENE_PLACEMENT_C
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import type { ProjectWorkspaceFS } from '../platform/fs';
 import { fail, type MetadataLimits, type MetadataProof } from '../projectMetadata/format';
-import { digest, json, readReceipt, runBoundedWorkers, withMetadataRead, writeReceipt } from '../projectMetadata/persistence';
+import { digest, isSelectedBackupRead, json, readBackupBytes, readReceipt, readReceiptSnapshot, runBoundedWorkers, withMetadataRead, writeReceipt } from '../projectMetadata/persistence';
 import { checkRemoteHeads } from '../projectMetadata/remote';
 import { TransactionJournal, type JournalEntry } from '../projectMetadata/journal';
 import { ProjectMetadataSource } from '../projectMetadata/source';
-import { PACKAGE_LIMITS as L, type EvidenceRef } from './contract';
+import { PACKAGE_LIMITS as L, type Entry, type EvidenceRef } from './contract';
 import { packageByteHash, readManifestControl } from './manifest';
 import { packageSourceLimits } from './workspaceSource';
 import { planWorkspaceClosure } from './closure';
@@ -15,6 +15,8 @@ import { WorkspaceOutputJob } from './outputJob';
 import { readBackupBases, backupEvidenceRefs } from './backupEvidence';
 
 export interface ReceiverProof { identity: MetadataProof['identity']; metadataEnvelope: MetadataProof['envelope']; heads: readonly string[] }
+type CheckedBase = NonNullable<ReturnType<WorkspaceOutputJob['takeCheckedBase']>>;
+type ObservedOutput = { job: WorkspaceOutputJob; kinds: readonly string[] };
 type Start = { schema: 'lociview-package-job-start-1'; jobId: string; prepared: EvidenceRef } &
   ({ operation: 'receiveWorkspace'; receiver: ReceiverProof } |
    { operation: 'importWorkspace'; destination: Omit<ReceiverProof, 'heads'> });
@@ -71,7 +73,8 @@ export async function receiveJobIds(fs: ProjectWorkspaceFS, packagePaths?: reado
 
 /** Shared retained-base authority. Imported evidence checks stay unchanged. */
 export class WorkspaceBaseStore {
-  constructor(private readonly fs: ProjectWorkspaceFS, private readonly limits: MetadataLimits, private readonly proof: MetadataProof) {}
+  constructor(private readonly fs: ProjectWorkspaceFS, private readonly limits: MetadataLimits, private readonly proof: MetadataProof,
+    private readonly manualLease?: object) {}
   async read(): Promise<WorkspaceBaseRecord[]> {
     const limits = { ...this.limits }, proof = structuredClone(this.proof);
     return withMetadataRead(this.fs, undefined, ({ fs }) => new WorkspaceBaseStore(fs, limits, proof).readDirect());
@@ -93,10 +96,55 @@ export class WorkspaceBaseStore {
       return rows.map(record => ({ record, ...facts.get(record.workspacePackageId)! }));
     });
   }
-  private async readDirect(project?: (row: WorkspaceBaseRecord, source: ProjectMetadataSource, closure: ReturnType<typeof planWorkspaceClosure>) => Promise<void>): Promise<WorkspaceBaseRecord[]> {
+  /** The caller just validated this root inside the same read-only destination scope. */
+  async verifyInitialBases(restored: NonNullable<Awaited<ReturnType<TransactionJournal['readRestoredBases']>>>) {
+    if (json(restored.entry.start.proof) !== json(this.proof)) return fail('receive-base-lineage');
+    await this.readDirect(undefined, undefined, restored);
+  }
+  async freshCheckpointProtection() {
+    const journal = new TransactionJournal(this.fs, this.limits);
+    const entries = await journal.entries();
+    return this.checkpointProtection(entries, await journal.readRestoredBases(entries));
+  }
+  /** The table and its payload lookup share this read's verified journal and local references.
+   * Locally required evidence still has to be present on disk. */
+  async checkpointProtection(entries: readonly JournalEntry[], restored: Awaited<ReturnType<TransactionJournal['readRestoredBases']>>,
+    captureEvidence = false, outputs?: readonly ObservedOutput[]) {
+    if (restored && json(restored.entry.start.proof) !== json(this.proof)) return fail('receive-base-lineage');
+    const local = isSelectedBackupRead(this.fs, this.manualLease) ? new Set<string>() : undefined;
+    const captured = captureEvidence ? new Map<string, Uint8Array>() : undefined;
+    if (outputs && !local) return fail('backup-phase-lease');
+    const manifests = local && !captured ? new Map<string, readonly Entry[]>() : undefined;
+    const snapshot = foldBases(await this.readDirect(undefined, captured, restored, { entries, local, outputs, manifests }));
+    const payloads = (records: readonly WorkspaceBaseRecord[]) => this.payloadsDirect(records, restored, local, manifests);
+    const input = captured && this.checkpointInput(snapshot, captured);
+    return { snapshot, proof: this.proof, bases: { payloads }, input };
+  }
+  private async *localRecords(prefix: string, checked?: Map<string, CheckedBase>) {
+    let controlBytes = 0;
+    const paths = await this.fs.list(prefix);
+    if (paths.length > L.entryCount) fail('receive-base-budget');
+    for (const path of paths) {
+      const prior = checked?.get(path);
+      const file = prior ? null : await this.fs.readStream(path);
+      const size = prior?.size ?? file?.size;
+      if (size === undefined || size > L.controlBytes || (controlBytes += size) > L.controlsBytes) return fail('receive-base-budget');
+      const record = prior?.record ?? (isSelectedBackupRead(this.fs, this.manualLease)
+        ? await readReceiptSnapshot<WorkspaceBaseRecord>(file, this.limits)
+        : await readReceipt<WorkspaceBaseRecord>(this.fs, path, this.limits));
+      if (!record) return fail('receive-base-record');
+      checked?.delete(path);
+      yield { path, record, controlBytes };
+    }
+    if (checked?.size) fail('output-base-missing');
+  }
+  private async readDirect(project?: (row: WorkspaceBaseRecord, source: ProjectMetadataSource, closure: ReturnType<typeof planWorkspaceClosure>) => Promise<void>,
+    capture?: Map<string, Uint8Array>, verifiedRoot?: Awaited<ReturnType<TransactionJournal['readRestoredBases']>>,
+    checkpoint?: { entries: readonly JournalEntry[]; local: Set<string> | undefined; outputs?: readonly ObservedOutput[];
+      manifests?: Map<string, readonly Entry[]> }): Promise<WorkspaceBaseRecord[]> {
     const journal = new TransactionJournal(this.fs, this.limits);
     let entries: Promise<readonly JournalEntry[]> | undefined;
-    const readEntries = () => entries ??= journal.entries();
+    const readEntries = () => entries ??= checkpoint ? Promise.resolve(checkpoint.entries) : journal.entries();
     let receiveIds: Promise<string[]> | undefined;
     const receiveControls = new Map<string, Promise<{ start: Start | null; prepared: Prepared | null }>>();
     const receiveSteps = new Map<string, Promise<{ path: string; step: Step | null }[]>>();
@@ -119,18 +167,28 @@ export class WorkspaceBaseStore {
         })(); receiveSteps.set(id, value); } return value;
       },
     };
-    const outputs: { job: WorkspaceOutputJob; kinds: readonly string[] }[] = [];
-    await WorkspaceOutputJob.withDiscovery(this.fs, this.limits, async scope => {
+    const outputs: ObservedOutput[] = [];
+    if (checkpoint?.outputs) {
+      for (const row of checkpoint.outputs) { row.job.assertOwner(this.fs); outputs.push(row); }
+    } else await WorkspaceOutputJob.withDiscovery(this.fs, this.limits, async scope => {
       for (const id of scope.ids) { const observed = await scope.read(id);
         if (observed.state === 'started') outputs.push({ job: observed.job, kinds: observed.kinds }); }
-    });
-    const prefix = `${workspacePackageRoot(this.fs)}bases/`, paths = await this.fs.list(prefix), rows: WorkspaceBaseRecord[] = [];
+    }, undefined, this.manualLease);
+    const prefix = `${workspacePackageRoot(this.fs)}bases/`, rows: WorkspaceBaseRecord[] = [];
+    let prepared: CheckedBase['prepared'];
+    const checked = new Map<string, CheckedBase>(), verified = new Map<string, () => Uint8Array>();
+    if (checkpoint?.local) for (const { job } of outputs) {
+      const base = job.takeCheckedBase(this.fs, this.manualLease);
+      if (!base) continue;
+      if (base.prepared) prepared = base.prepared;
+      checked.set(base.path, base);
+      verified.set(base.record.evidence.manifest.sha256, base.manifest);
+      verified.set(base.record.evidence.metadata.sha256, base.metadata);
+    }
     let controlBytes = 0;
-    if (paths.length > L.entryCount) fail('receive-base-budget');
-    for (const path of paths) {
-      const file = await this.fs.readStream(path); if (!file || file.size > L.controlBytes || (controlBytes += file.size) > L.controlsBytes) return fail('receive-base-budget');
-      const r = await readReceipt<WorkspaceBaseRecord>(this.fs, path, this.limits);
-      if (!r || Object.keys(r).sort().join(',') !== 'completions,declaredHeads,evidence,identity,metadataEnvelope,workspaceManifestSha256,workspacePackageId' ||
+    for await (const { path, record: r, controlBytes: charged } of this.localRecords(prefix, checked)) {
+      controlBytes = charged;
+      if (Object.keys(r).sort().join(',') !== 'completions,declaredHeads,evidence,identity,metadataEnvelope,workspaceManifestSha256,workspacePackageId' ||
         typeof r.workspacePackageId !== 'string' || !/^pkg_[0-9a-f]{32}$/.test(r.workspacePackageId) ||
         path !== `${prefix}${r.workspacePackageId}/${reference(r).sha256}.json` ||
         json(r.identity) !== json(this.proof.identity) || json(r.metadataEnvelope) !== json(this.proof.envelope) ||
@@ -139,15 +197,25 @@ export class WorkspaceBaseStore {
       checkRemoteHeads(r.declaredHeads); if (r.completions[0]!.observation === 'imported') checkRemoteHeads(r.completions[0]!.publishedReceiverHeads);
       // Local receipts always require their own copies, even when a restore holds identical evidence.
       await this.verifyBaseObservation(r, outputs, readEntries, observations); rows.push(r);
+      checkpoint?.local?.add(r.evidence.manifest.sha256);
+      checkpoint?.local?.add(r.evidence.metadata.sha256);
     }
     await this.requireLocalObservations(rows, observations);
-    const restored = await journal.readRestoredBases(await readEntries());
+    const restored = verifiedRoot === undefined ? await journal.readRestoredBases(await readEntries()) : verifiedRoot;
     const historical = restored ? readBackupBases(restored.input.exchangeBasesBytes, this.proof).table.records : [];
     const originals = new Map(restored?.input.proof.source.baseEvidence.map((e, i) => [e.sha256, restored.input.baseEvidenceBytes[i]!]) ?? []);
     const requiredLocal = new Set(rows.flatMap(row => [row.evidence.manifest, row.evidence.metadata]).map(e => `${e.sha256}:${e.byteLength}`));
     rows.push(...historical);
-    await this.checkSources(rows, async e => requiredLocal.has(`${e.sha256}:${e.byteLength}`) ? this.readLocalEvidenceBytes(e) :
-      originals.get(e.sha256) ?? this.readLocalEvidenceBytes(e), controlBytes, project);
+    if (capture && restored && rows.length && json(restored.entry.start.proof) !== json(this.proof)) fail('receive-base-lineage');
+    await this.checkSources(rows, async e => {
+      const restoredBytes = requiredLocal.has(`${e.sha256}:${e.byteLength}`) ? undefined : originals.get(e.sha256);
+      // A matching retained copy cannot mask damage to local evidence, even without a local base row.
+      if (capture && restoredBytes && await this.fs.readStream(`${workspacePackageRoot(this.fs)}evidence/${e.sha256}`))
+        await this.readLocalEvidence(e);
+      const bytes = restoredBytes ?? verified.get(e.sha256)?.() ?? await this.readLocalEvidenceBytes(e);
+      capture?.set(e.sha256, bytes);
+      return bytes;
+    }, controlBytes, project, checkpoint?.manifests, prepared);
     return rows;
   }
   /** A completed local receive witnesses its own receipt; restored history cannot replace it. */
@@ -172,7 +240,8 @@ export class WorkspaceBaseStore {
   }
   /** One combined budget for restored history and later real observations. */
   private async checkSources(rows: readonly WorkspaceBaseRecord[], read: (e: EvidenceRef) => Promise<Uint8Array>, controlBytes = 0,
-    project?: (row: WorkspaceBaseRecord, source: ProjectMetadataSource, closure: ReturnType<typeof planWorkspaceClosure>) => Promise<void>) {
+    project?: (row: WorkspaceBaseRecord, source: ProjectMetadataSource, closure: ReturnType<typeof planWorkspaceClosure>) => Promise<void>,
+    manifests?: Map<string, readonly Entry[]>, prepared?: CheckedBase['prepared']) {
     const table = foldBases(rows), tableBytes = encodePackageValue(table), parsed = readBackupBases(tableBytes, this.proof);
     backupEvidenceRefs(table);
     if (controlBytes + tableBytes.length + parsed.baseControlBytes > L.controlsBytes) fail('receive-base-budget');
@@ -184,23 +253,32 @@ export class WorkspaceBaseStore {
       const m = readManifestControl(manifestBytes, new TextEncoder().encode(r.workspaceManifestSha256)).manifest;
       if (m.purpose !== 'teamWorkspace' || m.packageId !== r.workspacePackageId || json(m.identity) !== json(r.identity) || json(m.metadataEnvelope) !== json(r.metadataEnvelope) ||
         json(m.targetHeads) !== json(r.declaredHeads) || json({ sha256: m.metadata.sha256, byteLength: m.metadata.byteLength }) !== json(r.evidence.metadata)) fail('receive-base-manifest');
-      const source = ProjectMetadataSource.fromFullSource(metadataBytes, { identity: r.identity, envelope: r.metadataEnvelope }, project ? packageSourceLimits(this.limits) : this.limits);
+      // The first entry has the full budget. Match its checked bytes, proof
+      // and limits before using the traversal started by this slot inspection.
+      const proof = { identity: r.identity, envelope: r.metadataEnvelope };
+      const first = !project && r === table.records[0] && prepared &&
+        json(prepared.evidence) === json(r.evidence) && json(prepared.limits) === json(this.limits) &&
+        json(prepared.inspection.source.proof) === json(proof) ? prepared.inspection : undefined;
+      const { source, inspect } = first ?? ProjectMetadataSource.prepareFullInspection(metadataBytes,
+        proof, project ? packageSourceLimits(this.limits) : this.limits,
+        { maxNodes: L.inspectionNodes - sourceNodes, maxWork: L.inspectionWork - sourceWork });
       checkRequiredCapabilities(m.requiredCapabilities, source.requiredCapabilities);
       if (json(source.heads) !== json(r.declaredHeads)) fail('receive-base-heads');
       dependencies += source.originalCounts.dependencies;
       operations += source.originalCounts.operations;
       if (dependencies > L.dependencyReferences || operations > 100_000) fail('receive-base-budget');
-      const inspection = await source.inspectOriginal({ maxNodes: L.inspectionNodes - sourceNodes, maxWork: L.inspectionWork - sourceWork });
+      const inspection = await inspect();
       sourceWork += inspection.workUsed; sourceNodes += inspection.nodesUsed;
       const summary = summarizeFullHistory(inspection), closure = planWorkspaceClosure(inspection.candidates);
       sourceWork += summary.workUsed + closure.workUsed;
       if (sourceWork > L.inspectionWork || sourceNodes > L.inspectionNodes || summary.hasOpaque || json(closure.entries) !== json(m.blobs) ||
         json(summary.entityClasses) !== json(m.summary.entityClasses) || json(summary.fieldClasses) !== json(m.summary.fieldClasses)) fail('receive-base-source');
+      manifests?.set(json(r.evidence.manifest), m.blobs);
       await project?.(r, source, closure);
     }
   }
   /** A local imported base requires an actual prior observation, not plausible-looking heads. */
-  private async verifyBaseObservation(record: WorkspaceBaseRecord, outputs: readonly { job: WorkspaceOutputJob; kinds: readonly string[] }[], readEntries: () => Promise<readonly JournalEntry[]>,
+  private async verifyBaseObservation(record: WorkspaceBaseRecord, outputs: readonly ObservedOutput[], readEntries: () => Promise<readonly JournalEntry[]>,
     observations: ReceiveObservations): Promise<void> {
     const completion = record.completions[0]!;
     if (completion.observation === 'generated') {
@@ -250,7 +328,8 @@ export class WorkspaceBaseStore {
       !Number.isSafeInteger(e.byteLength) || e.byteLength <= 0 || e.byteLength > L.sourceBytes) return fail('receive-base-evidence');
     const path = `${workspacePackageRoot(this.fs)}evidence/${e.sha256}`, file = await this.fs.readStream(path);
     if (!file || file.size !== e.byteLength || file.size > L.sourceBytes) return fail('receive-base-evidence');
-    const bytes = await this.fs.readBytes(path); if (!bytes || bytes.length !== e.byteLength) return fail('receive-base-evidence');
+    const bytes = await readBackupBytes(this.fs, path, file, this.manualLease);
+    if (!bytes || bytes.length !== e.byteLength) return fail('receive-base-evidence');
     return bytes.slice();
   }
   private async readLocalEvidence(e: EvidenceRef): Promise<Uint8Array> {
@@ -269,17 +348,12 @@ export class WorkspaceBaseStore {
   private readObservedEvidence(e: EvidenceRef, restored: Awaited<ReturnType<TransactionJournal['readRestoredBases']>>): Promise<Uint8Array> {
     return this.observedEvidenceReader(restored)(e);
   }
-  private observedEvidenceReader(restored: Awaited<ReturnType<TransactionJournal['readRestoredBases']>>) {
-    let locals: Promise<Set<string>> | undefined;
+  private observedEvidenceReader(restored: Awaited<ReturnType<TransactionJournal['readRestoredBases']>>, local?: Set<string>) {
+    let locals = local && Promise.resolve(local);
     const localReferences = () => locals ??= (async () => {
-      const prefix = `${workspacePackageRoot(this.fs)}bases/`, paths = await this.fs.list(prefix);
-      if (paths.length > L.entryCount) fail('receive-base-budget');
-      let controls = 0; const rows: WorkspaceBaseRecord[] = [], refs = new Set<string>();
-      for (const path of paths) {
-        const file = await this.fs.readStream(path);
-        if (!file || file.size > L.controlBytes || (controls += file.size) > L.controlsBytes) fail('receive-base-budget');
-        const row = await readReceipt<WorkspaceBaseRecord>(this.fs, path, this.limits);
-        if (!row?.evidence) return fail('receive-base-record');
+      const rows: WorkspaceBaseRecord[] = [], refs = new Set<string>();
+      for await (const { record: row } of this.localRecords(`${workspacePackageRoot(this.fs)}bases/`)) {
+        if (!row.evidence) return fail('receive-base-record');
         rows.push(row); for (const ref of [row.evidence.manifest, row.evidence.metadata]) if (ref) refs.add(ref.sha256);
       }
       await this.requireLocalObservations(rows); return refs;
@@ -297,15 +371,38 @@ export class WorkspaceBaseStore {
   async snapshot() {
     return foldBases(await this.read());
   }
+  /** Retain only the bounded, verified evidence needed for this single checkpoint. */
+  async snapshotWithEvidence() {
+    const limits = { ...this.limits }, proof = structuredClone(this.proof);
+    return withMetadataRead(this.fs, undefined, async ({ fs }) => {
+      const captured = new Map<string, Uint8Array>();
+      const table = foldBases(await new WorkspaceBaseStore(fs, limits, proof, this.manualLease).readDirect(undefined, captured));
+      return this.checkpointInput(table, captured);
+    });
+  }
+  private checkpointInput(table: ReturnType<typeof foldBases>, captured: Map<string, Uint8Array>) {
+    const evidence = backupEvidenceRefs(table).map(reference => ({
+      reference, bytes: captured.get(reference.sha256) ?? fail('receive-base-evidence'),
+    }));
+    return { table, evidence };
+  }
   async payloads(records: readonly WorkspaceBaseRecord[]) {
     const owned = structuredClone(records), limits = { ...this.limits }, proof = structuredClone(this.proof);
     return withMetadataRead(this.fs, undefined, ({ fs }) => new WorkspaceBaseStore(fs, limits, proof).payloadsDirect(owned));
   }
-  private async payloadsDirect(records: readonly WorkspaceBaseRecord[]) {
-    const payloads = [];
+  private async payloadsDirect(records: readonly WorkspaceBaseRecord[],
+    verifiedRoot?: Awaited<ReturnType<TransactionJournal['readRestoredBases']>>, local?: Set<string>,
+    manifests?: ReadonlyMap<string, readonly Entry[]>) {
+    const payloads: Entry[] = [];
     let read: ReturnType<WorkspaceBaseStore['observedEvidenceReader']> | undefined;
     for (const r of records) {
-      read ??= this.observedEvidenceReader(await new TransactionJournal(this.fs, this.limits).readRestoredBases());
+      // Only local evidence was necessarily read from disk above. An
+      // overlapping restored copy must still check for damaged local bytes.
+      const known = local?.has(r.evidence.manifest.sha256) && r.workspaceManifestSha256 === r.evidence.manifest.sha256
+        ? manifests?.get(json(r.evidence.manifest)) : undefined;
+      if (known) { payloads.push(...known); continue; }
+      read ??= this.observedEvidenceReader(verifiedRoot === undefined
+        ? await new TransactionJournal(this.fs, this.limits).readRestoredBases() : verifiedRoot, local);
       const m = readManifestControl(await read(r.evidence.manifest), new TextEncoder().encode(r.workspaceManifestSha256)).manifest;
       if (m.purpose !== 'teamWorkspace') return fail('output-base-purpose'); payloads.push(...m.blobs);
     }

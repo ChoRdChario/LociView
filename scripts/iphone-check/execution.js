@@ -7,7 +7,8 @@ const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'inte
 export const drawing = ['stage', 'return', 'camera', 'check3d'];
 const stages = ['', 'clean', 'storage', 'load', 'inspect', 'restore', 'stage', 'photo', 'return', 'save',
   'camera', 'reload', 'reopen', 'check3d', 'readback', 'cleanup'];
-const phase3d = ['view_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'pin_available', 'webgl_context_lost'];
+const phase3d = ['view_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'pin_available', 'webgl_context_lost', 'interactive'];
+const residency = ['kept', 'overview', 'budget', 'busy', 'released'];
 const marks = {
   clean: ['db_list_received', 'reserved_db_removal_returned', 'reserved_opfs_removal_returned'],
   storage: ['namespace_bound', 'probe_write_closed', 'probe_bytes_equal'],
@@ -16,9 +17,9 @@ const marks = {
   restore: ['confirm_requested', 'prepare_shown', 'copy_verify_shown', 'record_display_prep_shown', 'selection_adopt_shown', 'project_controls_ready'],
   stage: phase3d, check3d: phase3d,
   photo: ['pin_selected', 'photo_open_requested', 'image_complete', 'image_decode_completed'],
-  return: ['return_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'same_pin_visible', 'webgl_context_lost'],
+  return: ['return_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'same_pin_visible', 'webgl_context_lost', 'interactive', ...residency],
   save: ['body_control_ready', 'edit_input_sent', 'save_pending_seen', 'body_saved_equal'],
-  camera: ['view_requested', 'view_already_selected', 'axis_requested', 'axis_changed', 'webgl_context_lost'],
+  camera: ['view_requested', 'view_already_selected', 'axis_requested', 'axis_changed', 'webgl_context_lost', 'axis_response', ...residency],
   reopen: ['app_imported', 'project_controls_ready'],
   readback: ['same_pin_selected', 'body_control_ready', 'saved_body_equal'],
 };
@@ -118,7 +119,7 @@ export function lastDrawPhase(report, reasons) {
 }
 export function executionLog(report, { asset, reasons, startError }) {
   const trace = readTrace(report?.trace, reasons);
-  const match = /^([^ ]+) · (検証(?:[1-9]|1[0-6]))$/.exec(typeof report?.build === 'string' ? report.build : '');
+  const match = /^([^ ]+) · (検証(?:[1-9]|1[0-7]))$/.exec(typeof report?.build === 'string' ? report.build : '');
   const build = { module: match?.[1] === asset ? asset : null, checker: match?.[2] ?? null };
   const bytes = report?.backupBytes;
   const source = report ? { type: report.sample === true ? 'sample' : 'backup',

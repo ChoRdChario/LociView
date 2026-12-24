@@ -29,7 +29,8 @@ export interface WorkspaceFS {
 
 export interface WorkspaceReadableFile {
   readonly size: number;
-  stream(): ReadableStream<Uint8Array>;
+  /** Optional hint for consumers that can accept one small owned chunk. */
+  stream(mode?: 'small-snapshot'): ReadableStream<Uint8Array>;
   /**
    * Returns a Blob/File view without reading it into an application buffer when
    * the backing store supports that boundary (OPFS does).

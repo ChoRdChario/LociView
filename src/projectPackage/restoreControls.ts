@@ -46,8 +46,11 @@ export function restoreLimits(limits: MetadataLimits): MetadataLimits {
     maxNodes: Math.min(limits.maxNodes, L.maxNodes), maxStringScalars: Math.min(limits.maxStringScalars, L.maxStringScalars) };
 }
 /** Existing local package working-space limit; size metadata only, never load retained bodies. */
-export async function reserveRestoreControls(fs: ProjectWorkspaceFS, controls: readonly unknown[], additionalEntries: number, archiveBytes = 0) {
+export async function reserveRestoreControls(fs: ProjectWorkspaceFS, controls: readonly unknown[], additionalEntries: number, archiveBytes = 0,
+  expectedPaths?: ReadonlySet<string>) {
   const root = restoreRoot(fs), prefix = `${root}v2/local-restore/`, paths = await fs.list(root);
+  if (expectedPaths && (paths.length !== expectedPaths.size || new Set(paths).size !== paths.length ||
+    paths.some(path => !expectedPaths.has(path)))) fail('restore-confirmation-stale');
   const local = paths.filter(p => p.startsWith(prefix) || p.startsWith(`${root}v2/generations/`));
   if (paths.length + additionalEntries > L.entryCount || local.length + additionalEntries > L.entryCount) fail('restore-entry-budget');
   let retained = 0, controlBytes = 0;
@@ -71,9 +74,11 @@ export async function reserveRestoreControls(fs: ProjectWorkspaceFS, controls: r
   if (lengths.some(length => length > L.controlBytes) || controlBytes + added > L.controlsBytes) fail('restore-control-budget');
   if (retained + archiveBytes + added > 2_147_483_648 - 16_777_216) fail('restore-space-budget');
 }
-export async function writeRestoreControl(fs: ProjectWorkspaceFS, path: string, value: unknown, limits: MetadataLimits) {
+export async function writeRestoreControl(fs: ProjectWorkspaceFS, path: string, value: unknown, limits: MetadataLimits,
+  expectedPaths?: ReadonlySet<string>) {
   const prior = await fs.readStream(path);
-  if (!prior) await reserveRestoreControls(fs, [value], 1);
+  if (prior && expectedPaths) fail('restore-confirmation-stale');
+  if (!prior) await reserveRestoreControls(fs, [value], 1, 0, expectedPaths);
   await writeReceipt(fs, path, value, restoreLimits(limits));
 }
 function shape(value: any, keys: string) {
@@ -130,9 +135,51 @@ function prepared(value: RestorePrepared, id: string, limits: MetadataLimits) {
   }
 }
 
-export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: MetadataLimits, readFirstPrepared: boolean | 'detect' = false,
-  mode: 'strict' | 'ordinary-selected' | 'inspection' = 'strict', additionalEntries = 0) {
-  const prefix = `${restoreRoot(fs)}v2/local-restore/`, paths = await fs.list(prefix), readLimits = restoreLimits(limits);
+type ControlMode = 'strict' | 'ordinary-selected' | 'inspection';
+export function readRestoreControls(fs: ProjectWorkspaceFS, limits: MetadataLimits, readFirstPrepared: boolean | 'detect' = false,
+  mode: ControlMode = 'strict', additionalEntries = 0) {
+  return inspectControls(fs, limits, readFirstPrepared, mode, additionalEntries);
+}
+
+function generationOwner(prefix: string, path: string) {
+  if (!path.startsWith(prefix)) return fail('restore-generation-path');
+  const match = /^([0-9a-f]{32})\/(.+)$/.exec(path.slice(prefix.length));
+  if (!match || path.includes('\\') || path.includes('\0') || path.split('/').some(p => !p || p === '.' || p === '..'))
+    return fail('restore-orphan-generation');
+  return match[1]!;
+}
+
+/** Only the full opening audit can bind this reader. No File, writer or
+ * reservation survives the audit. The next write and lease exit recheck all controls. */
+export function bindManualSelection(fs: ProjectWorkspaceFS, limits: MetadataLimits, state: Awaited<ReturnType<typeof readRestoreControls>>) {
+  const { tail, selection } = state;
+  if (!tail || !selection || tail.previous || state.pending || state.jobs.length !== 1 ||
+      state.jobs[0]?.result?.detail.kind !== 'selected') return;
+  const id = tail.jobId, root = restoreRoot(fs), prefix = root + 'v2/local-restore/', generations = root + 'v2/generations/';
+  const selected = prefix + 'selections/' + selection.sha256 + '.json';
+  const expected = new Set([selected, prefix + 'index/' + id + '.json',
+    ...['input.zip', 'prepared.json', 'start.json', 'db-opened.json', 'result.json'].map(name => restoreJobPath(fs, id, name))]);
+  const readLimits = restoreLimits(limits);
+  return async () => {
+    const paths = await fs.list(prefix);
+    if (paths.length !== expected.size || new Set(paths).size !== paths.length || paths.some(path => !expected.has(path)))
+      return fail('restore-generation-retired');
+    const file = await fs.readStream(selected);
+    if (!file || file.size !== selection.byteLength) return fail('restore-selection');
+    const receipt = await readSizedReceiptSnapshot<GenerationSelection>(file, readLimits);
+    if (!receipt || receipt.canonicalSize !== selection.byteLength || !restoreEqual(receipt.value, tail)) return fail('restore-selection');
+    const files = await fs.list(generations);
+    if (paths.length + files.length > L.entryCount || new Set(files).size !== files.length) return fail('restore-entry-budget');
+    for (const path of files) if (generationOwner(generations, path) !== id) return fail('restore-orphan-generation');
+    return files;
+  };
+}
+
+// Only the full-root reader below may supply a listing. Never trust caller-provided paths.
+async function inspectControls(fs: ProjectWorkspaceFS, limits: MetadataLimits, readFirstPrepared: boolean | 'detect',
+  mode: ControlMode, additionalEntries: number, inventory?: string[]) {
+  const prefix = `${restoreRoot(fs)}v2/local-restore/`, readLimits = restoreLimits(limits);
+  const paths = inventory ? inventory.filter(path => path.startsWith(prefix)) : await fs.list(prefix);
   if (paths.length > L.entryCount || new Set(paths).size !== paths.length) fail('restore-control-budget');
   const byJob = new Map<string, Map<string, string>>(), selectionPaths: string[] = [], sizes = new Map<string, number>();
   const openedControls = mode !== 'strict' ? new Map<string, WorkspaceReadableFile>() : undefined;
@@ -186,7 +233,8 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
   prefetchPaths.push(...selectionPaths);
   const prefetched = new Map<string, { ok: true; value: unknown } | { ok: false; error: unknown }>();
   const generations = `${restoreRoot(fs)}v2/generations/`;
-  const generationsDone: Promise<{ ok: true; files: string[] } | { ok: false; error: unknown }> = fs.list(generations).then(
+  const generationsDone: Promise<{ ok: true; files: string[] } | { ok: false; error: unknown }> =
+    (inventory ? Promise.resolve(inventory.filter(path => path.startsWith(generations))) : fs.list(generations)).then(
     files => ({ ok: true as const, files }),
     error => ({ ok: false as const, error }),
   );
@@ -306,9 +354,8 @@ export async function readRestoreControls(fs: ProjectWorkspaceFS, limits: Metada
     const generationFiles = generationResult.files;
     if (!Number.isSafeInteger(additionalEntries) || additionalEntries < 0 || paths.length + generationFiles.length + additionalEntries > L.entryCount) fail('restore-entry-budget');
     for (const path of generationFiles) {
-      if (!path.startsWith(generations)) fail('restore-generation-path');
-      const match = /^([0-9a-f]{32})\/(.+)$/.exec(path.slice(generations.length)), job = match && jobMap.get(match[1]!);
-      if (!job?.start || !job.indexed || !job.dbOpened || path.includes('\\') || path.includes('\0') || path.split('/').some(p => !p || p === '.' || p === '..')) return fail('restore-orphan-generation');
+      const job = jobMap.get(generationOwner(generations, path));
+      if (!job?.start || !job.indexed || !job.dbOpened) return fail('restore-orphan-generation');
       job.destinationFiles.push(path);
     }
     // Historical absence is not today's absence. Its terminal references and retained ownership still bind actual records.
@@ -365,8 +412,25 @@ export async function assertOriginalTextWorkspace(fs: ProjectWorkspaceFS, limits
 }
 
 /** Host supplies successfully enumerated IDs for this logical Project's DB family. */
-export async function reconcileRestoreDatabases(fs: ProjectWorkspaceFS, limits: MetadataLimits, listGenerations: () => Promise<string[]>, readFirstPrepared = false) {
-  const state = await readRestoreControls(fs, limits, readFirstPrepared), ids = [...await listGenerations()];
+export async function reconcileRestoreDatabases(fs: ProjectWorkspaceFS, limits: MetadataLimits, listGenerations: () => Promise<string[]>, readFirstPrepared = false,
+  mode: 'strict' | 'inspection' = 'strict') {
+  const state = await readRestoreControls(fs, limits, readFirstPrepared, mode);
+  return checkDatabases(state, await listGenerations());
+}
+
+/** Initial restore needs the entire logical root, including unknown entries. */
+export async function inspectFirstRoot(fs: ProjectWorkspaceFS, limits: MetadataLimits, listGenerations: () => Promise<string[]>,
+  mode: 'strict' | 'inspection' = 'strict') {
+  const prefix = restoreRoot(fs), paths = await fs.list(prefix);
+  if (paths.length > L.entryCount || new Set(paths).size !== paths.length) fail('restore-original-not-absent');
+  // A selected Job may only need its Result. Never reinterpret historical pre-Start bytes on re-entry.
+  const selected = paths.some(path => path.startsWith(`${prefix}v2/local-restore/selections/`));
+  const controls = await inspectControls(fs, limits, !selected, selected ? 'strict' : mode, 0, paths);
+  return { state: checkDatabases(controls, await listGenerations()), paths };
+}
+
+function checkDatabases(state: Awaited<ReturnType<typeof readRestoreControls>>, databaseIds: string[]) {
+  const ids = [...databaseIds];
   if (ids.length > L.entryCount || new Set(ids).size !== ids.length) fail('restore-database-list');
   for (const id of ids) {
     technicalId(id); const job = state.jobs.find(job => job.id === id);

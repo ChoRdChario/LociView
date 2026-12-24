@@ -4,9 +4,9 @@ import { capabilityFields, checkRequiredCapabilities } from '../projectMetadata/
 import type { JsonValue } from '../domain/values';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import { readOnlyArchiveRawStream } from '../projectMetadata/blobStore';
-import { checkedBlobStream } from '../projectMetadata/blobStream';
+import { BlobStoreError } from '../projectMetadata/blobStream';
 import { ProjectMetadataSource, type MetadataLimits } from '../projectMetadata/source';
-import { NativeSha256 } from '../nativeGs/sha256';
+import { hashOwnedBytes, NativeSha256 } from '../nativeGs/sha256';
 import { PACKAGE_FORMAT, PACKAGE_WIRE_VERSION, PACKAGE_LIMITS as L, type Entry } from './contract';
 import { packageByteHash, PackageControlError, readManifestControl } from './manifest';
 import { WorkspaceSourceCapture, packageSourceLimits } from './workspaceSource';
@@ -49,7 +49,10 @@ const zipOptions = (signal: AbortSignal) => ({ level: 0, bufferedWrite: false, d
 // Pull-sized views precede the second digest clone and zip.js's eager ChunkStream.
 // Hold at most one checked raw chunk; do not enqueue a large chunk's slices at once.
 export function workspaceInputChunks(input: ReadableStream<Uint8Array>, signal: AbortSignal, charge: () => void,
-  ownRaw = false): ReadableStream<Uint8Array> {
+  ownRaw = false, verification?: { entry: Entry; complete(): void }): ReadableStream<Uint8Array> {
+  const check = verification && { ...verification.entry, hash: new NativeSha256(), complete: verification.complete };
+  let consumed = 0, pieces = 0, cancelled = false, wholeDigest: string | undefined;
+  const prefix = new Uint8Array(4);
   const reader = input.getReader(); let pending: Uint8Array | undefined, at = 0, reads = 0, released = false;
   const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
   const release = () => { pending = undefined; if (!released) { released = true; signal.removeEventListener('abort', onAbort); reader.releaseLock(); } };
@@ -57,24 +60,50 @@ export function workspaceInputChunks(input: ReadableStream<Uint8Array>, signal: 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        checkAbort(signal);
+        checkAbort(signal); if (cancelled) return;
         if (!pending) {
           charge(); if (++reads > L.streamChunks) fail('zip-stream-budget');
-          const result = await reader.read(); checkAbort(signal);
-          if (result.done) { release(); controller.close(); return; }
+          const result = await reader.read(); checkAbort(signal); if (cancelled) return;
+          if (result.done) {
+            if (check) {
+              if (consumed !== check.byteLength || (wholeDigest ?? check.hash.digestHex()) !== check.sha256)
+                throw new BlobStoreError('mismatch');
+              check.complete();
+            }
+            release(); controller.close(); return;
+          }
           if (!(result.value instanceof Uint8Array) || result.value.length > L.chunkBytes) fail('zip-input-budget');
-          pending = ownRaw || Object.getPrototypeOf(result.value) !== Uint8Array.prototype ? new Uint8Array(result.value) : result.value;
-          at = 0;
+          const raw = ownRaw || Object.getPrototypeOf(result.value) !== Uint8Array.prototype ? new Uint8Array(result.value) : result.value;
+          pending = raw; at = 0;
+          // Small OPFS snapshots already own a whole file. Do not combine
+          // stream reads or hash an entry before validating the raw limits.
+          if (check && !pieces && raw.length === check.byteLength && check.byteLength > 65_536 &&
+              check.byteLength <= 1_048_576 && raw.buffer instanceof ArrayBuffer) {
+            wholeDigest = await hashOwnedBytes(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+            checkAbort(signal); if (cancelled) return;
+          }
         }
         const end = Math.min(at + 65_536, pending!.length), piece = pending!.subarray(at, end); at = end;
-        controller.enqueue(piece);
         if (at === pending!.length) pending = undefined;
+        if (check) {
+          if (piece.length > check.byteLength - consumed) throw new BlobStoreError('mismatch');
+          if (++pieces > L.streamChunks || piece.length > L.blobBytes - consumed) throw new BlobStoreError('limit');
+          charge();
+          if (consumed < 4) {
+            prefix.set(piece.subarray(0, 4 - consumed), consumed);
+            if (consumed + piece.length >= 4) rejectNestedZip(prefix);
+          }
+          if (!wholeDigest) check.hash.update(piece);
+          consumed += piece.length;
+          // The ZIP writer owns only this piece. Never expose a sibling slice.
+          controller.enqueue(piece.byteOffset === 0 && piece.byteLength === piece.buffer.byteLength ? piece : piece.slice());
+        } else controller.enqueue(piece);
       } catch (error) {
         try { await reader.cancel(error); } catch { /* Preserve original failure. */ }
         release(); controller.error(error);
       }
     },
-    async cancel(reason) { try { await reader.cancel(reason); } finally { release(); } },
+    async cancel(reason) { cancelled = true; try { await reader.cancel(reason); } finally { release(); } },
   }, { highWaterMark: 0 });
 }
 
@@ -167,64 +196,52 @@ async function writeArchive(scope: 'causal' | 'any', ...[capture, controls, orig
     for (let groupStart = 0; groupStart < capture.blobs.length; groupStart += groupSize) {
       checkAbort(cancel.signal);
       const group = capture.blobs.slice(groupStart, groupStart + groupSize);
-      type OpenSlot = { ok: true; file: Awaited<ReturnType<typeof store.openReadOnly>> } | { ok: false; error: unknown };
-      const opened: (OpenSlot | undefined)[] = new Array(group.length);
+      type BodyFile = Awaited<ReturnType<typeof store.openReadOnly>>;
+      type OpenSlot = { ok: true; file: BodyFile } | { ok: false; error: unknown };
+      // Start only this group's lookups. Consume them in archive order, so a
+      // slow lookup doesn't block streaming earlier, already available bodies.
+      const opened: Promise<OpenSlot>[] = [];
       try {
-        if (group.length === 1) {
-          const entry = group[0]!, ref = refs.get(entry.sha256);
-          if (!ref) fail('workspace-body-ref');
-          const file = await measureArchive(options.timing, 'archive-body-open', () => store.openReadOnly(ref!, limits));
-          checkAbort(cancel.signal);
-          if (file.size !== entry.byteLength) fail('workspace-body-size');
-          opened[0] = { ok: true, file };
-        } else {
-          await measureArchive(options.timing, 'archive-body-open', async () => {
-            const tasks: Promise<void>[] = [];
-            for (let k = 0; k < group.length; k++) {
-              const entry = group[k]!, ref = refs.get(entry.sha256);
-              if (!ref) {
-                opened[k] = { ok: false, error: new PackageControlError('workspace-body-ref') };
-                break;
-              }
-              tasks.push((async () => {
-                try {
-                  checkAbort(cancel.signal);
-                  const file = await store.openReadOnly(ref, limits);
-                  checkAbort(cancel.signal);
-                  if (file.size !== entry.byteLength) fail('workspace-body-size');
-                  opened[k] = { ok: true, file };
-                } catch (error) {
-                  opened[k] = { ok: false, error };
-                }
-              })());
-            }
-            await Promise.all(tasks);
-          });
-          checkAbort(cancel.signal);
+        if (group.length > 1) for (const entry of group) {
+          const ref = refs.get(entry.sha256);
+          if (!ref) break;
+          opened.push((async (): Promise<OpenSlot> => {
+            try {
+              checkAbort(cancel.signal);
+              const file = await store.openReadOnly(ref, limits);
+              checkAbort(cancel.signal);
+              if (file.size !== entry.byteLength) fail('workspace-body-size');
+              return { ok: true, file };
+            } catch (error) { return { ok: false, error }; }
+          })());
         }
-        for (let k = 0; k < group.length; k++) {
+        for (const entry of group) {
           checkAbort(cancel.signal);
-          const entry = group[k]!, slot = opened[k];
-          opened[k] = undefined;
-          if (!slot) throw new PackageControlError('workspace-body-ref');
-          if (!slot.ok) throw slot.error;
-          const file = slot.file;
-          let verified = false, prefixAt = 0; const prefix = new Uint8Array(4);
+          let file: BodyFile;
+          if (group.length === 1) {
+            // A direct open failure takes priority over concurrent cancellation.
+            const ref = refs.get(entry.sha256) ?? fail('workspace-body-ref');
+            file = await measureArchive(options.timing, 'archive-body-open', () => store.openReadOnly(ref, limits));
+            checkAbort(cancel.signal);
+            if (file.size !== entry.byteLength) fail('workspace-body-size');
+          } else {
+            if (!opened.length) fail('workspace-body-ref');
+            const slot = await measureArchive(options.timing, 'archive-body-open', () => opened.shift()!);
+            checkAbort(cancel.signal);
+            if (!slot.ok) throw slot.error;
+            file = slot.file;
+          }
+          let verified = false;
           const sourceStream = readOnlyArchiveRawStream(file, { digest: entry.sha256, byteLength: entry.byteLength }, cancel.signal);
-          const divided = workspaceInputChunks(sourceStream ?? file.stream(), cancel.signal, charge, !sourceStream);
-          const stream = checkedBlobStream(divided, { ...limits, maxChunkBytes: 65_536 }, () => { verified = true; },
-            { digest: entry.sha256, byteLength: entry.byteLength }, cancel.signal, undefined, bytes => {
-              charge();
-              if (prefixAt < 4) {
-                const size = Math.min(4 - prefixAt, bytes.length); prefix.set(bytes.subarray(0, size), prefixAt); prefixAt += size;
-                if (prefixAt === 4) rejectNestedZip(prefix);
-              }
-            });
+          const stream = workspaceInputChunks(sourceStream ?? file.stream(), cancel.signal, charge, !sourceStream,
+            { entry, complete: () => { verified = true; } });
           try { await measureArchive(options.timing, 'archive-body-add', () => writer.add(entry.path, { readable: stream, size: entry.byteLength } as ReadableReader & { size: number }, zipOptions(cancel.signal))); }
           finally { try { await stream.cancel(); } catch { /* Entry codec may still own the stream. */ } }
           if (!verified) fail('workspace-body-incomplete'); checkAbort(cancel.signal);
         }
       } finally {
+        // Every lookup settles as a value, including later failures and aborts.
+        if (opened.length) await Promise.all(opened);
         opened.length = 0;
       }
     }

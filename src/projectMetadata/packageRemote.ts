@@ -9,7 +9,7 @@ import { json } from './persistence';
 import { CONTRIBUTION_RECONSTRUCTION, contributionOriginals, verifyContributionEvidence,
   type ContributionBaseProof, type ContributionReconstruction, type ContributionEvidenceInput } from '../projectPackage/contributionEvidence';
 import type { ChangeEntry } from '../projectPackage/contract';
-import { inspectBackupOriginals } from '../projectPackage/backupEvidence';
+import { openBackupSource } from '../projectPackage/backupEvidence';
 
 /** Separate isolated package journal. Never reinterpret a legacy 02 source. */
 export interface PackageRemoteBatchProof {
@@ -154,9 +154,9 @@ function backupControls(input: BackupRestoreInput, target: MetadataProof, limits
 /** Retained metadata/control proof only; body/profile and destination authority remain separate. */
 export async function validateBackupRestore(input: BackupRestoreInput, target: MetadataProof, limits: MetadataLimits) {
   const m = backupControls(input, target, limits), s = input.proof.source;
-  const source = ProjectMetadataSource.fromFullSource(input.bytes, target, limits);
+  const { source, describe } = openBackupSource(input.bytes, target, limits);
   if (json(source.heads) !== json(s.remoteHeads)) fail('backup-restore-heads');
-  const description = await inspectBackupOriginals(source, input.exchangeBasesBytes,
+  const description = await describe(input.exchangeBasesBytes,
     s.baseEvidence.map((reference, i) => ({ reference, bytes: input.baseEvidenceBytes[i]! })), limits);
   checkRequiredCapabilities(m.requiredCapabilities, description.requiredCapabilities);
   if (s.manifest.byteLength + 64 + s.protectedInventory.byteLength + s.exchangeBases.byteLength + description.baseControlBytes > PACKAGE_LIMITS.controlsBytes) fail('backup-control-budget');

@@ -10,7 +10,7 @@ export type MediaResidency = (signal: AbortSignal, purpose?: 'thumbnail' | 'orig
 }>;
 /** Presentation-only ownership, shared by editing and standalone viewing. */
 export function createMediaResidencyGate(document: Document, changed: () => void, idle: () => Promise<void>, live: () => boolean,
-  readingPhoto?: () => boolean) {
+  readingPhoto?: () => boolean, compact?: () => boolean) {
   const owners = new Set<symbol>();
   const exclusive = new Set<symbol>();
   let parked = false;
@@ -21,7 +21,7 @@ export function createMediaResidencyGate(document: Document, changed: () => void
   };
   const acquire: MediaResidency = async (signal, purpose) => {
     signal.throwIfAborted(); if (!live()) throw new DOMException('画面を閉じました。', 'AbortError');
-    if (!document.defaultView?.matchMedia?.('(pointer: coarse)').matches) return { release() {} };
+    if (!compact?.() && !document.defaultView?.matchMedia?.('(pointer: coarse)').matches) return { release() {} };
     parked = false;
     const owner = Symbol('image-residency'); owners.add(owner);
     if (!purpose) exclusive.add(owner); // Imports always retire the viewport.

@@ -6,14 +6,14 @@ export const details = {
   load: ['ホームの操作を確認', 'サンプルを開く操作', 'プロジェクト画面を確認'],
   inspect: ['ホームの操作を確認', 'ZIPをアプリへ渡した', '保存先へのアクセスを要求', '保存先の一覧1回', '保存先の一覧2回', '保存先の一覧3回以上', '復元確認ボタンを確認'],
   restore: ['復元開始を選択', '復元先の準備を表示', '記録・素材の保存照合を表示', '記録または3Dの準備を表示', '復元先の確定または編集準備を表示', 'プロジェクト画面を確認'],
-  stage: ['3Dを選ぶ操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '操作できるピン', 'WebGLコンテキスト消失通知'],
+  stage: ['3Dを選ぶ操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '操作できるピン', 'WebGLコンテキスト消失通知', 'ピン操作可能'],
   photo: ['ピンを選択', '添付を開く操作', '画像が読み込み済み', '画像デコード完了'],
-  return: ['3Dへ戻る操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '同じピンを確認', 'WebGLコンテキスト消失通知'],
+  return: ['3Dへ戻る操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '同じピンを確認', 'WebGLコンテキスト消失通知', 'ピン操作可能', '3Dを維持', '概観を維持', '資源上限で解放', '処理中のため解放', '対象変更または解放'],
   save: ['記録の本文を確認', 'テスト編集を入力', '保存中の表示', '保存済みと本文一致'],
-  camera: ['3Dを選ぶ操作', '既に3Dを選択済み', 'カメラ切替を操作', 'カメラ切替後の表示', 'WebGLコンテキスト消失通知'],
+  camera: ['3Dを選ぶ操作', '既に3Dを選択済み', 'カメラ切替を操作', 'カメラ切替後の表示', 'WebGLコンテキスト消失通知', '軸の表示が変化', '3Dを維持', '概観を維持', '資源上限で解放', '処理中のため解放', '対象変更または解放'],
   reload: [],
   reopen: ['アプリの読み込み完了', 'プロジェクト画面を確認'],
-  check3d: ['3Dを選ぶ操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '操作できるピン', 'WebGLコンテキスト消失通知'],
+  check3d: ['3Dを選ぶ操作', '既に3Dを選択済み', '表示されたキャンバス', '描画準備中の表示', '描画準備完了の表示', '操作できるピン', 'WebGLコンテキスト消失通知', 'ピン操作可能'],
   readback: ['同じピンを確認', '記録の本文を確認', '保存済み本文が一致'],
   cleanup: [],
 };
@@ -33,7 +33,7 @@ export function addMark(report, slot, signal) {
   const value = prior[slot];
   const mask = Number.isSafeInteger(value) && value >= 0 && value < 2 ** labels.length ? value : 0;
   if (mask & (1 << signal)) return false;
-  const data = prior.slice(0, maxRows).map(bitset => Number.isSafeInteger(bitset) && bitset >= 0 && bitset < 128 ? bitset : 0);
+  const data = prior.slice(0, maxRows).map(bitset => Number.isSafeInteger(bitset) && bitset >= 0 && bitset < 8192 ? bitset : 0);
   data[slot] = mask | (1 << signal);
   report.observed = data;
   return true;
@@ -91,7 +91,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
   const known = (map, code, fallback = '') => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : fallback;
   if (startError && !report) return ['LociView · Safari', '検証を開始できません',
     known(reasons, startError, reasons.error), '観測：実行を開始できませんでした。'].join('\n');
-  const revision = /^[^ ]+ · (検証(?:[1-9]|1[0-6]))$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
+  const revision = /^[^ ]+ · (検証(?:[1-9]|1[0-7]))$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
   const build = revision ? (report.build.startsWith(asset + ' · ') ? asset + ' · ' : '') + revision : '版番号なし';
   const width = /^(\d{2,4}) × \d{2,4}$/.exec(typeof report.size === 'string' ? report.size : '');
   const layout = width ? Number(width[1]) < 680 ? '狭い画面' : '広い画面' : '画面幅未記録';

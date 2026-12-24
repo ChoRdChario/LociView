@@ -15,7 +15,7 @@ import { ProjectMetadataSource } from './source';
 import { MetadataRepository, type MetadataStorageFactory } from './repository';
 import { TransactionJournal, destinationEvidence, observeJournal, journalCommandBase, type JournalCommandBase, type JournalStart, type PreparedJournal, type JournalEntry, type PublishedJournalEntry } from './journal';
 import { assertClosedLocalOriginals, closedLocalBase, readUnpreparedLocalPart } from './closedLocal';
-import { digest, equalBytes, json, newId, hasBackupLease, underWriteLease, withMetadataRead, metadataPath, selectedTextCommit, measureMetadata, type MetadataTiming, type MetadataReadPorts, type TextCommitPorts } from './persistence';
+import { digest, equalBytes, json, newId, hasBackupLease, underWriteLease, withMetadataRead, withBackupDisplayRead, metadataPath, selectedTextCommit, measureMetadata, type MetadataTiming, type MetadataReadPorts, type TextCommitPorts } from './persistence';
 import { canonicalMetadataEdit, isLiveRecordEdit, planMetadataEdit, type LiveRecordEdit, type MetadataEdit } from './commands';
 import { checkRemoteStored, copyFullSource, initialWorkspaceChanges, planRemoteChanges, type FullMetadataSource, type RemoteBatchProof } from './remote';
 import { WorkspaceReceiveJob, type ReceiverProof } from '../projectPackage/receiveJob';
@@ -24,7 +24,7 @@ import { ContributionReceiveJob } from '../projectPackage/contributionReceiveJob
 import { assertContributionBaseInReceiver } from '../projectPackage/contributionEvidence';
 import { withReceiveJobDiscovery, type ReceiveJob } from '../projectPackage/receiveJobs';
 import { packageByteHash } from '../projectPackage/manifest';
-import type { OriginBlobStore, StoredBlobRef } from './blobStore';
+import type { DestinationBodies, OriginBlobStore, PresentBodyObserver, StoredBlobRef } from './blobStore';
 import { WorkspaceOutputJob } from '../projectPackage/outputJob';
 import { ContributionOutputJob } from '../projectPackage/contributionOutputJob';
 import { BackupOutputJob, ManualBackupHistory, checkedBackupLabel, measureBackupOutput, type BackupOutputTiming, type BackupFileHandoff, type BackupFileObserver } from '../projectPackage/backupOutputJob';
@@ -41,10 +41,10 @@ import { ReviewSourceCapture } from '../projectPackage/reviewSource';
 import { prepareReviewSnapshot, type ReviewSelectionOptions } from '../projectPackage/reviewSelection';
 import { reviewCapabilities, reviewScenes } from '../projectPackage/reviewSnapshot';
 import { ContributionSourceCapture, VerifiedContributionBase, type ContributionBaseSelection } from '../projectPackage/contributionSource';
-import { withOutputJobDiscovery, validateOutputProtection } from '../projectPackage/outputJobs';
+import { withOutputJobDiscovery, validateOutputProtection, validateArchiveCoverage } from '../projectPackage/outputJobs';
 import { removeOutputAttempts } from '../projectPackage/outputAttempts';
 import { cleanOutputArtifacts } from '../platform/outputArtifactLock';
-import { WorkspaceBaseStore } from '../projectPackage/workspaceBases';
+import { WorkspaceBaseStore, workspacePackageRoot } from '../projectPackage/workspaceBases';
 import { WorkspaceSourceCapture } from '../projectPackage/workspaceSource';
 import { protectedWorkspaceInventory } from '../projectPackage/protectedInventory';
 import { PACKAGE_LIMITS } from '../projectPackage/contract';
@@ -59,7 +59,8 @@ export interface MetadataMediaPort {
   /** Route admission before retaining/staging a new media command; no writes. */
   assertIntroduction?(provider: Extract<ProjectProviderRead,{kind:'scene-provider'}>,record:JsonObject):void;
   stage(record: JsonObject, token: string): Promise<void>;
-  verify(blobs: readonly JsonObject[], mediaRecords?: readonly JsonObject[]): Promise<void>;
+  verify(blobs: readonly JsonObject[], mediaRecords?: readonly JsonObject[],
+    onVerified?: (store: OriginBlobStore, ref: JsonObject) => void): Promise<void>;
   inventory?(blobs: readonly JsonObject[]): Promise<void>;
   /** Owned evidence/presence witness; never accepts an incoming verified bit. */
   retained?(record: JsonObject, preparation?: MetadataReadPorts): Promise<boolean>;
@@ -72,6 +73,9 @@ export interface MetadataModelFactPort { preparePointAnchor?(source: ProjectMeta
   planRestored?(next: ProjectMetadataSource, bodyFor: (ref: JsonObject) => Blob, refs: readonly JsonObject[]): Promise<MetadataModelFactPlan>;
   planImported?(next: ProjectMetadataSource, bodyFor: (ref: JsonObject) => Blob, hasIncoming?: (ref: JsonObject) => boolean): Promise<MetadataModelFactPlan>;
   planReceived?(base: ProjectMetadataSource, next: ProjectMetadataSource, bodyFor: (ref: JsonObject) => Blob, hasIncoming?: (ref: JsonObject) => boolean): Promise<MetadataModelFactPlan> }
+
+type CheckpointProtection = Awaited<ReturnType<WorkspaceBaseStore['checkpointProtection']>>;
+type RestoreRoot = Awaited<ReturnType<TransactionJournal['readRestoredBases']>>;
 
 export type MetadataSessionRead = Readonly<{
   state: 'empty' | 'ready' | 'pending' | 'repair-required';
@@ -134,8 +138,6 @@ export function metadataProviderReady(provider: ProjectProviderRead, limits: Met
   });
 }
 
-type PresentBodyObserver = (store: OriginBlobStore, ref: JsonObject) => void;
-
 const blobKey = (ref: JsonObject) => `${ref.digest}:${ref.byteLength}`;
 function incomingBlobs(blobs: readonly { sha256: string; byteLength: number }[]) {
   const available = new Set(blobs.map(b => `${b.sha256}:${b.byteLength}`));
@@ -157,7 +159,7 @@ export class MetadataProjectSession {
   private acknowledgedLocalChanges = new Set<string>();
   private acknowledgmentsLoaded = false;
   private verifiedPublications: readonly JournalEntry[] | undefined;
-  private confirmedTags?: { chain: readonly JournalEntry[]; entries: Map<string, PublishedJournalEntry> };
+  private confirmedEdits?: { chain: readonly JournalEntry[]; entries: Map<string, PublishedJournalEntry> };
   private verifiedWitnessWork: number | undefined;
   private retained: { start: JournalStart; parts: Uint8Array[]; stagedBlobs?: JsonObject[];
     liveRecord?: true;
@@ -168,7 +170,7 @@ export class MetadataProjectSession {
   private readonly unwrittenLocalTickets = new WeakMap<UnwrittenLocalEditRecovery, { transactionId: string; fingerprint: string; observedClosure: boolean }>();
   constructor(private readonly fs: ProjectWorkspaceFS, private readonly storage: MetadataStorageFactory, limits: MetadataLimits,
     /** Owned verifier, fresh durable inventory/evidence per request. Boolean permits initial fact creation only. */
-    private readonly verifier: (allowNewEvidence: boolean, preparation?: MetadataReadPorts, singleReceipt?: boolean, presentBody?: PresentBodyObserver) => ProjectContentVerifier,
+    private readonly verifier: (allowNewEvidence: boolean, preparation?: MetadataReadPorts, singleReceipt?: boolean, presentBody?: PresentBodyObserver, backupReader?: ProjectWorkspaceFS) => ProjectContentVerifier,
     private readonly media?: MetadataMediaPort, private readonly modelFacts?: MetadataModelFactPort, private readonly timing?: MetadataTiming) {
     this.limits = checkLimits(limits); this.repository = new MetadataRepository(fs, storage, this.limits);
     this.journal = new TransactionJournal(fs, this.limits);
@@ -180,13 +182,13 @@ export class MetadataProjectSession {
    * generation or different validation limits must perform independent checks. */
   static async inspectDestination<T extends { destination: unknown }>(session: Pick<MetadataProjectSession, 'read'>,
     owner: ProjectWorkspaceFS, factory: MetadataStorageFactory, limits: MetadataLimits,
-    requireReady: boolean, inspect: (root: ReturnType<typeof destinationEvidence>) => T) {
+    requireReady: boolean, inspect: (root: ReturnType<typeof destinationEvidence>) => T, bodies?: DestinationBodies) {
     if (!(session instanceof MetadataProjectSession) || session.read !== MetadataProjectSession.prototype.read ||
         session.fs !== owner || session.storage !== factory || json(session.limits) !== json(limits)) return null;
-    session.confirmedTags = undefined;
+    session.confirmedEdits = undefined;
     try {
       const candidate = await withMetadataRead(owner, factory, ports =>
-        session.readCandidate(undefined, ports, false, requireReady, undefined, undefined, 'destination'));
+        session.readCandidate(undefined, ports, false, requireReady, undefined, undefined, 'destination', bodies));
       if (candidate.read.state === 'pending') return null;
       if (candidate.read.state !== 'ready' || !candidate.destination) return fail('restore-destination-not-ready');
       const checked = inspect(candidate.destination);
@@ -198,7 +200,7 @@ export class MetadataProjectSession {
   }
 
   async read(requireReadyPublished = false): Promise<MetadataSessionRead> {
-    this.confirmedTags = undefined;
+    this.confirmedEdits = undefined;
     try {
       const candidate = await withMetadataRead(this.fs, this.storage, ports => this.readCandidate(undefined, ports, false, requireReadyPublished));
       return this.adoptRead(candidate);
@@ -241,8 +243,9 @@ export class MetadataProjectSession {
       } finally { active = false; await Promise.allSettled([...pending]); }
     });
   }
-  private async readCandidate(integrity?: OutputIntegrityRead, ports?: MetadataReadPorts, editingText = false, requireReadyPublished = false, preparation?: MetadataReadPorts, observedJournal?: readonly JournalEntry[], mode: 'ordinary' | 'backup' | 'localEditRecovery.inspect' | 'destination' = 'ordinary', presentBody?: PresentBodyObserver): Promise<{
-    destination?: ReturnType<typeof destinationEvidence>; read: MetadataSessionRead; acknowledged?: Set<string>; localChanges?: Set<string>; commandBase?: JournalCommandBase; priorPublications?: JournalEntry[]; witnessWork?: number
+  private async readCandidate(integrity?: OutputIntegrityRead, ports?: MetadataReadPorts, editingText = false, requireReadyPublished = false, preparation?: MetadataReadPorts, observedJournal?: readonly JournalEntry[], mode: 'ordinary' | 'backup' | 'localEditRecovery.inspect' | 'destination' = 'ordinary', presentBody?: PresentBodyObserver,
+    display?: { lease: object; capture: boolean }): Promise<{
+    backupRoot?: RestoreRoot; destination?: ReturnType<typeof destinationEvidence>; read: MetadataSessionRead; acknowledged?: Set<string>; localChanges?: Set<string>; commandBase?: JournalCommandBase; priorPublications?: JournalEntry[]; witnessWork?: number
   }> {
     try {
       if (ports && !ports.factory) return fail('generation-storage-binding');
@@ -250,12 +253,20 @@ export class MetadataProjectSession {
       const repository = ports ? new MetadataRepository(fs, ports.factory!, this.limits) : this.repository;
       if (observedJournal) { if (!integrity) return fail('output-journal-owner'); integrity.assertOwner(fs, this.limits); }
       const entries = observedJournal ?? await journal.entries(), observation = observeJournal(entries), published = observation.effectivePublication;
-      const restored = await journal.readRestoredBases(entries).then(result => {
-        if (!ports || !result) return null;
-        return { destination: mode === 'destination' ? destinationEvidence(result) : undefined,
-          id: result.entry.start.transactionId, parts: result.source.originalChanges(),
-          blobs: result.description.blobs, requiredCapabilities: result.description.requiredCapabilities };
-      });
+      const root = await journal.readRestoredBases(entries, !!ports && mode === 'backup');
+      if (ports && root && mode === 'destination' && typeof presentBody === 'object' && 'verify' in presentBody) {
+        // Only the newly initialized journal can supply both the repository
+        // read below and its historical bases within this single inspection.
+        if (entries.length !== 1 || !published || published.start.transactionId !== root.entry.start.transactionId ||
+            published.start.repositoryId !== root.entry.start.repositoryId) return fail('restore-destination-binding');
+        await new WorkspaceBaseStore(fs, this.limits, root.source.proof).verifyInitialBases(root);
+      }
+      const restored = ports && root ? {
+        destination: mode === 'destination' ? destinationEvidence(root) : undefined,
+        id: root.entry.start.transactionId, parts: root.checkedParts ?? root.source.originalChanges(),
+        checkedChanges: root.checkedParts && root.entry.prepared!.changes,
+        blobs: root.description.blobs, requiredCapabilities: root.description.requiredCapabilities,
+      } : null;
       const pending = !!observation.pending || !!this.retained || (await this.readSceneAppendStates(fs, journal, entries)).length > 0;
       if (!published) return { read: Object.freeze({ state: pending ? 'pending' : 'empty', source: null, provider: null, publication: null }) };
       const heads = published.publication!.heads;
@@ -275,9 +286,18 @@ export class MetadataProjectSession {
         for (const head of entry.publication!.heads) if (!originals.has(head)) fail('published-history-missing');
         // readRestoredBases already matched every restored part byte-for-byte
         // and validated this manifest against its independently derived inventory.
-        const checkedRestore = restored?.id === entry.start.transactionId ? restored : null;
-        for (const bytes of checkedRestore?.parts ?? await journal.validateParts(entry.prepared!)) {
-          const hash = A.decodeChange(bytes).hash;
+        const prepared = entry.prepared!;
+        const readBase = async () => (await repository.read(entry.start.repositoryId, entry.start.proof, entry.start.baseHeads))
+          ?? fail('remote-base-missing');
+        const merge = mode === 'backup' && entry.start.purpose === 'remotePackageMerge'
+          ? await journal.readBackupMerge(prepared, await readBase()) : null;
+        const restoration = restored?.id === entry.start.transactionId ? restored : null;
+        const checked = restoration ?? merge;
+        const parts = checked?.parts ?? await journal.validateParts(prepared);
+        for (const [ordinal, bytes] of parts.entries()) {
+          // The repository may enumerate a branched history in a different
+          // order. Use the journal's own certified order only with its bytes.
+          const hash = restoration?.checkedChanges?.[ordinal]?.expectedChangeHash ?? A.decodeChange(bytes).hash;
           partHashes.add(hash);
           const included = originals.get(hash);
           if (!included || !equalBytes(included, bytes)) fail('published-transaction-missing');
@@ -287,25 +307,28 @@ export class MetadataProjectSession {
         else if (entry.start.purpose === 'importClean') await CleanInputJob.validateJournalFresh(fs, entry.start.transactionId, this.limits, entry.prepared!, integrity);
         else if (entry.start.purpose === 'copyReview') await ReviewCopyInputJob.validateJournalFresh(fs, entry.start.transactionId, this.limits, entry.prepared!, integrity, observedJournal);
         else if (entry.start.purpose === 'restoreBackup') { /* Original history and binding checked together above. */ }
-        else if (entry.prepared!.remote) {
-          const base = await repository.read(entry.start.repositoryId, entry.start.proof, entry.start.baseHeads);
-          if (!base) fail('remote-base-missing');
-          await journal.validateRemote(entry.prepared!, base!);
-        }
+        else if (prepared.remote && !merge) await journal.validateRemote(prepared, await readBase());
         for (const ref of entry.prepared!.stagedBlobs ?? []) { witness(); acknowledged.add(blobKey(ref)); }
-        const incoming = checkedRestore ?? await journal.receivedInfo(entry.prepared!);
+        const incoming = checked ?? await journal.receivedInfo(prepared);
         checkRequiredCapabilities(entry.start.requiredCapabilities, capabilityUnion(inheritedCapabilities, source!.requiredCapabilitiesForChanges(partHashes), incoming.requiredCapabilities));
         inheritedCapabilities = readRequiredCapabilities(entry.start.requiredCapabilities);
         for (const ref of incoming.blobs) { witness(); acknowledged.add(`${ref.sha256}:${ref.byteLength}`); }
       }
       checkRequiredCapabilities(published.start.requiredCapabilities, capabilityUnion(inheritedCapabilities, source!.requiredCapabilities));
-      const provider = await readProjectScene(source!.read(), this.limits, this.verifier(false, preparation, mode === 'backup', presentBody), { verifyRetainedMedia: this.retainedSelection(source!, acknowledged, localChanges, preparation) });
+      const backup = mode === 'backup';
+      const verifier = this.verifier(false, preparation, backup, presentBody, backup && fs !== this.fs ? fs : undefined);
+      const readScene = () => readProjectScene(source!.read(), this.limits, verifier,
+        { verifyRetainedMedia: this.retainedSelection(source!, acknowledged, localChanges, preparation) });
+      const provider = backup && display && !pending
+        ? await withBackupDisplayRead(fs, display.lease, json({ publication: published.start.transactionId,
+          token: source!.token, proof: source!.proof }), display.capture, readScene)
+        : await readScene();
       const ready = this.providerReady(provider);
       if (mode !== 'localEditRecovery.inspect' && (pending || !ready)) this.verifiedPublications = undefined;
       if (pending && requireReadyPublished && !ready) fail('provider-not-ready');
       return { read: Object.freeze({ state: pending ? 'pending' : ready ? 'ready' : 'repair-required',
         source: source!, provider, publication: published.start.transactionId }), acknowledged, localChanges, commandBase: journalCommandBase(observation),
-        priorPublications: !pending ? [...entries] : undefined, witnessWork, destination: restored?.destination };
+        priorPublications: !pending ? [...entries] : undefined, witnessWork, destination: restored?.destination, backupRoot: mode === 'backup' ? root : undefined };
     } catch (error) {
       if (mode !== 'localEditRecovery.inspect') this.verifiedPublications = undefined;
       if (editingText && error instanceof MetadataSourceError && error.code === 'command-base-changed') throw error;
@@ -313,11 +336,11 @@ export class MetadataProjectSession {
     }
   }
 
-  private async readRecordCandidate(ports: MetadataReadPorts, command: LiveRecordEdit, confirmedTags?: ReadonlyMap<string, PublishedJournalEntry>) {
+  private async readRecordCandidate(ports: MetadataReadPorts, command: LiveRecordEdit, confirmedEdits?: ReadonlyMap<string, PublishedJournalEntry>) {
     const read = this.last, chain = this.verifiedPublications;
     if (!chain || read.state !== 'ready' || !read.source || read.provider?.kind !== 'scene-provider' ||
       !this.acknowledgmentsLoaded || this.retained) return this.readCandidate(undefined, ports, true, false, ports);
-    const journal = new TransactionJournal(ports.fs, this.limits), entries = await journal.entries(confirmedTags);
+    const journal = new TransactionJournal(ports.fs, this.limits), entries = await journal.entries(confirmedEdits);
     if (json(entries) !== json(chain) || observeJournal(entries).pending ||
       (await this.readSceneAppendStates(ports.fs, journal, entries)).length) return fail('command-base-changed');
     await journal.checkRestoredBinding(entries);
@@ -451,8 +474,9 @@ export class MetadataProjectSession {
   }
 
   /** Full current provider/content closure, never only a materialized Caption record. */
-  private async checked(source: ProjectMetadataSource, allowNewEvidence: boolean, firstLease?: object): Promise<ProjectProviderRead> {
-    const provider = await readProjectScene(source.read(), this.limits, this.verifier(allowNewEvidence, undefined, hasBackupLease(this.fs, 'first', firstLease)), {
+  private async checked(source: ProjectMetadataSource, allowNewEvidence: boolean, firstLease?: object,
+    presentBody?: PresentBodyObserver): Promise<ProjectProviderRead> {
+    const provider = await readProjectScene(source.read(), this.limits, this.verifier(allowNewEvidence, undefined, hasBackupLease(this.fs, 'first', firstLease), presentBody), {
       verifyRetainedMedia: allowNewEvidence && !!this.media ? true : this.retainedSelection(source) });
     if (!this.providerReady(provider) || provider.kind !== 'scene-provider' || provider.token !== source.token) fail('provider-not-ready');
     return provider;
@@ -518,10 +542,9 @@ export class MetadataProjectSession {
       const live = isLiveRecordEdit(command) ? command : undefined;
       const ready = this.last.state === 'ready' && this.acknowledgmentsLoaded && !!this.verifiedPublications && !this.retained;
       const chain = this.verifiedPublications;
-      const isTag = live && live.kind !== 'editCaption';
-      const confirmedTags = ready && isTag && this.confirmedTags?.chain === chain ? this.confirmedTags?.entries : undefined;
-      // Only a completed tag edit can carry these entries to the next command.
-      this.confirmedTags = undefined;
+      const confirmedEdits = ready && live && this.confirmedEdits?.chain === chain ? this.confirmedEdits?.entries : undefined;
+      // Only a completed and read-back record edit can carry these entries to the next command.
+      this.confirmedEdits = undefined;
       const commit = live && ready ? selectedTextCommit(this.fs, this.storage, lease) : undefined;
       if (commit && live) {
         const timing = live.kind === 'editCaption' ? 'text' : live.kind === 'createTag' ? 'tag.create' : 'tag.assign';
@@ -529,7 +552,7 @@ export class MetadataProjectSession {
           const textChain = this.last.state === 'ready' && this.acknowledgmentsLoaded && !this.retained ? this.verifiedPublications : undefined;
           await this.measure(`${timing}.slot`, () => assertReviewEditSlot(ports.fs, this.limits, undefined, undefined, textChain));
           const candidate = await this.measure(`${timing}.base`, () => this.readRecordCandidate(ports, live,
-            this.verifiedPublications === chain ? confirmedTags : undefined));
+            this.verifiedPublications === chain ? confirmedEdits : undefined));
           const { state, source, provider } = candidate.read;
           if (state !== 'ready' || !source || !provider || source.token !== expectedToken || !candidate.commandBase) return fail('command-not-ready');
           if (provider.kind !== 'scene-provider' || provider.token !== source.token) return fail('provider-not-ready');
@@ -555,29 +578,27 @@ export class MetadataProjectSession {
         if (candidate.witnessWork === undefined || candidate.witnessWork + 1 > this.limits.maxWork) return fail('retained-media-limit');
         const { transactionId, repositoryId } = transaction.start;
         return commit.write(transactionId, this.repository.documentId(repositoryId), async ports => {
-          if (confirmedTags && this.verifiedPublications !== chain) return fail('command-base-changed');
-          const entries = await this.measure(`${timing}.write-base`, () => new TransactionJournal(ports.fs, this.limits).entries(confirmedTags));
-          if ((confirmedTags && this.verifiedPublications !== chain) || this.retained ||
+          if (confirmedEdits && this.verifiedPublications !== chain) return fail('command-base-changed');
+          const entries = await this.measure(`${timing}.write-base`, () => new TransactionJournal(ports.fs, this.limits).entries(confirmedEdits));
+          if ((confirmedEdits && this.verifiedPublications !== chain) || this.retained ||
             !matchesPublishedBase(entries, priorPublications, 0)) return fail('command-base-changed');
           // Claim the edit only after the fresh on-disk base check succeeds.
           this.adoptRead(candidate);
           this.retained = transaction;
-          const assertConfirmedTags = () => {
-            if (confirmedTags && this.verifiedPublications !== priorPublications) return fail('publication-readback');
+          const assertConfirmedEdits = () => {
+            if (confirmedEdits && this.verifiedPublications !== priorPublications) return fail('publication-readback');
           };
           const completed = await this.commitLiveRecord(ports, entries, candidate.read.source!, prepared, projected, live, transaction,
-            confirmedTags, assertConfirmedTags);
+            confirmedEdits, assertConfirmedEdits);
           const nextLocal = new Set(localChanges).add(completed.hash);
           acceptRecord = () => {
             ports.assertCanAcknowledge();
             if (this.retained !== transaction) return fail('text-commit-state');
-            assertConfirmedTags();
+            assertConfirmedEdits();
             this.retained = null;
             this.adoptRead({ read: completed.read, priorPublications: completed.chain, witnessWork: candidate.witnessWork! + 1, acknowledged, localChanges: nextLocal });
-            if (isTag) {
-              const tags = confirmedTags ?? new Map<string, PublishedJournalEntry>();
-              this.confirmedTags = { chain: completed.chain, entries: tags.set(transactionId, completed.tip) };
-            }
+            const entries = confirmedEdits ?? new Map<string, PublishedJournalEntry>();
+            this.confirmedEdits = { chain: completed.chain, entries: entries.set(transactionId, completed.tip) };
           };
           return completed.read;
         });
@@ -662,7 +683,7 @@ export class MetadataProjectSession {
   }
 
   async retry(): Promise<MetadataSessionRead> { return underWriteLease(this.fs, async () => {
-    this.confirmedTags = undefined;
+    this.confirmedEdits = undefined;
     await assertReviewEditSlot(this.fs, this.limits);
     if ((await this.sceneAppendStates()).length) return fail('scene-append-recovery-required');
     if (this.retained?.liveRecord) {
@@ -797,34 +818,45 @@ export class MetadataProjectSession {
   }
   // One readiness check and its immediate read-only consumer. Never keep a
   // decoded image, a File, or permission to skip a check on the Session.
-  private async backupReady(store: OriginBlobStore, signal?: AbortSignal, lease?: object) {
-    if (!hasBackupLease(this.fs, 'manual', lease)) return { read: await this.outputReady(signal, lease) };
+  private async confirmBackupPlan(plan: Awaited<ReturnType<typeof BackupSourceCapture.prepareCheckpointInput>>,
+    store: OriginBlobStore, lease: object, signal?: AbortSignal, timing?: BackupOutputTiming) {
     const sizes = new Map<string, number>();
     const active = () => {
       signal?.throwIfAborted();
       this.fs.mutationAuthority.assertWorkspaceWriteAuthorized();
       if (!hasBackupLease(this.fs, 'manual', lease)) fail('backup-phase-lease');
     };
-    let collecting = true, expired = false;
-    try {
-      const read = await this.outputReady(signal, lease, (observed, ref) => {
-        if (collecting && observed === store && ref.algorithm === 'sha256' && typeof ref.digest === 'string' &&
-            typeof ref.byteLength === 'number') sizes.set(ref.digest, ref.byteLength);
-      });
+    let input: CheckpointProtection['input'];
+    let expired = false;
+    const present = (owner: Pick<OriginBlobStore, 'openReadOnly'>, ref: JsonObject | StoredBlobRef) => {
+      if (expired || owner !== store) return false;
       active();
-      return { read, close: () => { expired = true; sizes.clear(); },
-        present: (owner: Pick<OriginBlobStore, 'openReadOnly'>, ref: JsonObject | StoredBlobRef) => {
-          if (expired || owner !== store) return false;
-          active();
-          return ref.algorithm === 'sha256' && typeof ref.digest === 'string' && typeof ref.byteLength === 'number' &&
-            sizes.get(ref.digest) === ref.byteLength;
-        },
-      };
-    } finally { collecting = false; }
+      return ref.algorithm === 'sha256' && typeof ref.digest === 'string' && typeof ref.byteLength === 'number' &&
+        sizes.get(ref.digest) === ref.byteLength;
+    };
+    try {
+      const candidate = await this.outputCandidate(signal, lease, (observed, ref) => {
+        if (observed === store && ref.algorithm === 'sha256' && typeof ref.digest === 'string' &&
+            typeof ref.byteLength === 'number') sizes.set(ref.digest, ref.byteLength);
+      }, { captureEvidence: true, timing, inspect: async current => { input = current.input; } });
+      active();
+      if (!input) return fail('backup-input-missing');
+      const capture = await plan.confirm(present, input);
+      active();
+      return { capture, read: candidate.read, bases: input.table };
+    } finally {
+      expired = true;
+      sizes.clear();
+    }
   }
 
-  private async outputReady(signal?: AbortSignal, manualLease?: object, presentBody?: PresentBodyObserver) {
-    this.confirmedTags = undefined;
+  private async outputReady(signal?: AbortSignal, manualLease?: object) {
+    return this.adoptRead(await this.outputCandidate(signal, manualLease));
+  }
+
+  private async outputCandidate(signal?: AbortSignal, manualLease?: object, presentBody?: PresentBodyObserver,
+    checkpoint?: { captureEvidence: boolean; timing?: BackupOutputTiming; ownId?: string; inspect(current: CheckpointProtection): Promise<void> }) {
+    this.confirmedEdits = undefined;
     let candidate: Awaited<ReturnType<MetadataProjectSession['readCandidate']>> | undefined;
     await withMetadataRead(this.fs, this.storage, async ports => {
       const { fs } = ports;
@@ -832,7 +864,9 @@ export class MetadataProjectSession {
         await withReceiveJobDiscovery(fs, this.receiveStore(), this.limits, async (rows, entries) => {
           await assertReviewEditSlot(fs, this.limits, undefined, integrity, undefined, entries);
           candidate = await this.readCandidate(integrity, ports, false, false, undefined, entries,
-            hasBackupLease(this.fs, 'manual', manualLease) ? 'backup' : 'ordinary', presentBody); integrity.assertOwner(fs, this.limits);
+            hasBackupLease(this.fs, 'manual', manualLease) ? 'backup' : 'ordinary', presentBody,
+            checkpoint && manualLease ? { lease: manualLease, capture: checkpoint.captureEvidence } : undefined);
+          integrity.assertOwner(fs, this.limits);
           const read = candidate.read; if (read.state !== 'ready' || !read.source || !read.publication) return fail('output-not-ready');
           for (const row of rows) {
             const observed = await row.read();
@@ -840,25 +874,39 @@ export class MetadataProjectSession {
             if (observed.state !== 'started' || !observed.kinds.some(kind => ['baseRecorded', 'contributionPublished', 'contributionAlreadyPresent', 'cleanPublished', 'cancelled'].includes(kind))) return fail('output-receive-pending');
             integrity.assertOwner(fs, this.limits);
           }
+          if (checkpoint) {
+            if (!hasBackupLease(this.fs, 'manual', manualLease) || candidate.backupRoot === undefined) return fail('backup-phase-lease');
+            const proof = structuredClone(read.source.proof), bases = new WorkspaceBaseStore(fs, this.limits, proof, manualLease);
+            // The exclusive slot scan already admits every workspace, including
+            // its completion proof. Use that observation only in this same read.
+            const outputs = await measureBackupOutput(checkpoint.timing, checkpoint.captureEvidence ? 'slot-before' : 'slot-finish',
+              () => this.assertOutputSlot(checkpoint.ownId, fs, manualLease));
+            await checkpoint.inspect(await bases.checkpointProtection(entries, candidate.backupRoot, checkpoint.captureEvidence, outputs));
+            integrity.assertOwner(fs, this.limits);
+          }
         }, integrity);
       }, this.timing && (milliseconds => { try { this.timing?.('metadata.output.archive-inspect', milliseconds); } catch { /* Diagnostics have no authority. */ } }));
-    });
+    }, checkpoint && manualLease ? { manualPreparation: manualLease } : undefined);
     if (!candidate) return fail('output-not-ready');
     signal?.throwIfAborted(); this.fs.mutationAuthority.assertEditable();
-    return this.adoptRead(candidate);
+    // Keep only the state used by adoptRead. In particular the restored
+    // source and evidence bytes must not live through archive creation.
+    const { read, acknowledged, localChanges, priorPublications, witnessWork } = candidate;
+    return { read, acknowledged, localChanges, priorPublications, witnessWork };
   }
-  private async captureBackup(lease: object, read: MetadataSessionRead, expectedToken: string, store: OriginBlobStore, signal?: AbortSignal,
-    present?: (owner: Pick<OriginBlobStore, 'openReadOnly'>, ref: StoredBlobRef) => boolean) {
-    this.confirmedTags = undefined;
+  private async captureBackup(lease: object, read: MetadataSessionRead, expectedToken: string, store: OriginBlobStore, signal?: AbortSignal, timing?: BackupOutputTiming) {
+    this.confirmedEdits = undefined;
     const source = read.source!;
     if (hasBackupLease(this.fs, 'manual', lease)) {
-      const capture = await withMetadataRead(this.fs, this.storage, ({ fs }) =>
-        BackupSourceCapture.prepareCheckpointInput(read, expectedToken, new WorkspaceBaseStore(fs, this.limits, source.proof),
-          store, this.limits, signal, present));
-      signal?.throwIfAborted(); this.fs.mutationAuthority.assertEditable();
-      if (!hasBackupLease(this.fs, 'manual', lease)) return fail('backup-phase-lease');
+      const assertOwner = () => {
+        this.fs.mutationAuthority.assertWorkspaceWriteAuthorized();
+        if (!hasBackupLease(this.fs, 'manual', lease)) fail('backup-phase-lease');
+      };
+      const capture = await BackupSourceCapture.prepareCheckpointInput(read, expectedToken, store, this.limits, assertOwner, signal);
+      signal?.throwIfAborted(); assertOwner();
       return capture;
     }
+    await measureBackupOutput(timing, 'slot-before', () => this.assertOutputSlot(undefined, this.fs, lease));
     const observed = await withMetadataRead(this.fs, this.storage, async ports => {
       let candidate: Awaited<ReturnType<MetadataProjectSession['readCandidate']>> | undefined;
       const capture = await BackupSourceCapture.prepareManualOutput({ read: async () => {
@@ -914,16 +962,20 @@ export class MetadataProjectSession {
   private async assertOutputSlot(ownId?: string, owner = this.fs, manualLease?: object) {
     if (!manualLease) this.invalidateBackupHistory();
     const excluded = ownId, limits = { ...this.limits };
+    const outputs: { job: WorkspaceOutputJob; kinds: readonly string[] }[] = [];
     return withMetadataRead(owner, undefined, ({ fs }) => withOutputJobDiscovery(fs, limits, async rows => {
       for (const row of rows) {
-        if (row.key.id === excluded) continue;
-        if (row.key.kind === 'backup' && BackupOutputJob.previouslyCompleted(owner, manualLease, row.key.id)) continue;
+        if (row.key.id === excluded && (!manualLease || row.key.kind === 'backup')) continue;
+        if (row.key.kind === 'backup' && BackupOutputJob.previouslyCompleted(this.fs, manualLease, row.key.id)) continue;
         const observation = await row.read(), state = observation.state;
         if (state === 'abandoned') continue;
         if (state !== 'started') return fail('output-pending');
         if (observation.state !== 'started' || !observation.kinds.some(kind => kind === 'cancelled' ||
           kind === (row.key.kind === 'workspace' ? 'baseRecorded' : 'artifactVerified'))) return fail('output-pending');
+        if (manualLease && observation.job instanceof WorkspaceOutputJob)
+          outputs.push({ job: observation.job, kinds: observation.kinds });
       }
+      return outputs;
     }, manualLease));
   }
   private async finishContributionOutput(job: ContributionOutputJob, store: OriginBlobStore, signal?: AbortSignal) {
@@ -967,20 +1019,83 @@ export class MetadataProjectSession {
     });
   }
 
-  private async finishBackupOutput(job: BackupOutputJob, store: OriginBlobStore, signal?: AbortSignal, timing?: BackupOutputTiming, immediateFile = false, manualLease?: object) {
-    job.assertOwner(this.fs);
-    const ready = await measureBackupOutput(timing, 'ready-finish', () => this.backupReady(store, signal, manualLease));
-    const current = ready.read;
+  /** This job has just confirmed the full inventory before persisting inputs.
+   * Keep its next display candidate private until the writer reopens every
+   * matching body and the closed archive is independently verified. */
+  private async archiveCandidate(job: BackupOutputJob, store: OriginBlobStore, lease: object, publication: string,
+    signal?: AbortSignal, timing?: BackupOutputTiming) {
+    const sizes = new Map(job.manifest().blobs.map(b => [b.sha256, b.byteLength]));
+    const active = () => {
+      signal?.throwIfAborted();
+      this.fs.mutationAuthority.assertWorkspaceWriteAuthorized();
+      if (!hasBackupLease(this.fs, 'manual', lease)) fail('backup-phase-lease');
+    };
+    active();
     try {
-      if (json(current.source!.proof) !== json(job.source.proof)) return fail('output-lineage');
-      await measureBackupOutput(timing, 'slot-finish', () => this.assertOutputSlot(job.id, this.fs, manualLease));
-      await measureBackupOutput(timing, 'protection-finish', () => validateOutputProtection(this.fs, job, {
-        inspect: async ref => ready.present?.(store, ref) ? 'verified-present' : store.inspect(ref),
-      }, this.limits));
-    } finally { ready.close?.(); }
+      const candidate = await this.outputCandidate(signal, lease, {
+        hasVerified: (owner, ref) => {
+          if (owner !== store || ref.algorithm !== 'sha256' || typeof ref.digest !== 'string' ||
+            typeof ref.byteLength !== 'number' || sizes.get(ref.digest) !== ref.byteLength) return false;
+          active();
+          store.assertReadSize(ref, { maxBlobBytes: PACKAGE_LIMITS.blobBytes,
+            maxChunkBytes: PACKAGE_LIMITS.chunkBytes, maxChunks: PACKAGE_LIMITS.streamChunks });
+          return true;
+        },
+      }, {
+        captureEvidence: false, timing, ownId: job.id,
+        inspect: async basis => {
+          await measureBackupOutput(timing, 'protection-finish', () => validateArchiveCoverage(this.fs, job, this.limits, basis));
+        },
+      });
+      active();
+      if (candidate.read.publication !== publication || candidate.read.source?.token !== job.source.token ||
+          json(candidate.read.source.proof) !== json(job.source.proof)) return fail('output-stale');
+      return candidate;
+    } finally { sizes.clear(); }
+  }
+
+  private async finishBackupOutput(job: BackupOutputJob, store: OriginBlobStore, signal?: AbortSignal, timing?: BackupOutputTiming,
+    immediateFile = false, checkpoint?: { lease: object; publication: string }) {
+    job.assertOwner(this.fs);
+    const manualLease = checkpoint?.lease;
+    // §32. When delivering immediately from a single selected destination,
+    // inspect the live history again at handoff. Generate only from fixed inputs.
+    const prepared = await measureBackupOutput(timing, 'ready-finish', async () => {
+      if (!checkpoint) {
+        const candidate = await this.outputCandidate(signal);
+        const current = this.adoptRead(candidate);
+        if (json(current.source!.proof) !== json(job.source.proof)) return fail('output-lineage');
+        await measureBackupOutput(timing, 'slot-finish', () => this.assertOutputSlot(job.id));
+        await measureBackupOutput(timing, 'protection-finish', () => validateOutputProtection(this.fs, job, store, this.limits));
+        return candidate;
+      }
+      signal?.throwIfAborted();
+      if (immediateFile && await job.confirmInventory(checkpoint.lease)) return;
+      return this.archiveCandidate(job, store, checkpoint.lease, checkpoint.publication, signal, timing);
+    });
     let file: BackupFileHandoff | undefined;
     await measureBackupOutput(timing, 'job', () => job.generate(store, signal, timing, immediateFile ? next => { file = next; } : undefined, manualLease));
-    if (file) await measureBackupOutput(timing, 'handoff-protection', () => validateOutputProtection(this.fs, job, store, this.limits));
+    const verified = file;
+    const candidate = verified ? await measureBackupOutput(timing, 'handoff-protection', async () => {
+      if (!checkpoint) {
+        await validateOutputProtection(this.fs, job, store, this.limits);
+        return prepared;
+      }
+      // This invocation just verified the closed ZIP and its receipt. Reopen
+      // the protected history, not the device copies already inside that ZIP.
+      if (verified.id !== job.id || verified.token !== job.source.token || verified.blob.size !== verified.archive.byteLength)
+        return fail('output-readback');
+      if (!prepared) return this.archiveCandidate(job, store, checkpoint.lease, checkpoint.publication, signal, timing);
+      await withMetadataRead(this.fs, undefined, async ({ fs }) => {
+        const bases = new WorkspaceBaseStore(fs, this.limits, structuredClone(job.source.proof), checkpoint.lease);
+        await validateArchiveCoverage(this.fs, job, this.limits, await bases.freshCheckpointProtection());
+      }, { manualReadback: checkpoint.lease });
+      return prepared;
+    }) : prepared;
+    if (!candidate) {
+      signal?.throwIfAborted();
+      return fail('output-readback');
+    }
     // The manifest includes retained base evidence; source flags alone are not
     // enough to describe the actual file's reader/privacy requirements.
     const manifest = job.manifest(), names = hasEditorCapability(manifest.requiredCapabilities);
@@ -989,43 +1104,69 @@ export class MetadataProjectSession {
       ...(names ? { includesDeclaredEditorNames: true, requiresEditorAttributionReader: true } : {}),
       ...(hasPortableMediaCapability(manifest.requiredCapabilities) ? { requiresPortableMediaReader: true } : {}),
       ...(hasScenePlacementCapability(manifest.requiredCapabilities) ? { requiresScenePlacementReader: true } : {}) });
-    return { id: job.id, read: current, output, file };
+    const adopt = checkpoint && (() => this.adoptRead(candidate));
+    return { id: job.id, read: candidate.read, output, file, adopt };
   }
   async createManualCheckpoint(expectedToken: string, label: string | undefined, store: OriginBlobStore, version: string, signal?: AbortSignal, timing?: BackupOutputTiming,
     observePresentation?: BackupPresentationObserver, observeFile?: BackupFileObserver) {
     checkedBackupLabel(label);
     let commitHistory: (() => void) | undefined;
+    let adopt: (() => void) | undefined;
     const result = await underWriteLease(this.fs, async lease => {
       commitHistory = this.backupHistory.begin(this.fs, lease);
-      const ready = await measureBackupOutput(timing, 'ready-before', () => this.backupReady(store, signal, lease));
-      const { read } = ready;
-      let capture: BackupSourceCapture;
-      try {
-        if (read.source!.token !== expectedToken) return fail('output-stale');
-        await measureBackupOutput(timing, 'slot-before', () => this.assertOutputSlot(undefined, this.fs, lease));
-        capture = await measureBackupOutput(timing, 'capture', () => this.captureBackup(lease, read, expectedToken, store, signal, ready.present));
-      } finally { ready.close?.(); }
-      const bases = new WorkspaceBaseStore(this.fs, this.limits, read.source!.proof);
-      const job = BackupOutputJob.prepare(this.fs, capture, this.limits, version, label);
-      await measureBackupOutput(timing, 'protection-before', () => {
-        // The leased input preparation just opened every captured body, checked
-        // its receipt and verified its size against the archive limits. Only
-        // this first protection pass can share those exact observations.
-        if (!hasBackupLease(this.fs, 'manual', lease)) return validateOutputProtection(this.fs, job, store, this.limits);
-        const sizes = new Map(capture.blobs.map(body => [body.sha256, body.byteLength]));
-        return validateOutputProtection(this.fs, job, {
-          inspect: async ref => ref.algorithm === 'sha256' && typeof ref.digest === 'string' &&
-            typeof ref.byteLength === 'number' && sizes.get(ref.digest) === ref.byteLength
-            ? 'verified-present' : store.inspect(ref),
-        }, this.limits);
+      const manual = hasBackupLease(this.fs, 'manual', lease);
+      const read = await measureBackupOutput(timing, 'ready-before', async () => {
+        signal?.throwIfAborted();
+        const last = this.last;
+        if (manual && !this.retained && this.acknowledgmentsLoaded && this.verifiedPublications &&
+            last.state === 'ready' && last.publication && last.source?.token === expectedToken &&
+            last.provider?.kind === 'scene-provider' && last.provider.token === expectedToken) return last;
+        if (manual) return (await this.outputCandidate(signal, lease)).read;
+        return this.outputReady(signal, lease);
       });
-      const current = await measureBackupOutput(timing, 'ready-final', () => this.outputReady(signal, lease));
-      if (current.source!.token !== expectedToken || current.publication !== capture.publication ||
-          json(current.source!.proof) !== json(capture.proof) || json(await bases.snapshot()) !== json(job.frozenBases())) return fail('output-stale');
+      if (read.source!.token !== expectedToken) return fail('output-stale');
+      const plan = await measureBackupOutput(timing, 'capture', () => this.captureBackup(lease, read, expectedToken, store, signal, timing));
+      const prepare = async (capture: BackupSourceCapture) => {
+        const job = BackupOutputJob.prepare(this.fs, capture, this.limits, version, label);
+        await measureBackupOutput(timing, 'protection-before', async () => {
+          if (!manual) return validateOutputProtection(this.fs, job, store, this.limits);
+          job.assertOwner(this.fs);
+          if (job.source.token !== capture.token || json(job.source.proof) !== json(capture.proof) ||
+              json(job.manifest().blobs) !== json(capture.blobs)) fail('output-frozen-inventory');
+        });
+        return job;
+      };
+      // Only a new leased checkpoint can bind the plan to the body observations
+      // of this final read. Standalone captures keep their own preflight.
+      const standalone = plan instanceof BackupSourceCapture ? await prepare(plan) : undefined;
+      const job = await measureBackupOutput(timing, 'ready-final', async () => {
+        const { read: current, capture, bases } = plan instanceof BackupSourceCapture
+          ? { read: await this.outputReady(signal, lease), capture: plan,
+              bases: await new WorkspaceBaseStore(this.fs, this.limits, read.source!.proof).snapshot() }
+          : await this.confirmBackupPlan(plan, store, lease, signal, timing);
+        if (current.source!.token !== expectedToken || capture.token !== expectedToken || current.publication !== capture.publication ||
+            json(current.source!.proof) !== json(capture.proof)) return fail('output-stale');
+        const candidate = standalone ?? await prepare(capture);
+        if (json(bases) !== json(candidate.frozenBases())) return fail('output-stale');
+        return candidate;
+      });
       signal?.throwIfAborted(); this.fs.mutationAuthority.assertWorkspaceWriteAuthorized();
-      await measureBackupOutput(timing, 'persist', () => job.persist(timing, lease));
-      return measureBackupOutput(timing, 'finish', () => this.finishBackupOutput(job, store, signal, timing, !!observeFile, lease));
-    }, () => { if (!signal?.aborted) commitHistory?.(); });
+      const checkpointLease = manual ? lease : undefined;
+      await measureBackupOutput(timing, 'persist', () => job.persist(timing, checkpointLease));
+      const checkpoint = checkpointLease && { lease: checkpointLease, publication: read.publication! };
+      const finished = await measureBackupOutput(timing, 'finish', () => this.finishBackupOutput(job, store, signal, timing, !!observeFile, checkpoint));
+      adopt = finished.adopt;
+      return finished;
+    }, () => {
+      if (signal?.aborted) return;
+      commitHistory?.();
+      adopt?.();
+    }, 'manualBackup').catch(error => {
+      // A failed attempt cannot seed the next preflight or editor shortcut.
+      this.verifiedPublications = undefined;
+      this.confirmedEdits = undefined;
+      throw error;
+    });
     // The actual final ready read is observed only after the outer write fence
     // succeeds. A failed/closing command cannot seed its display successor.
     if (!signal?.aborted) { try { observePresentation?.(result.read, result.output); } catch { /* Presentation has no authority over the completed output. */ } }
@@ -1488,7 +1629,7 @@ export class MetadataProjectSession {
   private async commitLiveRecord(ports: TextCommitPorts, entries: JournalEntry[], base: ProjectMetadataSource,
     next: ProjectMetadataSource, provider: Extract<ProjectProviderRead, { kind: 'scene-provider' }>,
     command: LiveRecordEdit, transaction: { start: JournalStart; parts: Uint8Array[] },
-    confirmedTags: ReadonlyMap<string, PublishedJournalEntry> | undefined, assertConfirmedTags: () => void) {
+    confirmedEdits: ReadonlyMap<string, PublishedJournalEntry> | undefined, assertConfirmedEdits: () => void) {
     const { fs, factory } = ports, { start, parts } = transaction;
     const journal = new TransactionJournal(fs, this.limits), repository = new MetadataRepository(fs, factory, this.limits);
     const observation = observeJournal(entries), prior = journalCommandBase(observation);
@@ -1506,8 +1647,8 @@ export class MetadataProjectSession {
     await this.measure('resume.publish', () => journal.publish(prepared, next));
     await ports.advance('readback');
     const { chain, tip } = await this.measure('resume.published-readback', async () => {
-      assertConfirmedTags();
-      const chain = await journal.entries(confirmedTags), tip = chain.at(-1);
+      assertConfirmedEdits();
+      const chain = await journal.entries(confirmedEdits), tip = chain.at(-1);
       if (!matchesPublishedBase(chain, entries, 1) || !tip?.publication || !tip.prepared ||
         json(tip.start) !== json(start) ||
         tip.publication.exactChangeSetDigest !== prepared.exactChangeSetDigest || json(tip.publication.heads) !== json(next.heads) ||
@@ -1516,7 +1657,7 @@ export class MetadataProjectSession {
       const [savedPart] = await journal.validateParts(tip.prepared);
       if (!savedPart || !equalBytes(savedPart, storedPart)) return fail('publication-readback');
       await repository.confirmPublishedEdit(start.repositoryId, start.baseHeads, next.heads, savedPart);
-      assertConfirmedTags();
+      assertConfirmedEdits();
       return { chain, tip: tip as PublishedJournalEntry };
     });
     const read = Object.freeze({ state: 'ready' as const, source: next, provider, publication: start.transactionId });
@@ -1524,10 +1665,11 @@ export class MetadataProjectSession {
   }
 
   private async resume(receiveJob?: ReceiveJob, restoreJob?: BackupRestoreJob, reviewCopy?: ReviewCopyInputJob, firstRestoreLease?: object): Promise<MetadataSessionRead> {
-    this.confirmedTags = undefined;
+    this.confirmedEdits = undefined;
     const fs = this.fs, repository = this.repository;
     const journal = firstRestoreLease ? new TransactionJournal(fs, this.limits, firstRestoreLease) : this.journal;
     const entries = await journal.entries(), pending = observeJournal(entries).pending;
+    if (firstRestoreLease && (entries.length || !hasBackupLease(fs, 'first', firstRestoreLease))) fail('restore-not-empty');
     if (!this.acknowledgmentsLoaded && entries.some(e => e.publication)) {
       await this.read();
       if (!this.acknowledgmentsLoaded) return fail('retained-media-witness');
@@ -1542,12 +1684,15 @@ export class MetadataProjectSession {
       if (!restoreJob || restoreJob.id !== transactionId || !this.media) return fail('restore-job-recovery-required');
       await restoreJob.assertStaging(this.fs, this.storage);
     }
+    const newRestore = !!firstRestoreLease && this.retained?.start.purpose === 'restoreBackup';
+    // Both collision checks see the same fresh listing of this empty destination.
+    const packages = newRestore ? Object.freeze(await fs.list(workspacePackageRoot(fs))) : undefined;
     if (transactionId && ((pending?.start ?? this.retained?.start)?.purpose === 'importWorkspace' ||
       (pending?.start ?? this.retained?.start)?.purpose === 'importClean' ||
       !!pending?.prepared?.remote && isContributionRemote(pending.prepared.remote) ||
       !!this.retained?.remote && isContributionRemote(this.retained.remote.proof) ||
-      (await ContributionReceiveJob.ids(fs)).includes(transactionId) ||
-      (await WorkspaceReceiveJob.ids(fs)).includes(transactionId))) {
+      (await ContributionReceiveJob.ids(fs, packages)).includes(transactionId) ||
+      (await WorkspaceReceiveJob.ids(fs, packages)).includes(transactionId))) {
       if (!receiveJob || receiveJob.id !== transactionId || !this.media?.inventory) return fail('receive-job-recovery-required');
       receiveJob.assertOwner(this.fs);
     }
@@ -1560,9 +1705,10 @@ export class MetadataProjectSession {
       }
       const predecessor = observeJournal(entries).terminal?.start.transactionId ?? null;
       if (predecessor !== this.retained.start.predecessor) fail('retry-predecessor');
+      let stagedSource: ProjectMetadataSource | undefined;
       if (this.retained.modelFacts) {
         const { plan, next } = this.retained.modelFacts;
-        await this.journal.begin(this.retained.start);
+        await journal.begin(this.retained.start);
         if (pending?.prepared) fail('model-facts-after-prepared');
         if (['importWorkspace', 'restoreBackup', 'importClean', 'copyReview'].includes(this.retained.start.purpose)) {
           if (plan.baseToken !== null || next.token !== plan.finalToken) fail('model-facts-base');
@@ -1570,7 +1716,11 @@ export class MetadataProjectSession {
           const base = await this.repository.read(this.retained.start.repositoryId, this.retained.start.proof, this.retained.start.baseHeads);
           if (!base || base.token !== plan.baseToken || next.token !== plan.finalToken) fail('model-facts-base');
         }
-        await this.measure('resume.model-stage', () => plan.stage(firstRestoreLease)); await this.measure('resume.staged-content', () => this.checked(next, false, firstRestoreLease));
+        await this.measure('resume.model-stage', () => plan.stage(firstRestoreLease));
+        // Fresh restores already have to inspect these exact originals immediately
+        // after verifying the staged bodies. Keep that later, stricter check.
+        if (newRestore && this.retained.stagedBlobs?.length) stagedSource = next;
+        else await this.measure('resume.staged-content', () => this.checked(next, false, firstRestoreLease));
         delete this.retained.modelFacts; // Prepared/cold recovery can only verify already stored facts.
       }
       if (this.retained.introduction) {
@@ -1583,10 +1733,24 @@ export class MetadataProjectSession {
         this.retained.parts = durable.changesForPreparedEdit(next);
         delete this.retained.introduction; // From here, retry can only replay these originals.
       }
-      await this.measure('resume.before-journal-bodies', async () => this.verifyDelta(this.retained!.stagedBlobs, this.retained!.stagedBlobs?.length ? await this.mediaVerificationContext(this.retained!.start, this.retained!.parts, restoreJob?.inspection.description.mediaRecords) : undefined));
-      if (this.retained.stagedBlobs?.length) {
+      const { start: retainedStart, stagedBlobs, parts: retainedParts } = this.retained;
+      const archivedMedia = restoreJob?.inspection.description.mediaRecords;
+      const combineBeforeJournal = stagedSource && firstRestoreLease && stagedBlobs?.length &&
+        !hasPortableMediaCapability(retainedStart.requiredCapabilities) &&
+        archivedMedia?.every(record => record.portableDisplay === undefined);
+      if (!combineBeforeJournal) {
+        await this.measure('resume.before-journal-bodies', async () => this.verifyDelta(stagedBlobs,
+          stagedBlobs?.length ? await this.mediaVerificationContext(retainedStart, retainedParts, archivedMedia) : undefined));
+      }
+      if (stagedBlobs?.length) {
         if (['importWorkspace', 'restoreBackup', 'importClean', 'copyReview'].includes(this.retained.start.purpose)) {
-          await this.checked(ProjectMetadataSource.reopen(this.retained.parts, this.retained.start.proof, this.limits), false, firstRestoreLease);
+          const reopened = ProjectMetadataSource.reopen(this.retained.parts, this.retained.start.proof, this.limits);
+          if (stagedSource && (reopened.token !== stagedSource.token || json(reopened.proof) !== json(stagedSource.proof) ||
+            !hasBackupLease(fs, 'first', firstRestoreLease))) fail('restore-inventory-changed');
+          if (combineBeforeJournal) {
+            await this.checkRestoreContent(reopened, stagedBlobs, undefined, firstRestoreLease,
+              'resume.before-journal-bodies', 'resume.before-journal-content');
+          } else await this.measure('resume.before-journal-content', () => this.checked(reopened, false, firstRestoreLease));
         } else {
           const stored = await this.repository.read(this.retained.start.repositoryId, this.retained.start.proof);
           if (!stored) return fail('journal-base-missing');
@@ -1668,7 +1832,18 @@ export class MetadataProjectSession {
     if (['initialize', 'localCommand', 'importClean', 'copyReview', 'appendScene'].includes(start.purpose))
       for (const part of prepared.changes) { witness(); this.acknowledgedLocalChanges.add(part.expectedChangeHash); }
     // Exact pending changes can coexist with legitimate extra local heads; never rebase or choose a winner.
-    await this.measure('resume.final-content', () => this.checked(next, false, firstRestoreLease));
+    const assertFirstInventory = () => {
+      if (!first || !restoreJob || !hasBackupLease(this.fs, 'first', firstRestoreLease) ||
+        json(first.bodyRefs) !== json(restoreJob.inventory()) ||
+        json(first.mediaRecords) !== json(restoreJob.inspection.description.mediaRecords)) fail('restore-inventory-changed');
+    };
+    const combineBeforePersist = first && covered && firstRestoreLease && restoreJob && !hasPortableMediaCapability(start.requiredCapabilities);
+    if (combineBeforePersist) {
+      assertFirstInventory();
+      await this.checkRestoreContent(next, first.bodyRefs.map(ref => ({ ...ref })), first.mediaRecords, firstRestoreLease,
+        'resume.restore-bodies', 'resume.final-content');
+      assertFirstInventory();
+    } else await this.measure('resume.final-content', () => this.checked(next, false, firstRestoreLease));
     if (base && start.purpose === 'localCommand') {
       // With the checked base as the loaded document, next is exactly this
       // append. A recovery with other loaded heads still needs its own base.
@@ -1677,10 +1852,9 @@ export class MetadataProjectSession {
     }
     if (receiveJob) await this.media!.inventory!(await receiveJob.inventory());
     if (reviewCopy) await this.media!.inventory!(await reviewCopy.inventory());
-    if (restoreJob) await this.measure('resume.restore-bodies', async () => {
+    if (restoreJob && !combineBeforePersist) await this.measure('resume.restore-bodies', async () => {
       if (first) {
-        if (!hasBackupLease(this.fs, 'first', firstRestoreLease) || json(first.bodyRefs) !== json(restoreJob.inventory()) ||
-          json(first.mediaRecords) !== json(restoreJob.inspection.description.mediaRecords)) return fail('restore-inventory-changed');
+        assertFirstInventory();
         await this.media!.verify(first.bodyRefs.map(ref => ({ ...ref })), first.mediaRecords);
       } else await this.media!.verify(restoreJob.inventory(), restoreJob.inspection.description.mediaRecords);
     });
@@ -1702,6 +1876,31 @@ export class MetadataProjectSession {
     const read = await this.measure('resume.published-readback', () => this.read());
     if (read.state !== 'ready' || read.source?.token !== stored!.token) fail('publication-readback');
     return read;
+  }
+  /** A successful full read covers presence only until this inspection ends, never across a write. */
+  private async checkRestoreContent(source: ProjectMetadataSource, refs: readonly JsonObject[],
+    media: readonly JsonObject[] | undefined, lease: object, bodiesStage: string, contentStage: string) {
+    const assertLive = () => {
+      if (!hasBackupLease(this.fs, 'first', lease)) fail('restore-inventory-changed');
+    };
+    assertLive();
+    const verified = new Set<string>();
+    let owner: OriginBlobStore | undefined;
+    try {
+      await this.measure(bodiesStage, () => this.media!.verify(refs, media, (store, ref) => {
+        if (owner && owner !== store) fail('restore-inventory-changed');
+        owner = store;
+        verified.add(json(ref));
+      }));
+      assertLive();
+      await this.measure(contentStage, () => this.checked(source, false, lease, {
+        hasVerified: (store, ref) => owner === store && verified.has(json(ref))
+      }));
+      assertLive();
+    } finally {
+      verified.clear();
+      owner = undefined;
+    }
   }
   private async mediaVerificationContext(start: JournalStart, parts: readonly Uint8Array[], archived: readonly JsonObject[] = []) {
     if (!hasPortableMediaCapability(start.requiredCapabilities)) return undefined;

@@ -15,7 +15,7 @@ import { PersistentContentVerifier, type ContentEvidenceTiming } from '../projec
 import { blobInventory } from '../projectMetadata/blobInventory';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import type { MetadataMediaPort } from '../projectMetadata/session';
-import { digestOwned, newId, runBoundedWorkers, textPreparationFS, withBackupPhase, type MetadataReadPorts } from '../projectMetadata/persistence';
+import { digestOwned, newId, runBoundedWorkers, backupInspectionFS, textPreparationFS, withBackupPhase, type MetadataReadPorts } from '../projectMetadata/persistence';
 import type { StoredBlobRef } from '../projectMetadata/blobStore';
 import { inspectFreshValidationGlb, inspectOwnedRestoreGlb, RestoredTextureChecks, type TextureInspection, type ValidatedGlb } from './glb';
 import { inspectOccurrenceGlb, inspectOccurrenceJpegGlb } from './glbOccurrences';
@@ -54,6 +54,7 @@ export async function readValidationBody(file: WorkspaceReadableFile, maxBytes: 
 /** Actual saved-content executor. A fixture/native profile cannot authorize this path. */
 export class ValidationContent implements MetadataMediaPort {
   private restoredTextures?: TextureInspection;
+  private firstEvidence = false;
   /** Scoped to an isolated backup destination. No authority survives initialization. */
   async withFirstRestoreTextures<T>(initialize: () => Promise<T>, mode?: 'structure'): Promise<T> {
     if (this.restoredTextures) throw Error('復元の処理が進行中です。');
@@ -68,6 +69,7 @@ export class ValidationContent implements MetadataMediaPort {
       if (!live) return action(this);
       const scoped = new ValidationContent(files, this.store, this.policy, this.decode, live, this.jpeg, this.photo, this.mediaDecoders);
       scoped.restoredTextures = this.restoredTextures;
+      scoped.firstEvidence = true;
       return action(scoped);
     });
   }
@@ -185,10 +187,10 @@ export class ValidationContent implements MetadataMediaPort {
   async image(record: JsonObject, readOnly = false, use?: 'preview'): Promise<Uint8Array<ArrayBuffer>> {
     return (await this.imageBodies(record, readOnly, readOnly && use === 'preview')).source;
   }
-  private async imageBodies(record: JsonObject, readOnly: boolean, forDisplay = false) {
+  private async imageBodies(record: JsonObject, readOnly: boolean, forDisplay = false, inspected?: WorkspaceReadableFile) {
     await this.checkRead?.();
     const blob = this.imageDeclaration(record);
-    const bytes = await readValidationBody(await (readOnly ? this.store.openReadOnly(blob) : this.store.open(blob)), this.limits.maxFileBytes);
+    const bytes = await readValidationBody(inspected ?? await (readOnly ? this.store.openReadOnly(blob) : this.store.open(blob)), this.limits.maxFileBytes);
     const display = portableDisplay(record);
     let raster = bytes;
     if (display) {
@@ -333,7 +335,8 @@ export class ValidationContent implements MetadataMediaPort {
     const result = await this.verifier(true).verify({ token, fact: 'media', records: [record], context: {} }) as { outcome: string };
     if (result.outcome !== 'verified') return fileError('追加するメディアの保存を確認できません。');
   }
-  async verify(blobs: readonly JsonObject[], mediaRecords: readonly JsonObject[] = []): Promise<void> {
+  async verify(blobs: readonly JsonObject[], mediaRecords: readonly JsonObject[] = [],
+    onVerified?: (store: OriginBlobStore, ref: JsonObject) => void): Promise<void> {
     const requested = new Set(blobs.map(canonical)), byRef = new Map<string, JsonObject[]>(), seen = new Set<string>(), legacyRefs = new Set<string>();
     let work = 0;
     for (const record of mediaRecords) {
@@ -392,6 +395,7 @@ export class ValidationContent implements MetadataMediaPort {
     for (const record of serialRecords) await this.image(record);
     await runBoundedWorkers(parallelBlobs, 4, verifyBlob);
     for (const blob of serialBlobs) await verifyBlob(blob);
+    if (onVerified && byRef.size === 0) for (const ref of blobs) onVerified(this.store, ref);
   }
   async inventory(blobs: readonly JsonObject[]): Promise<void> {
     await runBoundedWorkers(blobs, 4, async blob => {
@@ -403,18 +407,30 @@ export class ValidationContent implements MetadataMediaPort {
     return this.verifier(false, undefined, preparation).hasEvidence({ token: 'retained-media', fact: 'media', records: [record], context: {} });
   }
   verifier(allowNewEvidence: boolean, timing?: ContentEvidenceTiming, preparation?: MetadataReadPorts, singleReceipt = false,
-    presentBody?: Parameters<typeof blobInventory>[3]): PersistentContentVerifier {
+    presentBody?: Parameters<typeof blobInventory>[3], backupReader?: ProjectWorkspaceFS): PersistentContentVerifier {
     if (preparation && allowNewEvidence) throw Error('text-preparation-read-only');
-    const fs = preparation ? textPreparationFS(this.fs, preparation) : this.fs;
+    if (backupReader && (allowNewEvidence || preparation || !singleReceipt)) throw Error('backup-content-read-only');
+    const fs = backupReader ? backupInspectionFS(this.fs, backupReader)
+      : preparation ? textPreparationFS(this.fs, preparation) : this.fs;
     const existing = preparation && this.textVerifiers.get(preparation);
     if (existing) return existing;
-    const executor: ProjectContentVerifier = { scope: 'development-validation', verify: q => this.execute(q) };
+    const mediaFiles = this.firstEvidence && allowNewEvidence && !preparation
+      ? new WeakMap<ContentRequest, WorkspaceReadableFile | undefined>() : undefined;
+    const executor: ProjectContentVerifier = {
+      scope: 'development-validation',
+      verify: request => {
+        const file = mediaFiles?.get(request);
+        if (file) mediaFiles!.set(request, undefined); // Never capture a second file on the independent closing check.
+        return this.execute(request, undefined, false, file);
+      }
+    };
     const verifier = new PersistentContentVerifier(fs, validationMetadataLimits, executor, 'validation-glb-png-executor-1',
-      blobInventory(this.store, validationMetadataLimits, preparation, presentBody), allowNewEvidence, timing, preparation, singleReceipt);
+      blobInventory(this.store, validationMetadataLimits, preparation, presentBody, mediaFiles, backupReader), allowNewEvidence, timing, preparation, singleReceipt);
     if (preparation) this.textVerifiers.set(preparation, verifier);
     return verifier;
   }
-  private async execute(input: ContentRequest, prepared?: { model?: ValidatedModel; image?: Uint8Array }, readOnly = false) {
+  private async execute(input: ContentRequest, prepared?: { model?: ValidatedModel; image?: Uint8Array }, readOnly = false,
+    inspectedMedia?: WorkspaceReadableFile) {
     const request = cloneCanonicalValue(input, validationMetadataLimits) as unknown as ContentRequest;
     const response = (outcome: string, facts?: JsonObject) => ({ request, scope: 'development-validation', outcome, ...(facts ? { facts } : {}) });
     if(request.fact==='surface-equivalence') {
@@ -426,8 +442,9 @@ export class ValidationContent implements MetadataMediaPort {
     const record = request.records[0]!;
     let facts: JsonObject;
     if (request.fact === 'media') {
-      this.imageDeclaration(record); if (!prepared?.image) await this.image(record, readOnly);
-      facts = { mediaKind: record.mediaKind!, mediaType: this.imageDeclaration(record).mediaType! };
+      const blob = this.imageDeclaration(record);
+      if (!prepared?.image) await this.imageBodies(record, readOnly, false, inspectedMedia);
+      facts = { mediaKind: record.mediaKind!, mediaType: blob.mediaType! };
       const display = portableDisplay(record);
       if (display) facts = { ...facts, portableDisplay: { sourceCheck: 'structure', displayCheck: 'decoded', width: display.width, height: display.height } };
     } else if (request.fact === 'representation' || request.fact === 'family-envelope' || request.fact === 'family-contribution') {

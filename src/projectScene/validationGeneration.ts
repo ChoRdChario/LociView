@@ -51,14 +51,20 @@ export function restoreAvailability(current: Awaited<ReturnType<typeof readResto
 
 /** Host and catalog resolve exactly the same FS/DB generation. Never recreate an existing database. */
 export async function openValidationGeneration(root: ProjectWorkspaceFS, options: Options, create = false,
-  diagnostics?: { initialHost?: (read: MetadataSessionRead, current: () => boolean) => void; observeRead?: (read: MetadataSessionRead) => void; observeMetadataRead?: (read: MetadataSessionRead) => void; context?: 'catalog' | 'host' }) {
+  diagnostics?: { firstOpening?: typeof BackupRestoreJob.openSelected; initialHost?: (read: MetadataSessionRead, current: () => boolean, emptyPackages: boolean) => void; observeRead?: (read: MetadataSessionRead) => void; observeMetadataRead?: (read: MetadataSessionRead) => void; context?: 'catalog' | 'host' }) {
   const databases = validationGenerationDatabases(options);
   let service: ReturnType<typeof validationGenerationService> | undefined;
-  let openingRead: { read: MetadataSessionRead; current: () => boolean } | undefined;
-  const controls = await readRestoreControls(root, limits);
-  if (!controls.selection && controls.jobs.some(job => job.prepared?.schema === 'lociview-local-restore-prepared-2'))
-    throw Error('バックアップの初回復元を再開してください。');
-  if (!options.generations && controls.jobs.length) throw Error('復元用の保存領域に接続できません。');
+  let openingRead: { read: MetadataSessionRead; current: () => boolean; emptyPackagePaths?: ReadonlySet<string> } | undefined;
+  // First opening performs its own complete reconciliation against the bound
+  // selection. The generic pre-check is only needed for unbound callers.
+  if (!diagnostics?.firstOpening) {
+    const controls = await readRestoreControls(root, limits);
+    if (!controls.selection && controls.jobs.some(job => job.prepared?.schema === 'lociview-local-restore-prepared-2'))
+      throw Error('バックアップの初回復元を再開してください。');
+    if (!options.generations && controls.jobs.length) throw Error('復元用の保存領域に接続できません。');
+  } else if (create || !options.generations || !diagnostics.initialHost || diagnostics.context === 'catalog') {
+    throw Error('復元先を確認できません。再度開いてください。');
+  }
   const scope = create ? await openWorkspaceGeneration(root, { generationId: null, allowCreate: true, auditReadOperations: true,
     ...(diagnostics?.context !== 'catalog' ? { ordinaryTextCommit: () => true,
       assertOriginalTextWritable: () => assertOriginalTextWorkspace(root, limits) } : {}),
@@ -67,23 +73,34 @@ export async function openValidationGeneration(root: ProjectWorkspaceFS, options
     assertOriginalWritable: () => assertOriginalTextWorkspace(root, limits, () => {
       throw Error('プロジェクトの作成先が変わりました。');
     }) }, databases.open) :
-    await BackupRestoreJob.openSelected(root, limits, databases, selected => service = validationGenerationService(selected, options), {
+    await (diagnostics?.firstOpening ?? BackupRestoreJob.openSelected.bind(BackupRestoreJob))(root, limits, databases, selected => service = validationGenerationService(selected, options), {
       ordinarySession: diagnostics?.context !== 'catalog',
       reopenTextRecovery: true,
       observeCatalogRead: diagnostics?.observeRead,
-      initialHost: diagnostics?.context !== 'catalog' && diagnostics?.initialHost ? (read, current) => { openingRead = { read, current }; } : undefined,
+      initialHost: diagnostics?.context !== 'catalog' && diagnostics?.initialHost ? (read, current, emptyPackagePaths) => { openingRead = { read, current, emptyPackagePaths }; } : undefined,
       observeMetadataRead: diagnostics?.context !== 'catalog' ? diagnostics?.observeMetadataRead : undefined,
       timing: options.timing && ((stage, ms) => options.timing!(`${diagnostics?.context ?? 'host'}.destination.${stage}`, ms)),
     });
   try {
     service ??= validationGenerationService(scope, options);
-    const latest = await readRestoreControls(root, limits);
+    const emptyPaths = diagnostics?.firstOpening && openingRead?.emptyPackagePaths;
+    const latest = emptyPaths
+      ? await readOutputArtifacts(options.packageLocks ?? null, () => readRestoreControls(root, limits, false, 'inspection'))
+      : await readRestoreControls(root, limits, false, diagnostics?.firstOpening ? 'inspection' : 'strict');
     const availability = restoreAvailability(latest);
     const requireStrictChecks = 'requireStrictChecks' in scope ? scope.requireStrictChecks as () => void : undefined;
+    const sameSelection = 'selection' in scope && restoreEqual(scope.selection, latest.selection) &&
+      latest.tail?.jobId === scope.generationId && root.mutationAuthority.accessState !== 'lock-lost';
+    if (diagnostics?.firstOpening) {
+      root.mutationAuthority.assertEditable();
+      if (availability.restorePending || !sameSelection) throw Error('復元先が変わりました。再度開いてください。');
+    }
     if (availability.restorePending) requireStrictChecks?.();
-    else if (openingRead && 'selection' in scope && restoreEqual(scope.selection, latest.selection) &&
-        latest.tail?.jobId === scope.generationId && root.mutationAuthority.accessState !== 'lock-lost')
-      diagnostics?.initialHost?.(openingRead.read, openingRead.current);
+    else if (openingRead && sameSelection) {
+      const files = emptyPaths && latest.jobs.find(job => job.id === scope.generationId)?.destinationFiles;
+      const empty = !!files && files.length === emptyPaths.size && files.every(path => emptyPaths.has(path));
+      diagnostics?.initialHost?.(openingRead.read, openingRead.current, empty);
+    }
     return { ...scope, service, requireStrictChecks, ...availability };
   } catch (error) { await scope.dispose(); throw error; }
 }

@@ -930,6 +930,39 @@ describe('synthetic Scene display; GPU mocked, not rendered/browser acceptance',
     expect(changed.resources.captions).toBe(p.resources.captions);
   });
 
+  it('updates the pin overlay without repainting a settled GLB and never swallows a later view change', () => {
+    const base = syntheticDisplay(createSyntheticProject(), f.overview, null, f.shared);
+    const model = { ...base.models[0]!, shape: 'saved-glb' as const } as ValidationModelClosure;
+    const display = { ...base, models: [model] };
+    const canvas = fakeCanvas(), changed = vi.fn();
+    const v = applicationViewportFactory({
+      create: () => ({ asset: new THREE.Group(), mesh: new THREE.Group(), dispose() {} }),
+      dispose() {}, state: () => ({ phase: 'ready' }),
+    })(canvas.canvas as unknown as HTMLCanvasElement, changed);
+    const tick = () => { const [id, frame] = [...tracker.raf][0]!; tracker.raf.delete(id); frame(); };
+    v.update(display); v.setActive(true); canvas.show(); tick();
+    const renderer = tracker.renderers[0], frames = renderer.frames, before = v.read();
+    const edited = { ...display, token: 'edited', pins: display.pins.filter(p => p.id !== f.shared) };
+    changed.mockClear();
+    v.update(edited); tick();
+    expect(changed).toHaveBeenCalled();
+    expect(v.read().pins).toHaveLength(before.pins.length - 1);
+    expect(v.read().camera).toEqual(before.camera);
+    expect(renderer.frames).toBe(frames);
+    v.update(display);
+    tracker.controls.at(-1).dispatchEvent({ type: 'change' }); tick();
+    expect(renderer.frames).toBe(frames + 1);
+    v.update({ ...display, hiddenAssetIds: [model.binding.assetId] }); tick();
+    expect(renderer.frames).toBe(frames + 2);
+    v.update(display); tick();
+    expect(renderer.frames).toBe(frames + 3);
+    expect(v.navigateCamera?.({ phase: 'begin', id: 'rotate', kind: 'orbit' })).toBe(true); tick();
+    v.update(edited); tick();
+    expect(v.read().navigating).toBe(false);
+    expect(renderer.frames).toBe(frames + 5);
+    v.dispose();
+  });
+
   it.each(['return','loss','different','idleFailure','large','record','moved','wrongEdit'] as const)('bounds photo pause and invalidation on %s', async mode => {
     const base = syntheticDisplay(createSyntheticProject(), f.overview, null, f.shared);
     const model = {...base.models[0]!, shape:'saved-glb' as const} as ValidationModelClosure;

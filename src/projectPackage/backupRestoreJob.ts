@@ -1,6 +1,7 @@
 import type { ProjectWorkspaceFS } from '../platform/fs';
 import { cloneCanonicalValue, type JsonObject } from '../domain/values';
-import type { OriginBlobStore } from '../projectMetadata/blobStore';
+import { DestinationBodies, type OriginBlobStore } from '../projectMetadata/blobStore';
+import { verifyStoredBlob } from '../projectMetadata/blobStream';
 import { checkLimits, fail, type MetadataLimits } from '../projectMetadata/format';
 import { openWorkspaceGeneration, type GenerationStorageOpener } from '../projectMetadata/generationScope';
 import { newId, underWriteLease } from '../projectMetadata/persistence';
@@ -13,12 +14,12 @@ import type { BackupRestoreInput } from '../projectMetadata/packageRemote';
 import { packageByteHash } from './manifest';
 import { BackupArchive } from './backupArchive';
 import { PACKAGE_LIMITS as L, type EvidenceRef } from './contract';
-import { WorkspaceBaseStore } from './workspaceBases';
+import { WorkspaceBaseStore, workspacePackageRoot } from './workspaceBases';
 import { withReceiveJobDiscovery } from './receiveJobs';
 import { withOutputJobDiscovery } from './outputJobs';
 import { checkAbort } from './zipChecks';
-import { checkRestoreCurrent, readRestoreControls, assertOriginalTextWorkspace, reconcileRestoreDatabases, reserveRestoreControls, writeRestoreControl, restoreEqual, restoreJobPath, restoreRef, restoreRoot, restoreBackupProof,
-  type AbsentSnapshot, type RestoreCurrent, type RestorePrepared, type RestoreStart, type RestoreControlJob, type GenerationSelection } from './restoreControls';
+import { checkRestoreCurrent, inspectFirstRoot, readRestoreControls, assertOriginalTextWorkspace, reconcileRestoreDatabases, reserveRestoreControls, writeRestoreControl, restoreEqual, restoreJobPath, restoreRef, restoreRoot, restoreBackupProof,
+  bindManualSelection, type AbsentSnapshot, type RestoreBackup, type RestoreCurrent, type RestorePrepared, type RestoreStart, type RestoreControlJob, type GenerationSelection } from './restoreControls';
 
 /** Existing ready service, not UI-supplied heads or a filename-based Project identity. */
 export interface RestoreSourcePorts {
@@ -41,9 +42,20 @@ function measureRestore<T>(timing: DestinationTiming | undefined, stage: string,
   const started = performance.now();
   return action().finally(() => { try { timing(stage, performance.now() - started); } catch { /* Diagnostics have no authority. */ } });
 }
+interface DestinationOptions {
+  selected?: GenerationSelection;
+  inspected?: VerifiedInput;
+  timing?: DestinationTiming;
+  reopenSelected?: boolean;
+  metadataReading?: (read: MetadataSessionRead) => Promise<void>;
+  localRecovery?: LocalRecoveryAdmission;
+  requireStrictChecks?: () => void;
+  first?: boolean;
+  opening?: FirstOpening;
+}
 interface SelectedOpenDiagnostics {
   observeCatalogRead?: (read: MetadataSessionRead) => void;
-  initialHost?: (read: MetadataSessionRead, current: () => boolean) => void;
+  initialHost?: (read: MetadataSessionRead, current: () => boolean, emptyPackagePaths?: ReadonlySet<string>) => void;
   observeMetadataRead?: (read: MetadataSessionRead) => void;
   timing?: DestinationTiming;
   ordinarySession?: boolean;
@@ -64,12 +76,15 @@ export interface LocalEditRecoveryHandle {
   dispose(): Promise<void>;
 }
 const evidence = ({ sha256, byteLength }: EvidenceRef): EvidenceRef => ({ sha256, byteLength });
+type VerifiedInput = { prepared: RestorePrepared; backup: RestoreBackup };
+type FirstOpening = { input: VerifiedInput; selection: EvidenceRef; token: string };
+type FirstRoot = Awaited<ReturnType<typeof inspectFirstRoot>>;
 const terminal = (job: RestoreControlJob) => job.abandoned || job.result !== null;
 
 /** Root-owned restore. All generation changes retain the same Project identity and logical lease. */
 export class BackupRestoreJob {
   private warmCreate = false;
-  private scopes = new WeakMap<ProjectWorkspaceFS, { factory: MetadataStorageFactory; check: () => Promise<void> }>();
+  private scopes = new WeakMap<ProjectWorkspaceFS, { factory: MetadataStorageFactory; check: () => Promise<void>; first: boolean }>();
   private constructor(private readonly root: ProjectWorkspaceFS, readonly id: string, private readonly limits: MetadataLimits,
     readonly inspection: BackupArchive, private readonly file: Blob, private readonly readyCurrent: RestoreCurrent | null,
     readonly previousSelection: EvidenceRef | null, readonly start: RestoreStart | null, readonly absence: AbsentSnapshot | null = null) {
@@ -99,7 +114,7 @@ export class BackupRestoreJob {
     if (state.tail) {
       const job = state.jobs.find(j => j.id === state.tail!.jobId)!;
       if (!ports.factory) return fail('restore-destination-verification-required');
-      await this.verifyDestination(root, ports, ports.factory, job, limits, state.tail);
+      await this.verifyDestination(root, ports, ports.factory, job, limits, { selected: state.tail });
     }
     const before = await ports.session.read();
     if (before.state !== 'ready' || !before.source || !before.publication || before.provider?.kind !== 'scene-provider' ||
@@ -172,11 +187,13 @@ export class BackupRestoreJob {
     return (await this.observeAbsenceDirect(root, limits, databases, proof, ownJob)).absence;
   }
   private static async observeAbsenceDirect(root: ProjectWorkspaceFS, limits: MetadataLimits, databases: RestoreDatabasePorts,
-    proof: BackupArchive['source']['proof'], ownJob?: string, opened?: { prepared: RestorePrepared; inspection: BackupArchive }) {
-    let verified: { prepared: RestorePrepared; inspection: BackupArchive } | undefined;
+    proof: BackupArchive['source']['proof'], ownJob?: string, opened?: { prepared: RestorePrepared; inspection: BackupArchive },
+    inventory?: FirstRoot, prior?: VerifiedInput) {
+    let verified: VerifiedInput | undefined;
     if (!databases.originalDatabasePresent || await databases.originalDatabasePresent() !== false) return fail('restore-original-not-absent');
-    const state = await reconcileRestoreDatabases(root, limits, () => databases.listGenerations(), true), prefix = restoreRoot(root), paths = await root.list(prefix);
-    if (state.selection || state.pending && state.pending.id !== ownJob || paths.length > L.entryCount) return fail('restore-original-not-absent');
+    const { state, paths } = inventory ?? await inspectFirstRoot(root, limits, () => databases.listGenerations(), prior ? 'inspection' : 'strict');
+    const prefix = restoreRoot(root);
+    if (state.selection || state.pending && state.pending.id !== ownJob) return fail('restore-original-not-absent');
     const retainedByJob = new Map<string, string[]>();
     for (const path of paths) {
       const relative = path.slice(prefix.length), match = /^v2\/(?:local-restore\/(?:jobs\/([0-9a-f]{32})\/|index\/([0-9a-f]{32})\.json$)|generations\/([0-9a-f]{32})\/)/.exec(relative);
@@ -191,9 +208,10 @@ export class BackupRestoreJob {
       if (job.id === ownJob) {
         if (terminal(job) || job.start && (job.start.schema !== 'lociview-local-restore-start-2' || !restoreEqual(job.start.current.retained, restoreRef(p.absence)))) fail('restore-absence-owner');
         if (job.start) {
-          const inspected = opened && restoreEqual(opened.prepared, p) ? opened.inspection : await this.inspectInput(root, job.id, p, limits);
-          verified = { prepared: p, inspection: inspected };
-          if (!restoreEqual(inspected.source.proof, proof) || !restoreEqual([...inspected.source.heads], p.backup.heads)) fail('restore-project-identity');
+          const backup = opened && restoreEqual(opened.prepared, p) ? this.identity(opened.inspection) :
+            await this.checkStoredInput(root, job.id, p, limits, prior);
+          if (!restoreEqual(backup.proof, proof) || !restoreEqual(backup.heads, p.backup.heads)) fail('restore-project-identity');
+          verified = { prepared: p, backup };
         } else if (job.indexed || job.dbOpened || job.destinationFiles.length || state.databaseIds.includes(job.id)) fail('restore-absence-owner');
         continue;
       }
@@ -211,24 +229,24 @@ export class BackupRestoreJob {
         generationDatabase: state.databaseIds.includes(job.id) });
     }
     const absence = cloneCanonicalValue({ originalPaths: [], originalDatabase: false, selection: null, terminalJobs }, limits) as unknown as AbsentSnapshot;
-    return { absence, verified };
+    return { absence, verified, state, paths };
   }
-  private async checkPredecessor(ports: RestoreSourcePorts | null, databases: RestoreDatabasePorts, state: Awaited<ReturnType<typeof readRestoreControls>>, ownJob?: string) {
-    if (this.absence) return this.checkAbsence(databases, ownJob);
-    else if (!ports || !restoreEqual(await BackupRestoreJob.current(this.root, ports, this.limits, state, ownJob), this.current)) fail('restore-confirmation-stale');
+  private async checkCurrent(ports: RestoreSourcePorts | null, state: Awaited<ReturnType<typeof readRestoreControls>>, ownJob?: string) {
+    if (!ports || !restoreEqual(await BackupRestoreJob.current(this.root, ports, this.limits, state, ownJob), this.current)) fail('restore-confirmation-stale');
   }
-  private async checkAbsence(databases: RestoreDatabasePorts, ownJob?: string) {
-    const observed = await BackupRestoreJob.observeAbsenceDirect(this.root, this.limits, databases, this.inspection.source.proof, ownJob);
+  private async checkAbsence(databases: RestoreDatabasePorts, ownJob?: string, inventory?: FirstRoot, prior?: VerifiedInput) {
+    const observed = await BackupRestoreJob.observeAbsenceDirect(this.root, this.limits, databases, this.inspection.source.proof, ownJob, undefined, inventory, prior);
     if (!restoreEqual(observed.absence, this.absence)) fail('restore-confirmation-stale');
-    return observed.verified;
+    return observed;
   }
   /** Explicit confirmation. Recheck the whole captured work before the first write under its original lease. */
   async persist(ports: RestoreSourcePorts | null, databases: RestoreDatabasePorts, signal?: AbortSignal) {
     return underWriteLease(this.root, async () => {
       checkAbort(signal); if (this.start) return fail('restore-already-started');
-      const state = await reconcileRestoreDatabases(this.root, this.limits, () => databases.listGenerations());
+      const first = this.absence ? await this.checkAbsence(databases) : undefined;
+      const state = first?.state ?? await reconcileRestoreDatabases(this.root, this.limits, () => databases.listGenerations());
       if (state.jobs.some(job => job.id === this.id)) fail('restore-job-exists');
-      await this.checkPredecessor(ports, databases, state);
+      if (!first) await this.checkCurrent(ports, state);
       if (!restoreEqual(state.selection, this.previousSelection)) fail('restore-confirmation-stale');
       const prepared = this.descriptor(), start: RestoreStart = this.absence ? { schema: 'lociview-local-restore-start-2', jobId: this.id,
         prepared: restoreRef(prepared), previousSelection: null, current: { kind: 'absent', retained: restoreRef(this.absence) },
@@ -242,15 +260,16 @@ export class BackupRestoreJob {
         { schema: 'lociview-local-generation-selection-1', jobId: this.id, previous: this.previousSelection, start: startRef,
           destination: { journal: futureRef, publication: futureRef, baseBinding: futureRef } },
         { schema: 'lociview-local-restore-result-1', jobId: this.id, start: startRef, detail: { kind: 'selected', selection: futureRef } }];
-      await reserveRestoreControls(this.root, reserved, 7, this.file.size);
+      await reserveRestoreControls(this.root, reserved, 7, this.file.size, first && new Set(first.paths));
       checkAbort(signal); await this.write('prepared.json', prepared);
       await this.root.writeStream(this.path('input.zip'), this.file.stream().pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) { checkAbort(signal); controller.enqueue(chunk); }, flush() { checkAbort(signal); },
       })));
       const saved = await BackupRestoreJob.inspectInput(this.root, this.id, prepared, this.limits, signal);
       if (!restoreEqual(saved.source.proof, this.inspection.source.proof)) fail('restore-project-identity');
-      if (this.absence) await this.checkAbsence(databases, this.id);
-      checkAbort(signal); await this.write('start.json', start);
+      const beforeStart = this.absence ? await this.checkAbsence(databases, this.id) : undefined;
+      checkAbort(signal);
+      await writeRestoreControl(this.root, this.path('start.json'), start, this.limits, beforeStart && new Set(beforeStart.paths));
       await writeRestoreControl(this.root, `${restoreRoot(this.root)}v2/local-restore/index/${this.id}.json`, index, this.limits);
       const job = await BackupRestoreJob.open(this.root, this.id, this.limits, databases, signal);
       job.warmCreate = true; return job;
@@ -269,6 +288,24 @@ export class BackupRestoreJob {
     const inspection = await BackupArchive.inspect(await this.inputFile(root, id, prepared, signal), limits, signal);
     this.checkInput(inspection, prepared);
     return inspection;
+  }
+  private static identity(inspection: BackupArchive): RestoreBackup {
+    return { proof: inspection.source.proof, heads: [...inspection.source.heads] };
+  }
+  // Reopen the retained file at every fence. Only the interpretation of an
+  // identical, fully inspected archive can cross the first selection.
+  private static async checkStoredInput(root: ProjectWorkspaceFS, id: string, prepared: RestorePrepared,
+    limits: MetadataLimits, prior?: VerifiedInput): Promise<RestoreBackup> {
+    if (!prior) return this.identity(await this.inspectInput(root, id, prepared, limits));
+    if (!restoreEqual(prior.prepared, prepared) || prepared.schema !== 'lociview-local-restore-prepared-2' ||
+        !restoreEqual(prior.backup, prepared.backup)) return fail('restore-confirmation-stale');
+    const blob = await this.inputFile(root, id, prepared);
+    const { byteLength, sha256 } = prepared.archive;
+    try {
+      await verifyStoredBlob(blob, { maxBlobBytes: L.archiveBytes, maxChunkBytes: 65_536, maxChunks: byteLength },
+        { byteLength, digest: sha256 });
+    } catch { return fail('restore-input-mismatch'); }
+    return prior.backup;
   }
   static async open(root: ProjectWorkspaceFS, id: string, limits: MetadataLimits, databases: RestoreDatabasePorts, signal?: AbortSignal) {
     const state = await reconcileRestoreDatabases(root, limits, () => databases.listGenerations()), job = state.jobs.find(j => j.id === id);
@@ -323,7 +360,7 @@ export class BackupRestoreJob {
             start: restoreRef(this.start), generationId: this.id });
         }
         opening = false; checkAbort(signal); await scope.check();
-        this.scopes.set(scope.fs, { factory: scope.factory, check: scope.check }); return scope;
+        this.scopes.set(scope.fs, { factory: scope.factory, check: scope.check, first }); return scope;
       } catch (error) { await scope.dispose().catch(() => {}); throw error; }
     });
   }
@@ -349,18 +386,18 @@ export class BackupRestoreJob {
   }
   inventory(): JsonObject[] { return this.inspection.description.bodyRefs.map(r => ({ ...r })); }
   private static async verifyDestination(root: ProjectWorkspaceFS, ports: RestoreSourcePorts, factory: MetadataStorageFactory, job: RestoreControlJob,
-    limits: MetadataLimits, selected?: GenerationSelection, inspected?: { prepared: RestorePrepared; inspection: BackupArchive },
-    timing?: DestinationTiming, reopenSelected = false,
-    metadataReading?: (read: MetadataSessionRead) => Promise<void>, localRecovery?: LocalRecoveryAdmission,
-    requireStrictChecks?: () => void) {
+    limits: MetadataLimits, options: DestinationOptions) {
+    const { selected, inspected, timing, reopenSelected = false, metadataReading, localRecovery, requireStrictChecks, opening } = options;
+    const direct = options.first || !!opening;
     const measure = <T>(stage: string, action: () => Promise<T>) => measureRestore(timing, stage, action);
     if (!job.prepared) return fail('restore-destination-job');
     // Selection must not acknowledge a destination whose retained recovery archive is already corrupt.
     if (inspected && (inspected.prepared.jobId !== job.id || !restoreEqual(inspected.prepared, job.prepared)))
       return fail('restore-confirmation-stale');
-    const inspection = inspected?.inspection ?? await measure('archive', () => this.inspectInput(root, job.id, job.prepared!, limits));
+    const backup = inspected?.backup ?? await measure('archive', () =>
+      this.checkStoredInput(root, job.id, job.prepared!, limits, opening?.input));
     if (job.start?.schema === 'lociview-local-restore-start-2' && (job.prepared.schema !== 'lociview-local-restore-prepared-2' ||
-      !restoreEqual(job.start.backup, { proof: inspection.source.proof, heads: [...inspection.source.heads] }) || !restoreEqual(job.prepared.backup, job.start.backup)))
+      !restoreEqual(job.start.backup, backup) || !restoreEqual(job.prepared.backup, job.start.backup)))
       fail('restore-input-backup');
     const inspectRoot = (restored: ReturnType<typeof destinationEvidence>) => {
       if (!job.prepared || !job.start || !job.dbOpened || !restored || restored.entry.start.transactionId !== job.id ||
@@ -373,8 +410,10 @@ export class BackupRestoreJob {
       return { destination, repositoryId: restored.entry.start.repositoryId,
         proof: restored.proof, bodyRefs: restored.bodyRefs };
     };
+    const bodies = direct ? new DestinationBodies(ports.store) : undefined;
     const combined = localRecovery ? null : await measure('session-destination', () =>
-      MetadataProjectSession.inspectDestination(ports.session, ports.fs, factory, limits, reopenSelected, inspectRoot));
+      MetadataProjectSession.inspectDestination(ports.session, ports.fs, factory, limits, reopenSelected, inspectRoot, bodies));
+    if (direct && !combined) return fail('restore-destination-not-ready');
     // An interrupted local edit does not appear in the root restore queue.
     // Re-enter strict mode before re-reading any data for recovery.
     if (!combined) requireStrictChecks?.();
@@ -415,17 +454,22 @@ export class BackupRestoreJob {
         (await closedLocalBase(expected.originalChanges(), limits)).originals);
       }
     }
-    const saved = await measure('repository', () => new MetadataRepository(ports.fs, factory, limits).read(repositoryId, proof, read.source!.heads));
-    if (saved?.token !== read.source.token) return fail('restore-destination-database');
+    if (direct) {
+      if (read.publication !== job.id || !restoreEqual(read.source.proof, proof)) return fail('restore-destination-binding');
+    } else {
+      const saved = await measure('repository', () => new MetadataRepository(ports.fs, factory, limits).read(repositoryId, proof, read.source!.heads));
+      if (saved?.token !== read.source.token) return fail('restore-destination-database');
+    }
     if (read.state === 'ready') await metadataReading?.(read);
     await measure('bodies', async () => {
+      // Includes historical originals which did not participate in the provider.
       for (const ref of bodyRefs) {
-        const file = await ports.store.openReadOnly(ref), reader = file.stream().getReader();
-        try { while (!(await reader.read()).done) { /* verified stream, no body accumulation */ } }
-        finally { try { await reader.cancel(); } finally { reader.releaseLock(); } }
+        if (bodies) await bodies.verify(ref);
+        else await DestinationBodies.consume(ports.store, ref);
       }
+      await bodies?.finish();
     });
-    await measure('bases', () => new WorkspaceBaseStore(ports.fs, limits, proof).snapshot());
+    if (!direct) await measure('bases', () => new WorkspaceBaseStore(ports.fs, limits, proof).snapshot());
     if (recovery && localRecovery && !localRecovery.ticket) {
       // A retained ticket is only identity. The Session action below still
       // repeats full fresh eligibility on both sides of its write.
@@ -485,7 +529,8 @@ export class BackupRestoreJob {
         if (scope.generationId) {
           const job = fresh.jobs.find(job => job.id === scope.generationId);
           if (!job || !fresh.tail) return fail('closed-local-selection');
-          await this.verifyDestination(root, ports!, scope.factory, job, limits, fresh.tail, undefined, destinationTiming('resolve'), true, undefined, admission);
+          await this.verifyDestination(root, ports!, scope.factory, job, limits,
+            { selected: fresh.tail, timing: destinationTiming('resolve'), reopenSelected: true, localRecovery: admission });
         }
         await measure('resolve.session', () => ports!.session.resolveUnwrittenLocalEdit(ticket));
         const after = await measure('resolve.after', check);
@@ -496,15 +541,17 @@ export class BackupRestoreJob {
 
   private static async openSelectedOwned(root: ProjectWorkspaceFS, limits: MetadataLimits, databases: RestoreDatabasePorts,
     createPorts: (scope: Awaited<ReturnType<typeof openWorkspaceGeneration>>) => RestoreSourcePorts,
-    diagnostics?: SelectedOpenDiagnostics, localRecovery?: LocalRecoveryAdmission) {
+    diagnostics?: SelectedOpenDiagnostics, localRecovery?: LocalRecoveryAdmission, first?: FirstOpening) {
     const observeCatalogRead = diagnostics?.observeCatalogRead, timing = diagnostics?.timing;
-    const state = await reconcileRestoreDatabases(root, limits, () => databases.listGenerations()), selected = state.selection,
+    const state = await reconcileRestoreDatabases(root, limits, () => databases.listGenerations(), false, first ? 'inspection' : 'strict'), selected = state.selection,
       generationId = state.tail?.jobId ?? null;
     if (localRecovery && (state.pending || state.tail && state.jobs.find(job => job.id === generationId)?.result?.detail.kind !== 'selected'))
       return fail('closed-local-selection');
     // A fresh snapshot per opening audit does not enable ordinary writes.
     let checking = !localRecovery && diagnostics?.ordinarySession === true && !state.pending && generationId !== null &&
       state.jobs.some(j => j.id === generationId && j.result?.detail.kind === 'selected');
+    if (first && (!checking || generationId !== first.input.prepared.jobId || !restoreEqual(selected, first.selection)))
+      return fail('restore-selection-readback');
     let ordinary = false;
     const requireStrictChecks = () => { checking = false; ordinary = false; };
     const checkSelected = async (writing = false, additionalEntries = 0) => {
@@ -522,16 +569,22 @@ export class BackupRestoreJob {
       }
       if (!restoreEqual(next.selection, selected)) fail('restore-generation-retired'); return next;
     };
-    const checkWritable = async (additionalEntries = 0) => {
+    const checkedFiles = (next: Awaited<ReturnType<typeof checkSelected>>) =>
+      (checking || ordinary) && next.tail && !next.pending
+        ? next.jobs.find(job => job.id === generationId)?.destinationFiles : undefined;
+    const writableState = async (additionalEntries = 0) => {
       const next = await checkSelected(true, additionalEntries);
       if (next.pending || next.tail && !next.jobs.find(j => j.id === next.tail!.jobId)?.result) fail('restore-pending');
+      return next;
     };
+    const checkWritable = async (additionalEntries = 0) => checkedFiles(await writableState(additionalEntries));
     const scope = await openWorkspaceGeneration(root, { generationId, allowCreate: false, auditReadOperations: true,
-      assertSelected: async () => { await checkSelected(); },
+      assertSelected: async () => checkedFiles(await checkSelected()),
       ...(generationId === null ? { assertOriginalWritable: () => assertOriginalTextWorkspace(root, limits),
         ...(diagnostics?.ordinarySession === true ? { ordinaryTextCommit: () => true,
           assertOriginalTextWritable: () => assertOriginalTextWorkspace(root, limits) } : {}) } : { assertSelectedWritable: checkWritable,
-        backupPhase: { kind: 'manual' as const, enabled: () => ordinary, audit: checkWritable },
+        backupPhase: { kind: 'manual' as const, enabled: () => ordinary, audit: async additional => { await checkWritable(additional); },
+          beginSelected: async () => bindManualSelection(root, limits, await writableState()) },
         ordinaryTextCommit: () => ordinary }) }, databases.open);
     try {
       const ports = createPorts(scope);
@@ -546,29 +599,73 @@ export class BackupRestoreJob {
             current.jobs.find(next => next.id === generationId)?.result?.detail.kind !== 'selected') return;
           try { diagnostics.observeMetadataRead!(read); } catch { /* Optional text never decides destination readiness. */ }
         } : undefined;
-        const verified = await this.verifyDestination(root, ports, scope.factory, job, limits, state.tail, undefined, timing, diagnostics?.reopenTextRecovery, metadataReading, localRecovery, requireStrictChecks);
+        const verified = await this.verifyDestination(root, ports, scope.factory, job, limits, {
+          selected: state.tail, timing, reopenSelected: diagnostics?.reopenTextRecovery, metadataReading, localRecovery, requireStrictChecks, opening: first,
+        });
+        if (first && (verified.read.state !== 'ready' || verified.read.publication !== generationId ||
+            verified.read.source?.token !== first.token)) return fail('restore-destination-binding');
         fullyReady = verified.read.state === 'ready';
         if (observeCatalogRead) catalogRead = verified.read;
         if (verified.combined && job.start?.schema === 'lociview-local-restore-start-2' && !state.pending)
           openingRead = verified.read;
       }
       await scope.check();
+      if (first) {
+        root.mutationAuthority.assertEditable();
+        if (!checking || !fullyReady) return fail('restore-selection-readback');
+      }
       ordinary = checking && fullyReady;
       checking = false;
       if (catalogRead) observeCatalogRead?.(catalogRead);
       if (ordinary && openingRead && openingRead.provider?.kind === 'scene-provider' &&
-          !openingRead.provider.issues.some(issue => issue.kind === 'review'))
-        diagnostics?.initialHost?.(openingRead, () => ordinary);
+          !openingRead.provider.issues.some(issue => issue.kind === 'review')) {
+        // A first restore has one verified journal entry. A retained exchange
+        // base or any local package file still requires normal job discovery.
+        const paths = first && !first.input.prepared.baseEvidence.length
+          ? state.jobs.find(j => j.id === generationId)?.destinationFiles : undefined;
+        const prefix = workspacePackageRoot(scope.fs);
+        const emptyPackagePaths = paths?.length && !paths.some(path => path.startsWith(prefix)) ? new Set(paths) : undefined;
+        diagnostics?.initialHost?.(openingRead, () => ordinary, emptyPackagePaths);
+      }
       return { ...scope, ports, selection: selected, pending: state.pending, requireStrictChecks };
     } catch (error) { await scope.dispose().catch(() => {}); throw error; }
   }
-  /** One authoritative switch. An already retained switch is completed, never rewritten or rolled back. */
   async select(current: RestoreSourcePorts | null, destination: RestoreSourcePorts & { factory: MetadataStorageFactory }, databases: RestoreDatabasePorts,
-    createSelectedPorts: (scope: Awaited<ReturnType<typeof openWorkspaceGeneration>>) => RestoreSourcePorts) {
+    createSelectedPorts: Parameters<typeof BackupRestoreJob.openSelected>[3]) {
+    return (await this.switchGeneration(current, destination, databases, createSelectedPorts, false)).selection;
+  }
+
+  /** The first editor gets one opening, with the same root and database owner.
+   * No staged service, writer or file is part of the evidence. */
+  async selectFirst(destination: RestoreSourcePorts & { factory: MetadataStorageFactory }, databases: RestoreDatabasePorts,
+    createSelectedPorts: Parameters<typeof BackupRestoreJob.openSelected>[3]): Promise<typeof BackupRestoreJob.openSelected> {
+    const result = await this.switchGeneration(null, destination, databases, createSelectedPorts, true);
+    return BackupRestoreJob.firstOpener(this.root, this.limits, databases, result.opening);
+  }
+
+  private static firstOpener(owner: ProjectWorkspaceFS, limits: MetadataLimits, databases: RestoreDatabasePorts,
+    pending?: FirstOpening): typeof BackupRestoreJob.openSelected {
+    return async (root, requestedLimits, _databases, createPorts, diagnostics) => {
+      const first = pending;
+      pending = undefined;
+      if (!first || root !== owner || !restoreEqual(requestedLimits, limits)) return fail('restore-selection-readback');
+      root.mutationAuthority.assertEditable();
+      return this.openSelectedOwned(root, limits, databases, createPorts, diagnostics, undefined, first);
+    };
+  }
+
+  /** An already retained switch is completed, never rewritten or rolled back. */
+  private switchGeneration(current: RestoreSourcePorts | null, destination: RestoreSourcePorts & { factory: MetadataStorageFactory },
+    databases: RestoreDatabasePorts, createSelectedPorts: Parameters<typeof BackupRestoreJob.openSelected>[3], direct: boolean) {
     return underWriteLease(this.root, async () => {
-      let state: Awaited<ReturnType<typeof readRestoreControls>> = await reconcileRestoreDatabases(this.root, this.limits, () => databases.listGenerations());
+      let opening: FirstOpening | undefined;
+      const mode = direct ? 'inspection' : 'strict';
+      const first = this.absence ? await inspectFirstRoot(this.root, this.limits, () => databases.listGenerations(), mode) : undefined;
+      let state: Awaited<ReturnType<typeof readRestoreControls>> = first?.state ??
+        await reconcileRestoreDatabases(this.root, this.limits, () => databases.listGenerations());
       const selected = state.selections.find(s => s.jobId === this.id), job = state.jobs.find(j => j.id === this.id);
       if (!this.start || !job?.start || !restoreEqual(job.start, this.start)) return fail('restore-selection-job');
+      if (direct && (selected || !first || !this.scopes.get(destination.fs)?.first)) return fail('restore-staging-owner');
       if (selected) {
         if (state.tail !== selected) return fail('restore-generation-retired');
         const reopened = await BackupRestoreJob.openSelected(this.root, this.limits, databases, createSelectedPorts);
@@ -576,21 +673,32 @@ export class BackupRestoreJob {
       } else {
         await this.assertStaging(destination.fs, destination.factory);
         if (!restoreEqual(state.selection, this.previousSelection)) return fail('restore-confirmation-stale');
-        const inspected = await this.checkPredecessor(current, databases, state, this.id);
-        const verified = await BackupRestoreJob.verifyDestination(this.root, destination, destination.factory, job, this.limits, undefined, inspected);
-        // Recheck source and selection after streamed destination verification, inside the same root queue.
-        state = await readRestoreControls(this.root, this.limits);
-        if (state.pending?.id !== this.id || !restoreEqual(state.selection, this.previousSelection)) fail('restore-confirmation-stale');
-        await this.checkPredecessor(current, databases, state, this.id);
+        const prior = direct ? { prepared: this.descriptor(), backup: BackupRestoreJob.identity(this.inspection) } : undefined;
+        const before = first ? await this.checkAbsence(databases, this.id, first, prior) : undefined;
+        if (!first) await this.checkCurrent(current, state, this.id);
+        const verified = await BackupRestoreJob.verifyDestination(this.root, destination, destination.factory, job, this.limits,
+          { inspected: before?.verified, first: direct });
+        // Rebuild the entire observation after verification. No earlier snapshot can select a generation.
+        const after = first ? await this.checkAbsence(databases, this.id, undefined, prior) : undefined;
+        state = after?.state ?? await readRestoreControls(this.root, this.limits);
+        if (state.pending?.id !== this.id || !state.pending.dbOpened || !restoreEqual(state.pending.start, this.start) ||
+            !restoreEqual(state.pending.prepared, job.prepared) || !restoreEqual(state.selection, this.previousSelection)) fail('restore-confirmation-stale');
+        if (!first) await this.checkCurrent(current, state, this.id);
         const selection: GenerationSelection = { schema: 'lociview-local-generation-selection-1', jobId: this.id,
           previous: this.previousSelection, start: restoreRef(this.start), destination: verified.destination };
-        await writeRestoreControl(this.root, `${restoreRoot(this.root)}v2/local-restore/selections/${restoreRef(selection).sha256}.json`, selection, this.limits);
+        if (direct) {
+          if (!after?.verified || !verified.read.source || verified.read.publication !== this.id)
+            return fail('restore-destination-binding');
+          opening = { input: after.verified, selection: restoreRef(selection), token: verified.read.source.token };
+        }
+        await writeRestoreControl(this.root, `${restoreRoot(this.root)}v2/local-restore/selections/${restoreRef(selection).sha256}.json`, selection, this.limits,
+          after && new Set(after.paths));
       }
-      state = await readRestoreControls(this.root, this.limits);
-      if (state.tail?.jobId !== this.id) return fail('restore-selection-readback');
+      state = await readRestoreControls(this.root, this.limits, false, mode);
+      if (state.tail?.jobId !== this.id || (opening && !restoreEqual(state.selection, opening.selection))) return fail('restore-selection-readback');
       await this.write('result.json', { schema: 'lociview-local-restore-result-1', jobId: this.id, start: restoreRef(this.start),
         detail: { kind: 'selected', selection: state.selection } });
-      return state.selection!;
+      return { selection: state.selection!, opening };
     });
   }
   static async resumeSelection(root: ProjectWorkspaceFS, limits: MetadataLimits, databases: RestoreDatabasePorts,

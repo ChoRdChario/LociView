@@ -3,7 +3,7 @@ import { ProjectMutationCoordinator } from '../platform/projectLock';
 import { ProjectRecordFields } from '../domain/projectRecordFields';
 import { cloneCanonicalValue, type JsonObject } from '../domain/values';
 import { checkLimits, type MetadataLimits } from './format';
-import { assertTextPreparation, newId, readReceipt, readReceiptSnapshot, underWriteLease, writeReceipt, type MetadataReadPorts } from './persistence';
+import { assertTextPreparation, json, newId, readReceipt, readReceiptSnapshot, underWriteLease, writeReceipt, type MetadataReadPorts } from './persistence';
 import { BlobStoreError, checkedBlobStream, ownedBoundedBlobStream, storedBlobStream, verifyStoredBlob, type BlobDigest, type BlobStreamLimits } from './blobStream';
 
 export interface StoredBlobRef extends BlobDigest { readonly algorithm: 'sha256'; readonly mediaType: string }
@@ -22,7 +22,8 @@ const readOnlyRawSources = new WeakMap<WorkspaceReadableFile, { file: WorkspaceR
 export function readOnlyArchiveRawStream(file: WorkspaceReadableFile, expected: BlobDigest, signal?: AbortSignal): ReadableStream<Uint8Array> | null {
   const entry = readOnlyRawSources.get(file);
   if (!entry || entry.ref.digest !== expected.digest || entry.ref.byteLength !== expected.byteLength || entry.file.size !== expected.byteLength) return null;
-  return ownedBoundedBlobStream(entry.file.stream(), entry.limits, expected, signal);
+  const input = entry.file.size <= entry.limits.maxChunkBytes ? entry.file.stream('small-snapshot') : entry.file.stream();
+  return ownedBoundedBlobStream(input, entry.limits, expected, signal);
 }
 
 /** Origin-scoped body service. Fixed namespace/lock, never a Project's writer. */
@@ -111,11 +112,14 @@ export class OriginBlobStore {
       return ref;
     });
   }
-  async inspect(input: JsonObject | StoredBlobRef, preparation?: MetadataReadPorts, singleReceipt = true): Promise<BlobPresence> {
+  async inspect(input: JsonObject | StoredBlobRef, preparation?: MetadataReadPorts, singleReceipt = true,
+    onPresent?: (file: WorkspaceReadableFile) => void): Promise<BlobPresence> {
     if (preparation) assertTextPreparation(preparation);
-    const { presence } = await this.observe(this.ref(input), singleReceipt || !!preparation);
+    const ref = this.ref(input), observation = await this.observe(ref, singleReceipt || !!preparation);
     if (preparation) assertTextPreparation(preparation);
-    return presence;
+    if (onPresent && !preparation && observation.presence === 'verified-present')
+      onPresent(this.verifiedFile(ref, observation.file));
+    return observation.presence;
   }
   private async observe(ref: StoredBlobRef, singleSnapshot = true): Promise<BlobObservation> {
     try {
@@ -185,6 +189,9 @@ export class OriginBlobStore {
   }
   async open(input: JsonObject | StoredBlobRef): Promise<WorkspaceReadableFile> {
     const { ref, file } = await this.readStored(input);
+    return this.verifiedFile(ref, file);
+  }
+  private verifiedFile(ref: StoredBlobRef, file: WorkspaceReadableFile): WorkspaceReadableFile {
     const failed = this.suspectRecorder(ref);
     const checked = (input: ReadableStream<Uint8Array>, complete: () => void) => storedBlobStream(input, this.limits, ref, complete, undefined, failed);
     return { size: file.size, stream: () => checked(file.stream(), () => {}), ...this.blobView(file, ref, checked, failed, true) };
@@ -274,5 +281,32 @@ export class OriginBlobStore {
       const r = await this.receipt(fs, ref); if (!r) throw new BlobStoreError('unverified');
       await this.verifyReceipt(fs, ref, r, signal);
     });
+  }
+}
+
+export type PresentBodyObserver = DestinationBodies | ((store: OriginBlobStore, ref: JsonObject) => void)
+  | { hasVerified(store: OriginBlobStore, ref: JsonObject): boolean };
+
+/** One destination inspection. Never retain a File or a stream between checks. */
+export class DestinationBodies {
+  private readonly checked = new Map<string, Promise<void>>();
+  private tail = Promise.resolve();
+  constructor(readonly store: Pick<OriginBlobStore, 'openReadOnly'>) {}
+
+  verify(ref: JsonObject | StoredBlobRef): Promise<void> {
+    const key = json(ref), existing = this.checked.get(key);
+    if (existing) return existing;
+    // Parallel provider requests must still drain one body at a time. A failed
+    // read rejects every later request in this inspection, including finalization.
+    const work = this.tail.then(() => DestinationBodies.consume(this.store, ref));
+    this.checked.set(key, work);
+    this.tail = work;
+    return work;
+  }
+  finish() { return this.tail; }
+  static async consume(store: Pick<OriginBlobStore, 'openReadOnly'>, ref: JsonObject | StoredBlobRef) {
+    const file = await store.openReadOnly(ref), reader = file.stream().getReader();
+    try { while (!(await reader.read()).done) { /* bounded verified stream */ } }
+    finally { try { await reader.cancel(); } finally { reader.releaseLock(); } }
   }
 }

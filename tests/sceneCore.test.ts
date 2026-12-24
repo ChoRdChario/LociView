@@ -289,7 +289,7 @@ describe('disconnected Scene domain (pure portions of SCN-DOM-01–09, not devic
           reviewEditJob: ['../platform/fs', '../projectMetadata/format', '../projectMetadata/persistence', '../projectMetadata/session', './cleanInputDescriptor', './cleanInputJob', './reviewEdit', './reviewEditControls', './reviewCopyInput'],
           cleanOutputJob: ['./outputSpace', './jobDiscovery', './outputCleanupRead', '../projectMetadata/requiredCapabilities', '../platform/fs', '../projectMetadata/blobStore', '../domain/projectContentChecks', '../projectMetadata/format', '../projectMetadata/source', '../projectMetadata/persistence', './contract', './manifest', './cleanSource', './cleanRecords', './cleanArchive', './workspaceArchive', './contributionEvidence', './workspaceBases', './protectedInventory', './zipChecks'],
           restoreControls: ['../platform/fs', '../projectMetadata/format', '../projectMetadata/persistence', '../projectMetadata/remote', './contract', './manifest'],
-          backupRestoreJob: ['../platform/fs', '../domain/values', '../projectMetadata/blobStore', '../projectMetadata/format', '../projectMetadata/generationScope',
+          backupRestoreJob: ['../platform/fs', '../domain/values', '../projectMetadata/blobStore', '../projectMetadata/blobStream', '../projectMetadata/format', '../projectMetadata/generationScope',
             '../projectMetadata/closedLocal', '../domain/portableMedia',
             '../projectMetadata/persistence', '../projectMetadata/session', '../projectMetadata/journal', './backupArchive', './contract', './workspaceBases',
             './receiveJobs', './outputJobs', './zipChecks', './restoreControls', '../projectMetadata/repository', '../projectMetadata/packageRemote', './manifest'],

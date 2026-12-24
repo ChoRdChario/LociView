@@ -96,17 +96,32 @@ export async function describeContributionTarget(base: VerifiedBaseEvidence, tar
 
 
 export function frozenBaseSource(proof: ContributionBaseProof, manifestBytes: Uint8Array, metadataBytes: Uint8Array, limits: MetadataLimits) {
+  const { source, manifest, blobs } = loadFrozenBase(proof, manifestBytes, metadataBytes, limits);
+  return { source, manifest, blobs };
+}
+/** Each backup base gets a fresh source with only the remaining inspection budget. */
+export function prepareBackupBase(proof: ContributionBaseProof, manifestBytes: Uint8Array, metadataBytes: Uint8Array,
+  limits: MetadataLimits, budget: Parameters<ProjectMetadataSource['inspectOriginal']>[0]) {
+  return loadFrozenBase(proof, manifestBytes, metadataBytes, limits, budget);
+}
+function loadFrozenBase(proof: ContributionBaseProof, manifestBytes: Uint8Array, metadataBytes: Uint8Array,
+  limits: MetadataLimits, budget?: Parameters<ProjectMetadataSource['inspectOriginal']>[0]) {
   if (!proof || Object.keys(proof).sort().join(',') !== 'declaredHeads,evidence,identity,metadataEnvelope,workspaceManifestSha256,workspacePackageId' ||
     !proof.evidence || Object.keys(proof.evidence).sort().join(',') !== 'manifest,metadata' ||
-    !same(reference(manifestBytes), proof.evidence.manifest) || !same(reference(metadataBytes), proof.evidence.metadata)) fail('contribution-base-evidence');
+    !same(reference(manifestBytes), proof.evidence.manifest)) fail('contribution-base-evidence');
+  const metadata = reference(metadataBytes);
+  if (!same(metadata, proof.evidence.metadata)) fail('contribution-base-evidence');
   const m = readManifestControl(manifestBytes, new TextEncoder().encode(proof.workspaceManifestSha256)).manifest;
   if (m.purpose !== 'teamWorkspace' || m.packageId !== proof.workspacePackageId || !same(m.targetHeads, proof.declaredHeads) ||
     !same(m.identity, proof.identity) || !same(m.metadataEnvelope, proof.metadataEnvelope) ||
-    m.metadata.byteLength !== metadataBytes.length || m.metadata.sha256 !== packageByteHash(metadataBytes)) return fail('contribution-base-evidence');
-  const source = ProjectMetadataSource.fromFullSource(metadataBytes, { identity: m.identity, envelope: m.metadataEnvelope }, packageSourceLimits(limits));
+    m.metadata.byteLength !== metadataBytes.length || m.metadata.sha256 !== metadata.sha256) return fail('contribution-base-evidence');
+  const identity = { identity: m.identity, envelope: m.metadataEnvelope }, bound = packageSourceLimits(limits);
+  const { source, inspect } = budget
+    ? ProjectMetadataSource.prepareFullInspection(metadataBytes, identity, bound, budget)
+    : { source: ProjectMetadataSource.fromFullSource(metadataBytes, identity, bound), inspect: undefined };
   checkRequiredCapabilities(m.requiredCapabilities, source.requiredCapabilities);
   if (!same(source.heads, m.targetHeads)) fail('contribution-base-heads');
-  return { source, manifest: m, blobs: m.blobs };
+  return { source, inspect, manifest: m, blobs: m.blobs };
 }
 export async function verifyFrozenBase(proof: ContributionBaseProof, manifestBytes: Uint8Array, metadataBytes: Uint8Array, limits: MetadataLimits) {
   return verifyParsedFrozenBase(frozenBaseSource(proof, manifestBytes, metadataBytes, limits));

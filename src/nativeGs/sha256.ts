@@ -74,24 +74,26 @@ export class NativeSha256 {
     let h4 = state[4]!, h5 = state[5]!, h6 = state[6]!, h7 = state[7]!;
     let s0 = 0, s1 = 0, t1 = 0, t2 = 0;
 
+    if (offset + 64 > end) return offset;
+    const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
     for (; offset + 64 <= end; offset += 64) {
       let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-      let w0 = (block[offset]! << 24) | (block[offset + 1]! << 16) | (block[offset + 2]! << 8) | block[offset + 3]!;
-      let w1 = (block[offset + 4]! << 24) | (block[offset + 5]! << 16) | (block[offset + 6]! << 8) | block[offset + 7]!;
-      let w2 = (block[offset + 8]! << 24) | (block[offset + 9]! << 16) | (block[offset + 10]! << 8) | block[offset + 11]!;
-      let w3 = (block[offset + 12]! << 24) | (block[offset + 13]! << 16) | (block[offset + 14]! << 8) | block[offset + 15]!;
-      let w4 = (block[offset + 16]! << 24) | (block[offset + 17]! << 16) | (block[offset + 18]! << 8) | block[offset + 19]!;
-      let w5 = (block[offset + 20]! << 24) | (block[offset + 21]! << 16) | (block[offset + 22]! << 8) | block[offset + 23]!;
-      let w6 = (block[offset + 24]! << 24) | (block[offset + 25]! << 16) | (block[offset + 26]! << 8) | block[offset + 27]!;
-      let w7 = (block[offset + 28]! << 24) | (block[offset + 29]! << 16) | (block[offset + 30]! << 8) | block[offset + 31]!;
-      let w8 = (block[offset + 32]! << 24) | (block[offset + 33]! << 16) | (block[offset + 34]! << 8) | block[offset + 35]!;
-      let w9 = (block[offset + 36]! << 24) | (block[offset + 37]! << 16) | (block[offset + 38]! << 8) | block[offset + 39]!;
-      let w10 = (block[offset + 40]! << 24) | (block[offset + 41]! << 16) | (block[offset + 42]! << 8) | block[offset + 43]!;
-      let w11 = (block[offset + 44]! << 24) | (block[offset + 45]! << 16) | (block[offset + 46]! << 8) | block[offset + 47]!;
-      let w12 = (block[offset + 48]! << 24) | (block[offset + 49]! << 16) | (block[offset + 50]! << 8) | block[offset + 51]!;
-      let w13 = (block[offset + 52]! << 24) | (block[offset + 53]! << 16) | (block[offset + 54]! << 8) | block[offset + 55]!;
-      let w14 = (block[offset + 56]! << 24) | (block[offset + 57]! << 16) | (block[offset + 58]! << 8) | block[offset + 59]!;
-      let w15 = (block[offset + 60]! << 24) | (block[offset + 61]! << 16) | (block[offset + 62]! << 8) | block[offset + 63]!;
+      let w0 = view.getInt32(offset, false);
+      let w1 = view.getInt32(offset + 4, false);
+      let w2 = view.getInt32(offset + 8, false);
+      let w3 = view.getInt32(offset + 12, false);
+      let w4 = view.getInt32(offset + 16, false);
+      let w5 = view.getInt32(offset + 20, false);
+      let w6 = view.getInt32(offset + 24, false);
+      let w7 = view.getInt32(offset + 28, false);
+      let w8 = view.getInt32(offset + 32, false);
+      let w9 = view.getInt32(offset + 36, false);
+      let w10 = view.getInt32(offset + 40, false);
+      let w11 = view.getInt32(offset + 44, false);
+      let w12 = view.getInt32(offset + 48, false);
+      let w13 = view.getInt32(offset + 52, false);
+      let w14 = view.getInt32(offset + 56, false);
+      let w15 = view.getInt32(offset + 60, false);
 
       t1 = (h + (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) + (g ^ (e & (f ^ g))) + 0x428a2f98 + w0) | 0;
       t2 = ((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) + ((a & b) | (c & (a | b)))) | 0;

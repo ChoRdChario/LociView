@@ -55,6 +55,6 @@ export interface ProjectViewport {
   pick?(target: PinSurfaceTarget, xCss: number, yCss: number): V3 | null;
   pickCreation?(targets: readonly PinSurfaceTarget[], xCss: number, yCss: number): { target: PinSurfaceTarget; position: V3; point?: { readonly pointIndex: number } } | null;
 }
-export type ViewportFactory = (canvas: HTMLCanvasElement, changed: () => void,
+export type ViewportFactory = (canvas: HTMLCanvasElement, changed: (camera?: 'moving' | 'stopped') => void,
   proposePin?: (target: PinSurfaceTarget, positionAsset: V3, phase?: 'begin' | 'adjust' | 'restore') => boolean,
   proposeModel?: (target: ModelPlacementTarget, positionProject: V3, manipulation?: ModelManipulation) => boolean) => ProjectViewport;

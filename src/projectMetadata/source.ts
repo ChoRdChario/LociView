@@ -12,7 +12,7 @@ import { cloneCanonicalValue, type JsonObject } from '../domain/values';
 import type { ProjectProviderRead } from '../scene/projectProvider';
 import { planMetadataEdit, type MetadataEdit, type LiveRecordEdit, type TagAddition } from './commands';
 export type { LiveRecordEdit } from './commands';
-import { adapterFormatVersion, adapterFormatVersion2, metadataSemanticProfile, checkedChanges, checkedProof, checkLimits, fail, inspectPhysical, inspectPhysicalSource, inspectOriginalSource, originalEntryWitness, scalar, MetadataSourceError,
+import { adapterFormatVersion, adapterFormatVersion2, metadataSemanticProfile, checkedChanges, checkedProof, checkLimits, fail, inspectPhysical, inspectPhysicalSource, inspectOriginalSource, prepareSourceAndOriginals, originalEntryWitness, scalar, MetadataSourceError,
   type MetadataLimits, type MetadataProof, type PhysicalDoc, type OriginalInspectionBudget } from './format';
 
 export type { MetadataLimits, MetadataProof } from './format';
@@ -69,20 +69,36 @@ export class ProjectMetadataSource {
   }
 
   private static validated(doc: PhysicalDoc, proof: MetadataProof, limits: MetadataLimits): ProjectMetadataSource {
-    const p = checkedProof(proof, limits), snapshot = inspectPhysicalSource(doc, p, limits);
-    return new ProjectMetadataSource(doc, p, limits, snapshot.input, snapshot.portableChanges, snapshot.scenePlacementChanges, snapshot.mediaRecords, snapshot.declarations, snapshot.counts);
+    const p = checkedProof(proof, limits);
+    return this.fromInspection(doc, p, limits, inspectPhysicalSource(doc, p, limits));
+  }
+
+  private static fromInspection(doc: PhysicalDoc, proof: MetadataProof, limits: MetadataLimits, snapshot: ReturnType<typeof inspectPhysicalSource>) {
+    return new ProjectMetadataSource(doc, proof, limits, snapshot.input, snapshot.portableChanges, snapshot.scenePlacementChanges, snapshot.mediaRecords, snapshot.declarations, snapshot.counts);
   }
 
   /** Complete pinned metadata encoding, not a package writer or durable save. */
   encodeFullSource(): Uint8Array { return A.save(this.doc).slice(); }
 
   static fromFullSource(bytes: Uint8Array, proof: MetadataProof, requested: MetadataLimits): ProjectMetadataSource {
+    return ProjectMetadataSource.loadFullSource(bytes, requested, (doc, limits) => ProjectMetadataSource.validated(doc, proof, limits));
+  }
+
+  static prepareFullInspection(bytes: Uint8Array, proof: MetadataProof, requested: MetadataLimits, budget: OriginalInspectionBudget) {
+    return this.loadFullSource(bytes, requested, (doc, limits) => {
+      const p = checkedProof(proof, limits);
+      const { detail, inspect } = prepareSourceAndOriginals(doc, p, limits, budget);
+      return { source: this.fromInspection(doc, p, limits, detail), inspect };
+    });
+  }
+
+  private static loadFullSource<T>(bytes: Uint8Array, requested: MetadataLimits, read: (doc: PhysicalDoc, limits: MetadataLimits) => T): T {
     const limits = checkLimits(requested);
     if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > limits.maxTotalBytes) fail('full-source-budget');
     try {
       const doc = A.load<Record<string, any>>(bytes.slice(), { allowMissingChanges: false });
       if (A.getMissingDeps(doc, []).length) fail('full-source-dependencies');
-      return ProjectMetadataSource.validated(doc, proof, limits);
+      return read(doc, limits);
     } catch (error) { if (error instanceof MetadataSourceError || error instanceof EditorAttributionError) throw error; return fail('full-source-invalid'); }
   }
 

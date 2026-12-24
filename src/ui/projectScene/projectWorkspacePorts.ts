@@ -199,7 +199,7 @@ export interface ProjectWorkspacePorts {
     target: { kind: 'entry' } | { kind: 'view'; viewId: string; field: 'name' | 'orderKey' | 'camera' | 'background' } }[];
   materials(sceneId: string): { source: MaterialSource; review: readonly WorkspaceMaterialReview[] };
   createModelPreview?(): { root: HTMLElement; show(token: string, sceneId: string, assetId: string, operationId: string, label: string): void; render(sceneId: string): void; dispose(): void };
-  createViewport(canvas: HTMLCanvasElement, changed: () => void,
+  createViewport(canvas: HTMLCanvasElement, changed: (camera?: 'moving' | 'stopped') => void,
     propose: (target: WorkspaceSurface, position: Point3, phase?: 'begin' | 'adjust' | 'restore') => boolean,
     proposeModel?: (proposal: WorkspaceModelProposal) => boolean): WorkspaceViewport;
   changed(): void;

@@ -254,6 +254,38 @@ async function readParentFixture() {
 }
 
 describe('OPFS one readonly parent hint with fresh file lookup', () => {
+  it('06e §29 reads a bounded small snapshot only on pull and leaves large inputs streaming', async () => {
+    const f = await readParentFixture();
+    const file = (await f.fs.readStream('deep/parent/a'))!;
+    const source = await file.blob!(), read = vi.spyOn(source, 'arrayBuffer');
+    const first = file.stream('small-snapshot');
+    await Promise.resolve();
+    expect(read).not.toHaveBeenCalled();
+    expect(await new Response(first).text()).toBe('1234');
+    expect(await new Response(file.stream('small-snapshot')).text()).toBe('1234');
+    expect(read).toHaveBeenCalledTimes(2);
+    read.mockResolvedValueOnce(new ArrayBuffer(3));
+    await expect(file.stream('small-snapshot').getReader().read()).rejects.toThrow('short read');
+    f.put('deep/parent/a', new Uint8Array(1_048_577));
+    const large = (await f.fs.readStream('deep/parent/a'))!;
+    const native = vi.spyOn(await large.blob!(), 'stream');
+    await large.stream('small-snapshot').cancel();
+    expect(native).toHaveBeenCalledOnce();
+  });
+  it('06e §29 cancels an in-flight small snapshot without delivering late bytes', async () => {
+    const file = (await (await readParentFixture()).fs.readStream('deep/parent/a'))!;
+    let finish!: (buffer: ArrayBuffer) => void;
+    const pending = new Promise<ArrayBuffer>(resolve => { finish = resolve; });
+    const read = vi.spyOn(await file.blob!(), 'arrayBuffer').mockReturnValueOnce(pending);
+    const reader = file.stream('small-snapshot').getReader();
+    const part = reader.read();
+    await Promise.resolve();
+    expect(read).toHaveBeenCalledOnce();
+    await reader.cancel();
+    finish(new ArrayBuffer(4));
+    expect((await part).done).toBe(true);
+    expect((await reader.read()).done).toBe(true);
+  });
   it('gets fresh handles and Files for all four reads while shortening repeated parent lookup', async () => {
     const f = await readParentFixture();
     expect(await f.fs.readText('deep/parent/a')).toBe('1234');
@@ -274,6 +306,19 @@ describe('OPFS one readonly parent hint with fresh file lookup', () => {
     f.put('deep/parent/a', 'later');
     expect(await f.fs.readText('deep/parent/a')).toBe('later');
     expect(f.root.resolve).toHaveBeenCalledTimes(1);
+  });
+  it('walks a common prefix once without sharing leaf failures or later lookups', async () => {
+    const f = await readParentFixture();
+    f.directories.add('deep/other'); f.put('deep/other/b', 'elsewhere');
+    const result = await Promise.all([
+      f.fs.readText('deep/parent/a'), f.fs.readText('deep/missing/a'), f.fs.readText('deep/other/b'),
+    ]);
+    expect(result).toEqual(['1234', null, 'elsewhere']);
+    expect(f.directory).toHaveBeenCalledTimes(4);
+    expect(f.file).toHaveBeenCalledTimes(2);
+    f.directories.add('deep/missing'); f.put('deep/missing/a', 'now present');
+    expect(await f.fs.readText('deep/missing/a')).toBe('now present');
+    expect(f.directory).toHaveBeenCalledTimes(6);
   });
   it('closes admission before entering native code even with an already queued sibling', async () => {
     const f = await readParentFixture(); f.put('deep/parent/b', 'other');

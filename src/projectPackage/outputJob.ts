@@ -1,10 +1,10 @@
 import { assertOutputSpace } from './outputSpace';
 import { withJobDiscovery, type JobDiscovery, type OutputJobRead } from './jobDiscovery';
-import type { ProjectWorkspaceFS } from '../platform/fs';
+import type { ProjectWorkspaceFS, WorkspaceReadableFile } from '../platform/fs';
 import { checkRequiredCapabilities } from '../projectMetadata/requiredCapabilities';
 import type { OriginBlobStore } from '../projectMetadata/blobStore';
 import { fail, type MetadataLimits } from '../projectMetadata/format';
-import { json, newId, readReceipt, technicalId, writeReceipt } from '../projectMetadata/persistence';
+import { isSelectedBackupRead, json, newId, readBackupBytes, readReceipt, readReceiptSnapshot, technicalId, writeReceipt } from '../projectMetadata/persistence';
 import { ProjectMetadataSource } from '../projectMetadata/source';
 import { PACKAGE_LIMITS as L, type EvidenceRef } from './contract';
 import { packageByteHash, readManifestControl } from './manifest';
@@ -20,6 +20,10 @@ const reference = (v: unknown) => ref(encode(v));
 const root = (fs: ProjectWorkspaceFS) => `${fs.projectRoot ? `${fs.projectRoot}/` : ''}v2/packages/`;
 const unique = (refs: EvidenceRef[]) => [...new Map(refs.map(r => [r.sha256, r])).values()].sort((a, b) => a.sha256.localeCompare(b.sha256));
 type Inventory = ReturnType<typeof protectedWorkspaceInventory>;
+type ControlFiles = Map<string, WorkspaceReadableFile>;
+function readControl<T>(fs: ProjectWorkspaceFS, path: string, limits: MetadataLimits, files?: ControlFiles) {
+  return files ? readReceiptSnapshot<T>(files.get(path) ?? null, limits) : readReceipt<T>(fs, path, limits);
+}
 interface Inputs { metadata: Uint8Array; manifest: Uint8Array; inventory: Inventory; bases: { records: WorkspaceBaseRecord[] } }
 type Artifact = { kind: 'artifactVerified'; archive: EvidenceRef; location: 'opfsArtifact'; sinkId: string };
 type Detail = Artifact | { kind: 'baseRecorded'; completion: EvidenceRef; baseRecord: EvidenceRef } |
@@ -34,11 +38,15 @@ const checkRef = (r: EvidenceRef, max: number = L.archiveBytes) => {
 /** Retained output only. Session owns writes; no current-Project substitution or external sink discovery. */
 export class WorkspaceOutputJob {
   readonly source: ProjectMetadataSource;
+  private preparedBase?: ReturnType<typeof ProjectMetadataSource.prepareFullInspection>;
   private constructor(private readonly fs: ProjectWorkspaceFS, readonly id: string, private readonly limits: MetadataLimits,
-    private readonly inputs: Inputs) {
+    private readonly inputs: Inputs, inspectBase = false) {
     technicalId(id);
     const m = this.manifest();
-    this.source = ProjectMetadataSource.fromFullSource(inputs.metadata, { identity: m.identity, envelope: m.metadataEnvelope }, limits);
+    const proof = { identity: m.identity, envelope: m.metadataEnvelope };
+    if (inspectBase) this.preparedBase = ProjectMetadataSource.prepareFullInspection(inputs.metadata, proof, limits,
+      { maxNodes: L.inspectionNodes, maxWork: L.inspectionWork });
+    this.source = this.preparedBase?.source ?? ProjectMetadataSource.fromFullSource(inputs.metadata, proof, limits);
     checkRequiredCapabilities(m.requiredCapabilities, this.source.requiredCapabilities);
     if (json(this.source.heads) !== json(m.targetHeads) || json(ref(inputs.metadata)) !== json({ sha256: m.metadata.sha256, byteLength: m.metadata.byteLength })) fail('output-source');
   }
@@ -51,13 +59,16 @@ export class WorkspaceOutputJob {
     if (m.purpose !== 'teamWorkspace') return fail('output-purpose'); return m;
   }
   private records() {
-    const m = this.manifest(), capture = { schema: 'lociview-package-capture-1',
-      source: { identity: m.identity, metadataEnvelope: m.metadataEnvelope, heads: m.targetHeads }, sourceMetadata: ref(this.inputs.metadata),
-      purpose: 'teamWorkspace', scope: { kind: 'wholeProject' }, protectedInventory: reference(this.inputs.inventory), exchangeBases: reference(this.inputs.bases) };
-    const prepared = { schema: 'lociview-package-output-1', capture: reference(capture), packageId: m.packageId,
-      manifest: ref(this.inputs.manifest), payloads: [m.metadata, ...m.blobs], roots: {
+    const m = this.manifest(), manifest = ref(this.inputs.manifest), metadata = ref(this.inputs.metadata);
+    const inventory = reference(this.inputs.inventory), bases = reference(this.inputs.bases);
+    const capture = { schema: 'lociview-package-capture-1',
+      source: { identity: m.identity, metadataEnvelope: m.metadataEnvelope, heads: m.targetHeads }, sourceMetadata: metadata,
+      purpose: 'teamWorkspace', scope: { kind: 'wholeProject' }, protectedInventory: inventory, exchangeBases: bases };
+    const captureRef = reference(capture);
+    const prepared = { schema: 'lociview-package-output-1', capture: captureRef, packageId: m.packageId,
+      manifest, payloads: [m.metadata, ...m.blobs], roots: {
         blobs: this.inputs.inventory.blobs.map(b => ({ sha256: b.sha256, byteLength: b.byteLength })),
-        evidence: unique([ref(this.inputs.metadata), ref(this.inputs.manifest), reference(capture), reference(this.inputs.inventory), reference(this.inputs.bases),
+        evidence: unique([metadata, manifest, captureRef, inventory, bases,
           ...this.inputs.bases.records.flatMap(b => [b.evidence.manifest, b.evidence.metadata])]) } };
     const start = { schema: 'lociview-package-job-start-1', jobId: this.id, operation: 'send', prepared: reference(prepared) };
     return { capture, prepared, start };
@@ -69,44 +80,70 @@ export class WorkspaceOutputJob {
   }
   static async ids(fs: ProjectWorkspaceFS, cleanup?: OutputCleanupRead, packagePaths?: readonly string[]) {
     cleanup?.assertOwner(fs);
+    return this.discover(fs, packagePaths);
+  }
+  private static async discover(fs: ProjectWorkspaceFS, packagePaths?: readonly string[], charged?: Map<string, ControlFiles>) {
     const prefix = `${root(fs)}output/`, paths = packagePaths ? packagePaths.filter(p => p.startsWith(prefix)) : await fs.list(prefix);
     if (paths.length > L.entryCount) return fail('output-job-budget');
+    const ids = new Set<string>();
     let controls = 0;
     for (const path of paths) {
       if (!/^[0-9a-f]{32}\/(metadata\.am|manifest\.json|inventory\.json|bases\.json|capture\.json|prepared\.json|start\.json|abandoned\.json|steps\/[0-9a-f]{64}\.json|artifacts\/[0-9a-f]{32}\.zip)$/.test(path.slice(prefix.length))) fail('output-path');
+      const id = path.slice(prefix.length, prefix.length + 32);
+      if (!ids.has(id)) {
+        ids.add(id);
+        charged?.set(id, new Map());
+      }
       if (path.endsWith('.zip') || path.endsWith('/metadata.am')) continue;
       const file = await fs.readStream(path);
-      if (!file || file.size > L.controlBytes || (controls += file.size) > L.controlsBytes) fail('output-control-budget');
+      if (!file || !Number.isSafeInteger(file.size) || file.size < 0 || file.size > L.controlBytes ||
+          (controls += file.size) > L.controlsBytes) return fail('output-control-budget');
+      const files = charged?.get(id);
+      if (files?.has(path)) fail('output-path');
+      files?.set(path, file);
     }
-    return [...new Set(paths.map(p => p.slice(prefix.length).split('/')[0]!))];
+    return [...ids];
   }
   static async state(fs: ProjectWorkspaceFS, id: string, limits: MetadataLimits, cleanup?: OutputCleanupRead) {
     technicalId(id); if (!(await this.ids(fs, cleanup)).includes(id)) return fail('output-missing');
     return this.stateKnown(fs, id, limits);
   }
-  private static async stateKnown(fs: ProjectWorkspaceFS, id: string, limits: MetadataLimits) {
-    const path = `${root(fs)}output/${id}/`, start = await fs.readStream(`${path}start.json`), abandoned = await fs.readStream(`${path}abandoned.json`);
+  private static async stateKnown(fs: ProjectWorkspaceFS, id: string, limits: MetadataLimits, files?: ControlFiles) {
+    const path = `${root(fs)}output/${id}/`;
+    const start = files?.get(path + 'start.json') ?? await fs.readStream(path + 'start.json');
+    const abandoned = files?.get(path + 'abandoned.json') ?? await fs.readStream(path + 'abandoned.json');
+    if (files && (files.has(path + 'start.json') !== !!start || files.has(path + 'abandoned.json') !== !!abandoned)) fail('output-state');
     if (start) { if (abandoned) return fail('output-state'); return 'started' as const; }
-    if ((await fs.list(`${path}steps/`)).length) return fail('output-state');
+    if ((await fs.list(`${path}steps/`)).length || files && [...files.keys()].some(key => key.startsWith(path + 'steps/'))) return fail('output-state');
     if (abandoned) {
-      if (json(await readReceipt(fs, `${path}abandoned.json`, limits)) !== json(this.abandonment(id))) fail('output-state');
+      if (json(await readControl(fs, `${path}abandoned.json`, limits, files)) !== json(this.abandonment(id))) fail('output-state');
       return 'abandoned' as const;
     }
     return 'unstarted' as const;
   }
   /** Same owned observation only; standalone state/open remain fresh. */
-  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<WorkspaceOutputJob>>) => Promise<Result>, packagePaths?: readonly string[]) {
+  static withDiscovery<Result>(fs: ProjectWorkspaceFS, limits: MetadataLimits, action: (observation: JobDiscovery<OutputJobRead<WorkspaceOutputJob>>) => Promise<Result>, packagePaths?: readonly string[], manualLease?: object) {
     const owned = { ...limits };
-    return withJobDiscovery<OutputJobRead<WorkspaceOutputJob>, Result>(() => this.ids(fs, undefined, packagePaths), async id => {
-      const state = await this.stateKnown(fs, id, owned);
+    const charged = isSelectedBackupRead(fs, manualLease) ? new Map<string, ControlFiles>() : undefined;
+    let single = false;
+    return withJobDiscovery<OutputJobRead<WorkspaceOutputJob>, Result>(async () => {
+      const ids = await this.discover(fs, packagePaths, charged);
+      single = ids.length === 1;
+      return ids;
+    }, async id => {
+      // One read per discovered ID can use the exact files charged to this
+      // traversal. Repeated or overlapping requests must open their own.
+      const files = charged?.get(id);
+      charged?.delete(id);
+      const state = await this.stateKnown(fs, id, owned, files);
       if (state !== 'started') return { state };
-      const { job, steps } = await this.openStarted(fs, id, owned);
-      await job.validateCompletionFromSteps(steps);
+      const { job, steps } = await this.openStarted(fs, id, owned, manualLease, files, single);
+      await job.validateCompletionFromSteps(steps, manualLease);
       if (!steps.some(s => s.detail.kind === 'baseRecorded')) {
         const artifact = steps.find(s => s.detail.kind === 'artifactVerified'); if (artifact) await job.readArtifactStep(artifact);
       }
       return { state, job, kinds: Object.freeze(steps.map(step => step.detail.kind)) };
-    }, action);
+    }, action).finally(() => charged?.clear());
   }
   private static abandonment(id: string) { return { schema: 'lociview-workspace-output-abandoned-1', jobId: id, stage: 'beforeStart' }; }
   static async abandon(fs: ProjectWorkspaceFS, id: string, limits: MetadataLimits) {
@@ -118,19 +155,24 @@ export class WorkspaceOutputJob {
     if (await this.state(fs, id, limits, cleanup) !== 'started') return fail('output-unstarted');
     return (await this.openStarted(fs, id, limits)).job;
   }
-  private static async openStarted(fs: ProjectWorkspaceFS, id: string, limits: MetadataLimits) {
+  private static async openStarted(fs: ProjectWorkspaceFS, id: string, limits: MetadataLimits, manualLease?: object, files?: ControlFiles, single = false) {
     const path = `${root(fs)}output/${id}/`;
     const bytes = async (name: string, max: number) => {
-      const file = await fs.readStream(`${path}${name}`); if (!file || file.size > max) return fail('output-input-missing');
-      const value = await fs.readBytes(`${path}${name}`); if (!value || value.length !== file.size) return fail('output-input-missing'); return value;
+      const file = files && name === 'manifest.json' ? files.get(path + name) : await fs.readStream(path + name);
+      if (!file || file.size > max) return fail('output-input-missing');
+      const value = await readBackupBytes(fs, `${path}${name}`, file, manualLease); if (!value || value.length !== file.size) return fail('output-input-missing'); return value;
     };
     const metadata = await bytes('metadata.am', L.sourceBytes), manifest = await bytes('manifest.json', L.controlBytes);
-    const inventory = await readReceipt<Inventory>(fs, `${path}inventory.json`, limits), bases = await readReceipt<Inputs['bases']>(fs, `${path}bases.json`, limits);
+    const inventory = await readControl<Inventory>(fs, path + 'inventory.json', limits, files);
+    const bases = await readControl<Inputs['bases']>(fs, path + 'bases.json', limits, files);
     if (!inventory || !bases || Object.keys(bases).join(',') !== 'records' || !Array.isArray(bases.records) || bases.records.length > 16 ||
       Object.keys(inventory).sort().join(',') !== 'blobs,schema' || inventory.schema !== 'lociview-protected-inventory-1' || !Array.isArray(inventory.blobs) || inventory.blobs.length > L.blobCount) return fail('output-input');
-    const job = new WorkspaceOutputJob(fs, id, limits, { metadata, manifest, inventory, bases }), expected = job.records();
-    for (const [name, value] of Object.entries(expected)) if (json(await readReceipt(fs, `${path}${name}.json`, limits)) !== json(value)) fail('output-input-binding');
-    const steps = await job.steps(); return { job, steps };
+    // Two steps require an artifact and its base. A cancelled or incomplete
+    // output must not incur the original-inspection budget of a completed base.
+    const inspectBase = single && files && [...files.keys()].filter(name => name.startsWith(path + 'steps/')).length >= 2;
+    const job = new WorkspaceOutputJob(fs, id, limits, { metadata, manifest, inventory, bases }, inspectBase), expected = job.records();
+    for (const [name, value] of Object.entries(expected)) if (json(await readControl(fs, `${path}${name}.json`, limits, files)) !== json(value)) fail('output-input-binding');
+    const steps = await job.readSteps(files, expected.start); return { job, steps };
   }
   frozenBases() { return structuredClone(this.inputs.bases); }
   frozenInventory() { return structuredClone(this.inputs.inventory); }
@@ -147,10 +189,14 @@ export class WorkspaceOutputJob {
     return WorkspaceOutputJob.open(this.fs, this.id, this.limits);
   }
   async steps(): Promise<Step[]> {
+    return this.readSteps();
+  }
+  private async readSteps(files?: ControlFiles, expectedStart?: ReturnType<WorkspaceOutputJob['records']>['start']): Promise<Step[]> {
     const paths = await this.fs.list(this.path('steps/')); if (paths.length > 4) return fail('output-step-budget');
-    const rows: Step[] = [], start = reference(this.records().start);
+    if (files && paths.length !== [...files.keys()].filter(file => file.startsWith(this.path('steps/'))).length) fail('output-step');
+    const rows: Step[] = [], start = reference(expectedStart ?? this.records().start);
     for (const path of paths) {
-      const s = await readReceipt<Step>(this.fs, path, this.limits);
+      const s = await readControl<Step>(this.fs, path, this.limits, files);
       if (!s || Object.keys(s).sort().join(',') !== 'detail,jobId,previous,schema,start' || s.schema !== 'lociview-package-job-step-1' ||
         s.jobId !== this.id || path !== this.path(`steps/${reference(s).sha256}.json`) || json(s.start) !== json(start)) return fail('output-step');
       rows.push(s);
@@ -201,18 +247,37 @@ export class WorkspaceOutputJob {
   async validateCompletion() {
     return this.validateCompletionFromSteps(await this.steps());
   }
-  private async validateCompletionFromSteps(rows: readonly Step[]) {
+  // A completed output and its local table entry refer to the very same
+  // files. Only the owning private traversal can consume this observation.
+  private checkedBase?: { path: string; size: number; lease: object; record: WorkspaceBaseRecord };
+  takeCheckedBase(fs: ProjectWorkspaceFS, lease?: object) {
+    this.assertOwner(fs);
+    const base = this.checkedBase;
+    if (!base || base.lease !== lease || !isSelectedBackupRead(fs, lease)) return;
+    this.checkedBase = undefined;
+    const prepared = this.preparedBase;
+    this.preparedBase = undefined;
+    return { path: base.path, size: base.size, record: base.record,
+      prepared: prepared && { inspection: prepared, limits: this.limits, evidence: base.record.evidence },
+      manifest: () => this.inputs.manifest.slice(), metadata: () => this.inputs.metadata.slice() };
+  }
+  private async validateCompletionFromSteps(rows: readonly Step[], manualLease?: object) {
     const completed = rows.find(s => s.detail.kind === 'baseRecorded');
     if (!completed || completed.detail.kind !== 'baseRecorded') return;
     const record = this.baseRecord();
     if (json(completed.detail.baseRecord) !== json(reference(record))) return fail('output-base-binding');
-    if (json(await readReceipt(this.fs, `${root(this.fs)}bases/${record.workspacePackageId}/${reference(record).sha256}.json`, this.limits)) !== json(record)) return fail('output-base-missing');
-    for (const expected of this.originalEvidence()) {
-      const e = ref(expected), path = `${root(this.fs)}evidence/${e.sha256}`, file = await this.fs.readStream(path);
+    const basePath = `${root(this.fs)}bases/${record.workspacePackageId}/${reference(record).sha256}.json`;
+    const file = manualLease && isSelectedBackupRead(this.fs, manualLease) ? await this.fs.readStream(basePath) : undefined;
+    const storedRecord = file === undefined ? await readReceipt(this.fs, basePath, this.limits) : await readReceiptSnapshot(file, this.limits);
+    if (json(storedRecord) !== json(record)) return fail('output-base-missing');
+    for (const e of [record.evidence.manifest, record.evidence.metadata]) {
+      const path = `${root(this.fs)}evidence/${e.sha256}`, file = await this.fs.readStream(path);
       if (!file || file.size !== e.byteLength) return fail('output-base-evidence');
-      const stored = await this.fs.readBytes(path); if (!stored || json(ref(stored)) !== json(e)) return fail('output-base-evidence');
+      const stored = await readBackupBytes(this.fs, path, file, manualLease);
+      if (!stored || json(ref(stored)) !== json(e)) return fail('output-base-evidence');
     }
     await this.readArtifactStep(rows.find(s => s.detail.kind === 'artifactVerified'));
+    if (file && manualLease) this.checkedBase = { path: basePath, size: file.size, lease: manualLease, record };
   }
   async generate(store: OriginBlobStore, signal?: AbortSignal) {
     const currentSteps = await this.steps();
@@ -238,9 +303,10 @@ export class WorkspaceOutputJob {
     await this.append({ kind: 'artifactVerified', archive: { sha256: generated.sha256, byteLength: generated.byteLength }, location: 'opfsArtifact', sinkId });
   }
   baseRecord(): WorkspaceBaseRecord {
-    const m = this.manifest(); return { identity: m.identity, metadataEnvelope: m.metadataEnvelope, workspacePackageId: m.packageId,
-      workspaceManifestSha256: packageByteHash(this.inputs.manifest), declaredHeads: [...m.targetHeads],
-      evidence: { manifest: ref(this.inputs.manifest), metadata: ref(this.inputs.metadata) }, completions: [{ observation: 'generated' }] };
+    const m = this.manifest(), manifest = ref(this.inputs.manifest);
+    return { identity: m.identity, metadataEnvelope: m.metadataEnvelope, workspacePackageId: m.packageId,
+      workspaceManifestSha256: manifest.sha256, declaredHeads: [...m.targetHeads],
+      evidence: { manifest, metadata: ref(this.inputs.metadata) }, completions: [{ observation: 'generated' }] };
   }
   originalEvidence() { return [this.inputs.manifest.slice(), this.inputs.metadata.slice()]; }
   async baseRecorded(record: WorkspaceBaseRecord) {

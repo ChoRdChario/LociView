@@ -7,7 +7,7 @@ import type { StoredBlobRef } from '../projectMetadata/blobStore';
 import type { WorkspaceBaseRecord } from './workspaceBases';
 import { PACKAGE_LIMITS as L, summaryAlgorithm, type AutomaticSummary, type Entry, type EvidenceRef } from './contract';
 import { canonicalControl, packageByteHash, PackageControlError } from './manifest';
-import { frozenBaseSource } from './contributionEvidence';
+import { prepareBackupBase } from './contributionEvidence';
 import { summarizeFullHistory } from './historySummary';
 import { planWorkspaceClosure } from './closure';
 import { protectedWorkspaceInventory } from './protectedInventory';
@@ -68,6 +68,21 @@ export function backupEvidenceRefs(table: BackupBaseTable): readonly EvidenceRef
 /** Pure complete known-profile proof. No live store, output job or restore receipt. */
 export async function inspectBackupOriginals(source: ProjectMetadataSource, tableBytes: Uint8Array,
   evidence: readonly BackupEvidenceBytes[], limits: MetadataLimits, signal?: AbortSignal) {
+  return describeBackup(source, tableBytes, evidence, limits, signal);
+}
+
+/** A fresh load and its original-history inspection use the same physical traversal.
+ * The prepared inspection belongs only to the first source, never to its bases. */
+export function openBackupSource(bytes: Uint8Array, proof: MetadataProof, sourceLimits: MetadataLimits) {
+  const { source, inspect } = ProjectMetadataSource.prepareFullInspection(bytes, proof, sourceLimits,
+    { maxNodes: L.inspectionNodes, maxWork: L.inspectionWork });
+  return { source, describe: (table: Uint8Array, evidence: readonly BackupEvidenceBytes[], limits: MetadataLimits, signal?: AbortSignal) =>
+    describeBackup(source, table, evidence, limits, signal, inspect) };
+}
+
+async function describeBackup(source: ProjectMetadataSource, tableBytes: Uint8Array,
+  evidence: readonly BackupEvidenceBytes[], limits: MetadataLimits, signal?: AbortSignal,
+  inspectFirst?: () => ReturnType<ProjectMetadataSource['inspectOriginal']>) {
   checkAbort(signal);
   const { table, dependencies: declared } = readBackupBases(tableBytes, source.proof), expected = backupEvidenceRefs(table);
   if (!Array.isArray(evidence) || evidence.length !== expected.length || !same(evidence.map(e => e.reference), expected)) fail('backup-evidence-union');
@@ -81,12 +96,14 @@ export async function inspectBackupOriginals(source: ProjectMetadataSource, tabl
   const mediaRecords = new Map<string, JsonObject>();
   const controlHashes = new Set<string>(), semantic = new Map<string, StoredBlobRef>();
   const charge = (n: number) => { work += n; if (work > L.inspectionWork) fail('backup-inspection-budget'); };
-  const inspect = async (s: ProjectMetadataSource) => {
+  const remaining = () => ({ maxNodes: L.inspectionNodes - nodes, maxWork: L.inspectionWork - work });
+  const inspect = async (s: ProjectMetadataSource, prepared?: typeof inspectFirst) => {
     includesDeclaredEditorNames ||= s.includesDeclaredEditorNames; requiredCapabilities = capabilityUnion(requiredCapabilities, s.requiredCapabilities);
     operations += s.originalCounts.operations;
     dependencies += s.originalCounts.dependencies;
     if (operations > 100_000 || dependencies > L.dependencyReferences) fail('backup-source-budget');
-    const inspection = await s.inspectOriginal({ maxNodes: L.inspectionNodes - nodes, maxWork: L.inspectionWork - work }); checkAbort(signal);
+    const inspection = prepared ? await prepared() : await s.inspectOriginal(remaining());
+    checkAbort(signal);
     for (const scalar of inspection.scalars) if (scalar.path.length === 2 && scalar.path[0] === 'mediaResourcesById' && scalar.value.kind === 'value') {
       const record = scalar.value.value as JsonObject; mediaRecords.set(canonical(record), record);
     }
@@ -97,14 +114,15 @@ export async function inspectBackupOriginals(source: ProjectMetadataSource, tabl
     for (const ref of closure.semanticRefs) semantic.set(canonical(ref as unknown as JsonValue), ref);
     return { inspection, counts, closure };
   };
-  const current = await inspect(source), guaranteed: Entry[] = [];
+  const current = await inspect(source, inspectFirst), guaranteed: Entry[] = [];
   for (const row of table.records) {
     checkAbort(signal);
     const { completions: _historical, label: _label, ...proof } = row;
     const manifestBytes = byHash.get(row.evidence.manifest.sha256)!, metadataBytes = byHash.get(row.evidence.metadata.sha256)!;
     if (!controlHashes.has(row.evidence.manifest.sha256)) { baseControlBytes += manifestBytes.length; controlHashes.add(row.evidence.manifest.sha256); }
     if (baseControlBytes + tableBytes.length > L.controlsBytes) fail('backup-control-budget');
-    const base = frozenBaseSource(proof, manifestBytes, metadataBytes, limits), description = await inspect(base.source);
+    const base = prepareBackupBase(proof, manifestBytes, metadataBytes, limits, remaining());
+    const description = await inspect(base.source, base.inspect);
     if (!same(description.closure.entries, base.manifest.blobs) || !same(description.counts.entityClasses, base.manifest.summary.entityClasses) ||
       !same(description.counts.fieldClasses, base.manifest.summary.fieldClasses)) fail('backup-base-source');
     guaranteed.push(...base.blobs);

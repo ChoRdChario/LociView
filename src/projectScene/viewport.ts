@@ -88,7 +88,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   let issue: string | null = null, contextLost = false, dragging = false, axis: ViewportObservation['axis'] = null, serial = 0, raf = 0;
   let lastObsSerial = -1, lastObsWidth = -1, lastObsHeight = -1, lastObsPose: CameraPose | null = null, lastObsBackground: SolidBackground | null = null;
   let displayObservation = '', lastDisplayObservation = '';
-  let lastDrawSerial = -1, visualDirty = true;
+  let lastDrawSerial = -1, overlaySerial = -1, visualDirty = true;
   let semanticRevision = 0, observedSemanticRevision = -1, frameGeneration = 0;
   const presentationListeners = new Set<(frame: ViewportPresentationFrame) => boolean>();
   const projectedScratch = new THREE.Vector3();
@@ -96,7 +96,22 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   const clipMinScratch = new THREE.Vector3(), clipMaxScratch = new THREE.Vector3();
   const clipExtMinScratch = new THREE.Vector3(), clipExtMaxScratch = new THREE.Vector3();
   const clipDeltaScratch = new THREE.Vector3(), clipCenterScratch = new THREE.Vector3();
-  function notify() { semanticRevision++; changed(); }
+  function notify(motion?: 'moving' | 'stopped') { semanticRevision++; changed(motion); }
+  let poseTimer: ReturnType<typeof setTimeout> | undefined;
+  // Live navigation never edits the shared starting view. Remember only a
+  // settled view in this viewport, or transfer the live pose on scene exit.
+  function rememberPose() {
+    clearTimeout(poseTimer);
+    if (display && !disposed && !entryPending) poses.set(display.sceneId, pose);
+  }
+  function cameraMotion(moving: boolean, silent = false) {
+    clearTimeout(poseTimer);
+    if (disposed) return;
+    if (!moving) poseTimer = setTimeout(rememberPose, 3000);
+    const motion = moving ? 'moving' : 'stopped';
+    if (silent) changed(motion);
+    else notify(motion);
+  }
   function projectPosition(position: readonly [number, number, number]) {
     const p = projectedScratch.set(position[0], position[1], position[2]); if (camera) p.project(camera);
     const depthVisible = Boolean(camera && p.z >= -1 && p.z <= 1);
@@ -154,7 +169,10 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   }
   function endNavigation(id?:string,shouldNotify=true){
     if(!navigation||id!==undefined&&navigation.id!==id)return false;
-    observePose();navigation=null;syncOrbit();if(shouldNotify){serial++;notify();}return true;
+    observePose(); navigation = null; syncOrbit();
+    if (shouldNotify) serial++;
+    cameraMotion(false, !shouldNotify);
+    return true;
   }
   const mouseNavigation = (event: PointerEvent) => {
     if (!controls || event.pointerType === 'touch' || event.button !== 1) return;
@@ -172,7 +190,6 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       up: poseTuple(camera.up), projection: camera instanceof THREE.PerspectiveCamera
         ? { kind: 'perspective', verticalFov: THREE.MathUtils.degToRad(camera.fov) }
         : { kind: 'orthographic', verticalSpan: (camera.top - camera.bottom) / camera.zoom } };
-    if (display) { poses.set(display.sceneId, pose); backgrounds.set(display.sceneId, background); }
   }
   function useCapture(input: DisplayCapture) {
     const c = readProjectCamera(input.camera), b = readSolidBackground(input.background);
@@ -221,19 +238,18 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     })]);
   }
   // Eviction hints for one settled viewport, never source admission limits.
-  function canPausePhoto() {
+  function pauseForRecord() {
     const resources = saved.rasterResources;
-    if (!canvas.ownerDocument.defaultView?.matchMedia?.('(pointer: coarse)').matches ||
-        !renderer || !camera || !controls || !resources || !modelKey || !detail?.settled ||
+    if (!renderer || !camera || !controls || !resources || !modelKey || !detail ||
         textureSwap || cleanupFailure || blockedNext || capacityIssue || retiring.size ||
-        dragging || navigation || gizmo?.dragging || renderer.getContext().isContextLost()) return false;
+        dragging || navigation || gizmo?.dragging || renderer.getContext().isContextLost()) return 'busy';
     const usage = resources.snapshot();
     // The renderer reserves the whole composition pool. Its lease stays live,
     // but only count the current layout against the pause threshold.
-    const bytes = usage.gpuBytes - (rendererTarget?.intent.gpuBytes ?? 0) + (smoothLayout?.bytes ?? 0);
+    const targetBytes = (rendererTarget?.intent.gpuBytes ?? 0) - (smoothLayout?.bytes ?? 0);
     const limit = 64 * 1024 * 1024;
-    if (usage.closed || usage.active || usage.queued || bytes > limit ||
-        canvas.width * canvas.height > 2_073_600) return false;
+    if (usage.closed || (usage.active && !detail.decoding) || usage.queued) return 'busy';
+    if (canvas.width * canvas.height > 2_073_600) return 'budget';
     let geometryBytes = 0;
     const seen = new Set<THREE.BufferGeometry>();
     models.traverse(node => {
@@ -243,7 +259,12 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       geometryBytes += geometry.index?.array.byteLength ?? 0;
       for (const attribute of Object.values(geometry.attributes)) geometryBytes += attribute.array.byteLength;
     });
-    return geometryBytes <= limit;
+    if (geometryBytes > limit) return 'budget';
+    const trim = usage.gpuBytes - targetBytes > limit;
+    const ending = detail.pause(trim);
+    if (ending) trackRetirement(ending);
+    if (resources.snapshot().gpuBytes - targetBytes > limit) return 'budget';
+    return trim ? 'overview' : 'kept';
   }
   function matchesPausedPhoto(next: RenderDisplay) {
     if (!photoWitness || !display || !modelKey || !renderer || renderer.getContext().isContextLost()) return false;
@@ -257,17 +278,20 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   }
   function retirePhoto() {
     forgetPhoto();
+    canvas.dataset.recordView = 'released';
     try { release(); return true; }
     catch (error) { cleanupFailure ??= error; active = false; issue = errorText(error); return false; }
   }
   function release() {
     projected = undefined;
+    if (photoPaused) canvas.dataset.recordView = 'released';
     photoPaused = false;
     if (released) return;
     frameGeneration++;
     pickEpoch++;
     pinPointerActive = false;
     const oldGizmo=gizmo,oldControls=controls,oldRenderer=renderer,oldTarget=rendererTarget;
+    if (dragging) cameraMotion(false, true);
     observePose();cancelAnimationFrame(raf);raf=0;gizmo=null;controls=null;camera=null;renderer=null;rendererTarget=undefined;modelKey='';dragging=false;modelFailures.clear();
     // Retire demand and surfaces before disposing their renderer. A new
     // renderer obtains fresh images from the checked source.
@@ -390,13 +414,14 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       }, busy => { syncOrbit(busy); serial++; if (!applying) notify(); }, () => { visualDirty = true; }) : null;
       controls = new OrbitControls(camera, input); controls.enableDamping = false; controls.target.copy(target);
       controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: THREE.MOUSE.PAN };
-      controls.addEventListener('start', () => { dragging = true; serial++; notify(); });
-      controls.addEventListener('end', () => { dragging = false; observePose(); serial++; notify(); });
+      controls.addEventListener('start', () => { dragging = true; serial++; cameraMotion(true); });
+      controls.addEventListener('end', () => { dragging = false; observePose(); serial++; cameraMotion(false); });
       controls.addEventListener('change', () => {
         if (!applying) { try { axis = null; observePose(); updateClipping(); serial++; pickEpoch++; } catch (e) { fail(e); } }
       });
       controls.update();
       scene.background = new THREE.Color().setRGB(...background.colorSrgb, THREE.SRGBColorSpace);
+      if (dragging) { dragging = false; cameraMotion(false, true); }
       previousControls?.dispose();
       previousGizmo?.dispose(); gizmo?.update(display?.modelEdit ?? display?.pinEdit); syncOrbit();
       // The old OrbitControls.disconnect resets this shared element to auto.
@@ -484,7 +509,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     if(gsRender){try{if(presentation&&smooth.length&&smoothLayout&&!smoothIssue)gsRender.render(scene,camera,before,frame=>drawSmooth(smooth,before,frame));else hideSmooth(smooth,()=>gsRender!.render(scene,camera!,before));}catch(e){gsIssue=errorText(e);clearSmooth();const failed=gsRender;gsRender=null;try{retireGs(failed);}catch(cleanup){gsIssue+=` ${errorText(cleanup)}`;}for(const s of sources){s.ready=false;s.issue=gsIssue;}pickEpoch++;serial++;notify();hideSmooth(smooth,()=>{before();renderer!.render(scene,camera!);});}}
     else if(presentation&&smooth.length)drawSmooth(smooth,before);else{before();renderer.render(scene,camera);}
     textureSwap = false;
-    detail?.frame(models, camera, modelKey);
+    detail?.frame(models, camera, modelKey, dragging || !!navigation);
     if(presentation)canvas.dataset.compositionDocumentBytes=String(presentation.budget.used);
     // New draw owners have acquired their program refs before the old source table retires.
     for(const surface of resident.values())surface.materialFrameSeen?.();
@@ -496,11 +521,12 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       raf = requestAnimationFrame(draw);
       if (rawPixelRatio !== (globalThis.devicePixelRatio || 1)) ensure();
       const owner = { display, generation: frameGeneration, renderer, camera, serial };
-      let drew = false;
-      if (visualDirty || lastDrawSerial !== serial) {
+      const frameChanged = visualDirty || lastDrawSerial !== serial;
+      const overlayOnly = !visualDirty && overlaySerial === serial;
+      if (frameChanged) {
         // Clear before drawing: decoder/sort callbacks may invalidate this frame.
         visualDirty = false; lastDrawSerial = serial;
-        renderFrame(); drew = true;
+        if (!overlayOnly) renderFrame();
       }
       if (serial !== lastObsSerial || width !== lastObsWidth || height !== lastObsHeight || pose !== lastObsPose || background !== lastObsBackground || displayObservation !== lastDisplayObservation) {
         lastObsSerial = serial; lastObsWidth = width; lastObsHeight = height; lastObsPose = pose; lastObsBackground = background; lastDisplayObservation = displayObservation;
@@ -509,7 +535,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         const current = active && !disposed && !issue && !contextLost && display === owner.display && frameGeneration === owner.generation &&
           renderer === owner.renderer && camera === owner.camera && serial === owner.serial;
         // A resource callback may reenter/update during renderFrame. It must not publish the old frame.
-        if (drew && current) {
+        if (frameChanged && current) {
           painted = owner.display;
           const model = painted?.models.length === 1 ? painted.models[0] : undefined;
           paintedModelKey = model?.shape === 'saved-glb' && !modelFailures.has(model.binding.assetId) &&
@@ -518,7 +544,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
             photoRequest = undefined; photoWitness = undefined;
           }
         }
-        const handled = !semanticChange && drew && current && presentFrame();
+        const handled = !semanticChange && frameChanged && !overlayOnly && current && presentFrame();
         if (!handled) changed();
       }
     } catch (e) { fail(e); }
@@ -568,7 +594,6 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
             throw Error('モデルの原寸画像を転送できません。3D表示を再試行してください。');
         }, detail ? { install: detail.install } : {}));
         if (entryPending) enterScene();
-        else { pose = poses.get(display.sceneId) ?? pose; background = backgrounds.get(display.sceneId) ?? background; }
         installPose(); buildModels(); previewModels();
       }
       if (resized || !raf) {
@@ -631,6 +656,10 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   const unsubscribeAdmission=residency?.subscribe(()=>{if(!blockedNext||disposed||!active||retryScheduled)return;retryScheduled=true;
     queueMicrotask(()=>{retryScheduled=false;if(blockedNext&&!disposed&&active){viewport.update(blockedNext);ensure();}});});
   const isDragging = () => dragging || !!navigation || !!gizmo?.dragging;
+  // Markers and record windows are DOM overlays. Reuse only a settled GLB
+  // frame. The model key includes geometry, placement, visibility and materials.
+  const staticView = (view: RenderDisplay) => !view.readOnly && !view.materialPreview && !view.modelEdit &&
+    !view.pinEdit && !view.preview && view.models.length === 1 && view.models[0]?.shape === 'saved-glb';
   const viewport:ReturnType<ViewportFactory>={
     isDragging,
     observePresentation(listener) { if(disposed)return()=>{};presentationListeners.add(listener);return()=>{presentationListeners.delete(listener);}; },
@@ -638,18 +667,31 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if (photoPaused && !matchesPausedPhoto(next) && !retirePhoto()) return;
       requestModels(next);
       if(!admitDisplay(next))return;
+      const moving = isDragging();
       if(next!==display){frameGeneration++;semanticRevision++;endNavigation(undefined,false);}
       const sceneChanged = display?.sceneId !== next.sceneId;
       const boundsChanged = JSON.stringify(display?.bounds) !== JSON.stringify(next.bounds);
       const visibilityChanged = JSON.stringify(display?.hiddenAssetIds) !== JSON.stringify(next.hiddenAssetIds);
       if (Boolean(display?.materialPreview) !== Boolean(next.materialPreview)) pickEpoch++;
       if (visibilityChanged) {pickEpoch++;if([...resident.values()].some(s=>s.gs))clearGs(gsIntent);}
-      if (sceneChanged) observePose();
+      if (sceneChanged && !entryPending) { observePose(); rememberPose(); }
+      const previousKey = modelKey;
+      const reuse = active && !sceneChanged && !boundsChanged && !visibilityChanged && !visualDirty &&
+        !moving && !issue && !contextLost && !textureSwap && !photoRequest && !smoothPending &&
+        !waitingBudget && !smoothIssue && paintedModelKey && painted === display && display &&
+        staticView(display) && staticView(next) && lastDrawSerial === serial && lastObsSerial === serial;
       const observation = JSON.stringify([next.token, next.pins, next.preview]);
       display = next; displayObservation = observation;
       if (sceneChanged) { entryPending = true; if (renderer) { enterScene(); installPose(); } }
       else if (boundsChanged) { observePose(); installPose(); }
-      buildModels(); previewModels(); gizmo?.update(next.modelEdit ?? next.pinEdit); serial++;
+      buildModels();
+      if (reuse && modelKey === previousKey && lastDrawSerial === serial) {
+        // Still publish the new token and projected pins on the next frame.
+        // Any subsequent camera, resource or size invalidation wins.
+        overlaySerial = ++serial;
+      } else {
+        previewModels(); gizmo?.update(next.modelEdit ?? next.pinEdit); serial++;
+      }
     },
     async idle() {
       if (cleanupFailure) throw cleanupFailure;
@@ -680,13 +722,16 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       let inspection: { representationId: string; signal: AbortSignal } | undefined;
       if (active && !next) {
         forgetPhoto();
+        canvas.dataset.recordView = photo ? 'changed' : 'released';
         const model = photo && photoModel(painted, photo);
         const modelKey = model && residentModelKeys.get(model.binding.assetId);
         const pin = photo && painted?.pins.find(row => row.id === photo.captionId);
         if (photo && modelKey && modelKey === paintedModelKey && pin && projectPosition(pin.position).visible && !issue && !contextLost &&
           !modelFailures.has(photo.assetId) && !smoothIssue && !smoothPending && !waitingBudget) {
           photoWitness = { target: photo, modelKey };
-          if (display && canPausePhoto() && matchesPausedPhoto(display)) {
+          const decision = display && matchesPausedPhoto(display) ? pauseForRecord() : 'changed';
+          canvas.dataset.recordView = decision;
+          if (decision === 'kept' || decision === 'overview') {
             photoPaused = true;
             frameGeneration++; pickEpoch++;
             observePose();
@@ -781,13 +826,13 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if (!translation.toArray().every(Number.isFinite)) return false;
       const previousAxis = axis;
       camera.position.add(translation); controls.target.add(translation); controls.update();
-      axis = previousAxis; notify(); return true;
+      axis = previousAxis; cameraMotion(false); return true;
     },
     navigateCamera(event){
       if(event.phase==='end')return endNavigation(event.id);
       if(event.phase==='begin'){
         if(disposed||!active||!renderer||!camera||!controls||issue||contextLost||!display||dragging||navigation||gizmo?.dragging)return false;
-        navigation={id:event.id,kind:event.kind,controls,display};syncOrbit();serial++;notify();return true;
+        navigation={id:event.id,kind:event.kind,controls,display};syncOrbit();serial++;cameraMotion(true);return true;
       }
       const owner=navigation;
       if(!owner||owner.id!==event.id)return false;
@@ -803,7 +848,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if (intent.kind === 'recall') throw new Error('保存した視点は未接続です。');
       if (intent.kind === 'projection') pose = switchProjection(pose, intent.projection);
       else { if (!display.bounds) throw new Error('表示するモデルがありません。'); pose = fittedPose(display.bounds, pose, width / height, intent.kind === 'axis' ? intent.axis : undefined); }
-      axis = intent.kind === 'axis' ? intent.axis : null; installPose(); observePose(); serial++; notify();
+      axis = intent.kind === 'axis' ? intent.axis : null; installPose(); observePose(); serial++; cameraMotion(false);
     },
     capture() {
       if (!active || !renderer || issue || !display || dragging || navigation || gizmo?.dragging) throw new Error('3D表示を確認してください。');
@@ -835,7 +880,9 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       poses.set(display.sceneId, pose); backgrounds.set(display.sceneId, background); notice = null; serial++; notify();
     },
     retry() { painted = null; forgetPhoto(); saved.retry?.(); if(blockedNext){this.update(blockedNext);ensure();return;} if (contextLost) throw new Error('描画環境の復旧を待って再試行してください。'); release(); issue = null; requestModels(display); ensure(); },
-    dispose() { painted = null; forgetPhoto(); disposed = true;presentationListeners.clear();unsubscribeTargets?.();unsubscribeResidents?.();unsubscribeAdmission?.(); try { release(); }
+    dispose() {
+      if (dragging || navigation) changed('stopped');
+      clearTimeout(poseTimer); painted = null; forgetPhoto(); disposed = true;presentationListeners.clear();unsubscribeTargets?.();unsubscribeResidents?.();unsubscribeAdmission?.(); try { release(); }
       finally { resize.disconnect(); canvas.removeEventListener('pointerdown', mouseNavigation, true);
       canvas.removeEventListener('webglcontextlost', lost); canvas.removeEventListener('webglcontextrestored', restored); } },
   };

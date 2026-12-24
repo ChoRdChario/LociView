@@ -4,7 +4,7 @@ import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases }
 import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=__CHECK_VERSION__';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証16';
+const revision = '検証17';
 const stamp = '__CHECK_VERSION__';
 const checkPath = location.pathname + '?v=' + stamp;
 document.getElementById('check-loading').hidden = true;
@@ -215,7 +215,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[0-6]))$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[0-7]))$/.exec(last.build)?.[1] : undefined;
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -232,7 +232,7 @@ function readLast() {
     previousListing: last.previousListing === true,
     stoppedAfter: Number.isFinite(last.stoppedAfter) && last.stoppedAfter >= 0 ? last.stoppedAfter : undefined,
     observed: Array.isArray(last.observed) ? last.observed.slice(0, 30)
-      .map(value => Number.isSafeInteger(value) && value >= 0 && value < 128 ? value : 0) : undefined,
+      .map(value => Number.isSafeInteger(value) && value >= 0 && value < 8192 ? value : 0) : undefined,
     life: Number.isSafeInteger(last.life) && last.life >= 0 && last.life < 128 ? last.life : undefined,
     trace: readTrace(last.trace, reasons),
   };

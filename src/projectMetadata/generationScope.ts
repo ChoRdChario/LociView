@@ -1,10 +1,11 @@
 import type { ProjectWorkspaceFS, WorkspaceReadableFile, WorkspaceTextCreation } from '../platform/fs';
 import { fail } from './format';
-import { metadataPath, registerBackupPhases, type BackupPhase, registerReadOperation, registerStagingReadOperation, registerTextCommit, registerWriteFence, technicalId, type MetadataReadPorts, type TextCommitPhase, type TextCommitPorts } from './persistence';
+import { metadataPath, registerBackupPhases, type BackupPhase, registerReadOperation, registerStagingReadOperation, registerTextCommit, registerWriteFence, technicalId, type ManualRead, type MetadataReadPorts, type TextCommitPhase, type TextCommitPorts } from './persistence';
 import type { MetadataStorageFactory, MetadataStoragePort } from './repository';
 
 /** Local storage identity only; Project identity and its logical-root lease do not change. */
 export type WorkspaceGenerationId = string | null;
+type SelectionAudit = () => Promise<void | readonly string[]>;
 export interface GenerationStorageConnection {
   readonly factory: MetadataStorageFactory;
   dispose(): Promise<void>;
@@ -64,21 +65,32 @@ function fencedStream(open: () => ReadableStream<Uint8Array>, check: () => Promi
   }, { highWaterMark: 0 });
 }
 
-/** A private phase cannot write a Journal receipt, index, start/step receipt or database.
+/** Only a dedicated one-record phase may write its named output receipt.
+ * No phase may write a Journal receipt or database.
  * Root selection is audited at both boundaries. Each operation still checks
  * the live lease and is restricted to this phase's uncommitted files. */
 async function runBackupPhase<T>(root: ProjectWorkspaceFS, fs: ProjectWorkspaceFS, phase: BackupPhase,
   assertOwner: () => void, audit: (additional: number) => Promise<void>,
-  action: (files: ProjectWorkspaceFS, live: () => Promise<void>) => Promise<T>): Promise<T> {
+  action: (files: ProjectWorkspaceFS, live: () => Promise<void>) => Promise<T>, reserved?: number): Promise<{ result: T; remaining: number }> {
   const { projectRoot, mutationAuthority } = fs;
-  const entries = phase.kind === 'archive' ? 1 : phase.entries;
+  const entries = phase.kind === 'archive' || phase.kind === 'receipt' ? 1 : phase.entries;
   if (!Number.isSafeInteger(entries) || entries < 1) return fail('backup-phase-budget');
   const prefix = phase.kind === 'evidence' ? metadataPath(fs, 'evidence/')
     : phase.kind === 'originals' || phase.kind === 'changes' ? metadataPath(fs, `journal/${technicalId(phase.jobId)}/`)
     : `${projectRoot}/v2/packages/backup-output/${technicalId(phase.jobId)}/`;
   const evidence = phase.kind === 'originals' ? new Set(phase.evidence) : undefined;
   const artifact = phase.kind === 'archive' ? `artifacts/${technicalId(phase.sinkId)}.zip` : undefined;
+  const record = phase.kind === 'receipt' ? phase.record : undefined;
+  let receiptPath: string | undefined;
+  if (phase.kind === 'receipt') {
+    if (record === 'index') receiptPath = `${projectRoot}/v2/packages/backup-output-index/${technicalId(phase.jobId)}.json`;
+    else if (record === 'start') receiptPath = prefix + 'start.json';
+    else if (record && typeof record.step === 'string' && /^[0-9a-f]{64}$/.test(record.step))
+      receiptPath = prefix + 'steps/' + record.step + '.json';
+    else return fail('backup-phase-path');
+  }
   const allowed = (path: string, type: 'text' | 'bytes' | 'stream') => {
+    if (phase.kind === 'receipt') return type === 'text' && path === receiptPath;
     if (!path.startsWith(prefix)) return false;
     const name = path.slice(prefix.length);
     if (phase.kind === 'archive') return type === 'stream' && name === artifact;
@@ -99,7 +111,7 @@ async function runBackupPhase<T>(root: ProjectWorkspaceFS, fs: ProjectWorkspaceF
     mutationAuthority.assertWorkspaceWriteAuthorized();
   };
   const live = async () => check();
-  const pendingInputs = phase.kind === 'originals' || phase.kind === 'changes' ? new Set<string>() : undefined;
+  const pendingInputs = phase.kind === 'originals' || phase.kind === 'changes' || phase.kind === 'receipt' ? new Set<string>() : undefined;
   const written = new Set<string>(), pending = new Set<Promise<unknown>>();
   let failure: { error: unknown } | undefined;
   const perform = <R>(path: string, write: 'text' | 'bytes' | 'stream' | undefined, work: () => Promise<R>) => {
@@ -144,8 +156,12 @@ async function runBackupPhase<T>(root: ProjectWorkspaceFS, fs: ProjectWorkspaceF
   });
   // Inputs still need index, start, ZIP and its receipt. The stream still
   // needs its receipt. These slots never increase this writer's capability.
-  const later = phase.kind === 'inputs' ? 4 : phase.kind === 'archive' ? 1 : 0;
-  check(); await audit(entries + later); check();
+  const later = phase.kind === 'inputs' ? 4 : phase.kind === 'archive' ? 1
+    : record === 'index' ? 3 : record === 'start' ? 2 : 0;
+  check();
+  if (reserved === undefined) await audit(entries + later);
+  else if (phase.kind !== 'receipt' || reserved !== entries + later) fail('backup-phase-budget');
+  check();
   let result!: T;
   try { result = await action(files, live); }
   catch (error) { failure ??= { error }; }
@@ -160,7 +176,7 @@ async function runBackupPhase<T>(root: ProjectWorkspaceFS, fs: ProjectWorkspaceF
   mutationAuthority.assertWorkspaceWriteAuthorized();
   if (failure) throw failure.error;
   if (phase.kind === 'archive' && !reachedEnd) fail('backup-phase-incomplete');
-  return result;
+  return { result, remaining: later };
 }
 
 /**
@@ -169,11 +185,12 @@ async function runBackupPhase<T>(root: ProjectWorkspaceFS, fs: ProjectWorkspaceF
  * unwrapped root. The opener MUST isolate each generation in its own database.
  */
 export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
-  input: Readonly<{ generationId: WorkspaceGenerationId; allowCreate: boolean; assertSelected: () => Promise<void>;
-    assertWritable?: () => Promise<void>; assertOriginalWritable?: () => Promise<void>; assertSelectedWritable?: () => Promise<void>;
+  input: Readonly<{ generationId: WorkspaceGenerationId; allowCreate: boolean; assertSelected: SelectionAudit;
+    assertWritable?: () => Promise<void>; assertOriginalWritable?: () => Promise<void>; assertSelectedWritable?: SelectionAudit;
     auditReadOperations?: boolean; stagingReadOwner?: StagingReadOwner; ordinaryTextCommit?: () => boolean;
     assertOriginalTextWritable?: () => Promise<void>;
-    backupPhase?: { kind: 'first' | 'manual'; enabled(): boolean; audit(additional: number, kind: BackupPhase['kind']): Promise<void> } }>,
+    backupPhase?: { kind: 'first' | 'manual'; enabled(): boolean; audit(additional: number, kind: BackupPhase['kind']): Promise<void>;
+      beginSelected?(): Promise<ManualRead['selection']> } }>,
   openStorage: GenerationStorageOpener) {
   const generationId = checkedId(input.generationId), allowCreate = input.allowCreate,
     assertSelected = input.assertSelected, assertWritable = input.assertWritable,
@@ -189,14 +206,15 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
   const projectRoot = generationId === null ? root.projectRoot : `${prefix}v2/generations/${generationId}`;
   const namespace = projectRoot ?? '';
   let disposed = false;
-  const checkState = async (assertState: () => Promise<void>) => {
+  const checkState = async <T>(assertState: () => Promise<T>) => {
     if (disposed) fail('generation-closed');
-    await assertState();
+    const result = await assertState();
     if (disposed) fail('generation-closed');
+    return result;
   };
-  const check = () => checkState(assertSelected);
+  const check = async () => { await checkState(assertSelected); };
   const checkWrite = async () => {
-    if (assertSelectedWritable) return checkState(assertSelectedWritable);
+    if (assertSelectedWritable) { await checkState(assertSelectedWritable); return; }
     if (assertOriginalWritable) return checkState(assertOriginalWritable);
     if (!assertWritable) return check();
     await check(); await assertWritable(); await check();
@@ -264,7 +282,11 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
     },
     remove: (path: string) => { ownPath(path); return write(() => root.remove(path)); },
   });
-  registerWriteFence(fs, checkWrite);
+  registerWriteFence(fs, opening => {
+    const backup = input.backupPhase;
+    return opening && assertSelectedWritable && backup?.kind === 'manual' && backup.enabled() && backup.beginSelected
+      ? checkState(backup.beginSelected) : checkWrite();
+  });
   await check();
   const connection = await openStorage(generationId, allowCreate);
   try { await check(); } catch (error) { disposed = true; await connection.dispose().catch(() => undefined); throw error; }
@@ -294,13 +316,47 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
   // bind named pure readers only; no shared active-operation switch is used.
   const scopedOperation = async <T>(action: (ports: TextCommitPorts) => Promise<T>, text?: {
     transaction: string; documentKey: string; assertLease(): void
-  }, preparing?: () => void): Promise<T> => {
+  }, preparing?: () => void, manual?: ManualRead): Promise<T> => {
     let active = true;
     let phase: TextCommitPhase = 'journal';
     const reachedReadback = () => phase === 'readback';
     const journalRoot = text && metadataPath(fs, `journal/${technicalId(text.transaction)}/`);
     if (text && (!text.documentKey || text.documentKey === 'storage-adapter-id')) return fail('text-commit-document');
-    const audit = (text || preparing) && originalTextWritable ? () => checkState(originalTextWritable) : text ? checkWrite : check;
+    // Use the opening inventory when available. A leased preparation lists
+    // only the subtrees it needs. Both compare used names on exit.
+    const journalPrefix = metadataPath(fs, 'journal/');
+    const packages = `${namespace}/v2/packages/`;
+    const listed = new Map<string, Promise<string[]>>();
+    let inventory: readonly string[] | undefined;
+    const canUseListing = (path: string) => {
+      if (path === journalPrefix) return !text || reachedReadback();
+      if (text || preparing || input.backupPhase?.kind !== 'manual' || !input.backupPhase.enabled()) return false;
+      return path === packages + 'receive/' || path === packages + 'bases/' || path === packages + 'scene-append/';
+    };
+    const listVisible = async (path: string) => {
+      const paths = await root.list(path);
+      for (const item of paths) {
+        canonicalPath(item, false);
+        if (!item.startsWith(path) || namespace && !within(item, namespace)) fail('generation-list-outside');
+      }
+      return paths.filter(item => !isReserved(item));
+    };
+    const compareNames = (path: string, names: readonly string[], files: readonly string[]) => {
+      const remaining = new Set(names);
+      if (remaining.size !== names.length) fail('generation-list-changed');
+      for (const file of files) if (file.startsWith(path) && !remaining.delete(file)) fail('generation-list-changed');
+      if (remaining.size) fail('generation-list-changed');
+    };
+    const audit = async () => {
+      if ((text || preparing) && originalTextWritable) return checkState(originalTextWritable);
+      if (!assertSelectedWritable || preparing) return text ? checkWrite() : check();
+      const files = await checkState(manual?.selection ?? (text || manual ? assertSelectedWritable : assertSelected));
+      for (const [path, pending] of listed) {
+        if (!files) return fail('generation-list-changed');
+        compareNames(path, await pending, files);
+      }
+      inventory = files || undefined;
+    };
     const assertTextOwner = () => {
       const assertLease = text?.assertLease ?? preparing;
       if (!assertLease || disposed || !input.ordinaryTextCommit?.()) return fail('text-commit-expired');
@@ -311,6 +367,7 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
     const assertLive = () => {
       if (!active || disposed) fail('generation-read-expired');
       if (stagingReadOwner) { root.mutationAuthority.assertEditable(); stagingReadOwner(fs, factory); }
+      manual?.assertLive();
       if (text || preparing) assertTextOwner();
     };
     const live = async () => { assertLive(); };
@@ -353,12 +410,23 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
       exists: (path: string) => { ownPath(path); return perform(() => root.exists(path)); },
       list: (path: string) => {
         ownPath(path, true); return perform(async () => {
-          const paths = await root.list(path);
-          for (const item of paths) {
-            canonicalPath(item, false);
-            if (!item.startsWith(path) || namespace && !within(item, namespace)) fail('generation-list-outside');
+          if (!(inventory || manual) || !canUseListing(path)) {
+            const fresh = await listVisible(path);
+            // Output slot, capacity and receipt checks need independent listings.
+            // Keep names for comparison, never serve them from the earlier read.
+            if (manual?.selection) {
+              const prior = listed.get(path);
+              if (prior) compareNames(path, await prior, fresh);
+              else listed.set(path, Promise.resolve(fresh.slice()));
+            }
+            return fresh;
           }
-          return paths.filter(item => !isReserved(item));
+          let names = listed.get(path);
+          if (!names) {
+            names = inventory ? Promise.resolve(inventory.filter(item => item.startsWith(path))) : listVisible(path);
+            listed.set(path, names);
+          }
+          return (await names).slice();
         });
       },
       writeText: text ? (path: string, value: string, creation?: WorkspaceTextCreation) => {
@@ -419,10 +487,15 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
         if (originalTextWritable) { await audit(); assertLive(); }
         return result;
       }
-      if (stagingReadOwner || text) assertLive();
-      await audit();
-      if (stagingReadOwner || text) assertLive();
-      if (!stagingReadOwner && !text) { const result = await action(ports); await check(); await live(); return result; }
+      // The exclusive command already selected the destination. These private
+      // reads grant no writes and release no result before their own fresh audit.
+      if (manual) assertLive();
+      else {
+        if (stagingReadOwner || text) assertLive();
+        await audit();
+        if (stagingReadOwner || text) assertLive();
+      }
+      if (!stagingReadOwner && !text) { const result = await action(ports); await audit(); await live(); return result; }
       let result: T | undefined, failure: unknown, failed = false;
       try { result = await action(ports); }
       catch (error) { failed = true; failure = error; }
@@ -444,12 +517,16 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
     }
     finally { active = false; }
   };
-  if (auditReadOperations) registerReadOperation(fs, factory, scopedOperation);
-  else if (stagingReadOwner) registerStagingReadOperation(fs, factory, scopedOperation);
+  if (auditReadOperations) registerReadOperation(fs, factory, (action, manual) =>
+    scopedOperation(action, undefined, undefined, manual));
+  else if (stagingReadOwner) registerStagingReadOperation(fs, factory, action => scopedOperation(action));
   const backup = input.backupPhase;
   if (backup && generationId !== null) {
-    registerBackupPhases(fs, backup, (phase, assertLease, action) => {
-      if (!backup.enabled()) return action(fs);
+    registerBackupPhases(fs, backup, (phase, assertLease, action, receipts) => {
+      if (!backup.enabled()) {
+        if (receipts) return fail('backup-phase-expired');
+        return action(fs);
+      }
       const staging = phase.kind === 'originals' || phase.kind === 'changes';
       if (staging && phase.jobId !== generationId) return fail('backup-phase-binding');
       if (backup.kind === 'first'
@@ -460,11 +537,23 @@ export async function openWorkspaceGeneration(root: ProjectWorkspaceFS,
         if (disposed || !backup.enabled()) fail('backup-phase-expired');
         stagingReadOwner?.(fs, factory);
       };
-      return runBackupPhase(root, fs, phase, assertOwner, additional => checkState(() => backup.audit(additional, phase.kind)), action);
+      const audit = (kind: BackupPhase['kind']) => (additional: number) => checkState(() => backup.audit(additional, kind));
+      return runBackupPhase(root, fs, phase, assertOwner, audit(phase.kind), action).then(async ({ result, remaining }) => {
+        if (!receipts) return result;
+        if (phase.kind !== 'inputs') return fail('backup-phase-binding');
+        // Only the fixed sequence can consume a closing reservation. The
+        // previous writer has expired and the next port is path-restricted.
+        const { jobId } = phase;
+        const index = await runBackupPhase(root, fs, { kind: 'receipt', jobId, record: 'index' },
+          assertOwner, audit('receipt'), receipts.index, remaining);
+        await runBackupPhase(root, fs, { kind: 'receipt', jobId, record: 'start' },
+          assertOwner, audit('receipt'), receipts.start, index.remaining);
+        return result;
+      });
     });
   }
   if (input.ordinaryTextCommit && (originalTextWritable || assertSelectedWritable && generationId !== null))
-    registerTextCommit(fs, factory, input.ordinaryTextCommit, (action, assertLease) =>
+    registerTextCommit(fs, factory, generationId !== null, input.ordinaryTextCommit, (action, assertLease) =>
       scopedOperation(action, undefined, assertLease), (transaction, documentKey, action, assertLease) =>
       scopedOperation(action, { transaction, documentKey, assertLease }));
   return Object.freeze({ generationId, fs, factory, check,

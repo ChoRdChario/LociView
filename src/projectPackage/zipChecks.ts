@@ -15,9 +15,10 @@ export class ZipCrc32 {
   private value = 0xffffffff;
   update(bytes: Uint8Array): void {
     let value = this.value;
+    const words = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let i = 0;
     for (; i + 8 <= bytes.length; i += 8) {
-      const word = value ^ bytes[i]! ^ (bytes[i + 1]! << 8) ^ (bytes[i + 2]! << 16) ^ (bytes[i + 3]! << 24);
+      const word = value ^ words.getUint32(i, true);
       value = table[7 * 256 + (word & 255)]! ^ table[6 * 256 + ((word >>> 8) & 255)]! ^ table[5 * 256 + ((word >>> 16) & 255)]! ^ table[4 * 256 + (word >>> 24)]! ^
         table[3 * 256 + bytes[i + 4]!]! ^ table[2 * 256 + bytes[i + 5]!]! ^ table[256 + bytes[i + 6]!]! ^ table[bytes[i + 7]!]!;
     }

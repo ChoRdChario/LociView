@@ -1,4 +1,4 @@
-import { NativeSha256 } from '../nativeGs/sha256';
+import { hashOwnedBytes, NativeSha256 } from '../nativeGs/sha256';
 import { yieldTask } from '../core/taskYield';
 import { PACKAGE_LIMITS as L, type Entry } from './contract';
 import { checkPackageEntryTable, readManifestControl, PackageControlError, type ManifestControl } from './manifest';
@@ -194,13 +194,32 @@ export class PackageArchive {
     };
     const inspectOne = async (entry: ZipEntry, target?: Uint8Array) => {
       const crc = new ZipCrc32(), hash = new NativeSha256();
-      await ranges.inspectEntry(entry, checkLocal(entry), checkDescriptor(entry), (bytes, first, offset) => {
+      let whole: Promise<string> | undefined;
+      const scan = ranges.inspectEntry(entry, checkLocal(entry), checkDescriptor(entry), (bytes, first, offset) => {
         if (first && entry.path.startsWith('blobs/')) rejectNestedZip(bytes);
         if (target) target.set(bytes, offset);
-        crc.update(bytes); hash.update(bytes); archiveHash.update(bytes);
+        // Only a complete, dedicated native payload block qualifies. Headers,
+        // partial blocks and the archive itself still use streaming checks.
+        if (first && entry.path.startsWith('blobs/') && !bytes.byteOffset && bytes.buffer instanceof ArrayBuffer &&
+            bytes.buffer.byteLength === entry.byteLength && entry.byteLength <= nativeBlockBytes) {
+          // Hash this owned block while the logical scan continues. Observe
+          // rejection immediately, but preserve format and CRC error priority.
+          whole = hashOwnedBytes(new Uint8Array(bytes.buffer));
+          void whole.catch(() => {});
+        }
+        if (!whole) hash.update(bytes);
+        crc.update(bytes); archiveHash.update(bytes);
       }, bytes => archiveHash.update(bytes), bytes => archiveHash.update(bytes));
-      if (crc.digest() !== entry.crc32) return fail('zip-crc');
-      observed.push({ path: entry.path, byteLength: entry.byteLength, sha256: hash.digestHex() });
+      try {
+        await scan;
+        if (crc.digest() !== entry.crc32) return fail('zip-crc');
+      } catch (error) {
+        await whole?.catch(() => {});
+        throw error;
+      }
+      const sha256 = whole ? await whole : hash.digestHex();
+      ranges.assertLive();
+      observed.push({ path: entry.path, byteLength: entry.byteLength, sha256 });
     };
     const manifest = new Uint8Array(entries[0]!.byteLength), checksum = new Uint8Array(entries[1]!.byteLength);
     await inspectOne(entries[0]!, manifest);

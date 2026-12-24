@@ -284,9 +284,9 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
       try { await reload(); } catch { /* Keep the first failure and retained bytes. */ } throw error;
     } finally { progress = undefined; busy = false; if (operation === work) operation = undefined; }
   };
-  const adopt = async (fresh = false) => {
+  const adopt = async (firstOpening?: typeof BackupRestoreJob.openSelected) => {
     if (closed) throw Error('画面を閉じました。復元先は再度開いて確認してください。');
-    const opened = await measure('adopt', () => openNormalValidationHost(ordinary, lease, undefined, fresh)); handedOff = true;
+    const opened = await measure('adopt', () => openNormalValidationHost(ordinary, lease, undefined, firstOpening)); handedOff = true;
     if (witness) {
       witness.producing = false;
       if (matchesPreview(witness, opened)) witness.ready = { host: opened, token: opened.read().source!.token };
@@ -296,6 +296,7 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
   };
   const runJob = async (job: BackupRestoreJob, prepare: FirstRestoreDisplay, attempt: 'fresh' | 'retry') => {
     const staging = await measure('open-staging', () => job.openStaging(databases)), service = validationGenerationService(staging, options);
+    let firstOpening: typeof BackupRestoreJob.openSelected | undefined;
     try {
       const initialize = () => service.session.initializeBackup(job);
       const read = await measure('initialize', () => options.lazyImages || attempt === 'fresh'
@@ -304,9 +305,11 @@ export async function openValidationEntry(options: ValidationHostOptions): Promi
       if (!next) throw Error('復元先の表示を確認できません。');
       await measure('display', () => prepare(next, service.content));
       if (closed) throw Error('画面を閉じました。復元記録は保持しています。');
-      await measure('select', () => job.select(null, service, databases, scope => validationGenerationService(scope, options)));
+      const create = (scope: typeof staging) => validationGenerationService(scope, options);
+      if (attempt === 'fresh') firstOpening = await measure('select', () => job.selectFirst(service, databases, create));
+      else await measure('select', () => job.select(null, service, databases, create));
     } finally { service.content.releasePreparedImages(); service.content.releasePreparedModels(); await staging.dispose(); }
-    return adopt(attempt === 'fresh');
+    return adopt(firstOpening);
   };
   return {
     kind: 'first-backup-recovery', run, get readOnly() { return options.mode === 'view' || !lease.holdsWriteLock; },
@@ -394,14 +397,14 @@ export async function openValidationHost(options: ValidationHostOptions) {
   return openNormalValidationHost(options);
 }
 async function openNormalValidationHost(options: ValidationHostOptions, inheritedLease?: ProjectMutationSession, opening?: OpeningLeaseOwner,
-  useOpeningRead = !inheritedLease || !!opening) {
+  firstOpening?: typeof BackupRestoreJob.openSelected) {
   const run = technicalId(options.run), root = `${validationArea}/${run}`;
   if (options.mode === 'view' && options.initial) throw Error('閲覧ではプロジェクトを作成できません。');
   if (options.mode === 'view' && options.workspaceFile) throw Error('閲覧では作業一式を取り込めません。');
   if (options.mode === 'view' && options.reviewEdit) throw Error('閲覧中は編集コピーを作成できません。');
   if ([options.initial, options.workspaceFile, options.reviewEdit].filter(Boolean).length > 1) throw Error('作成元を一つ選択してください。');
   if (options.reviewEdit && options.reviewEdit.run !== run) throw Error('編集コピーの作成先を確認してください。');
-  const open = (reviewBootstrap?: ReviewBootstrapOperation) => openValidationHostOwned(options, run, root, inheritedLease, useOpeningRead, reviewBootstrap, opening);
+  const open = (reviewBootstrap?: ReviewBootstrapOperation) => openValidationHostOwned(options, run, root, inheritedLease, firstOpening, reviewBootstrap, opening);
   if (!options.reviewEdit) return open();
   // Admit the complete initial copy before activating its Project or creating a DB.
   // Only this immediate bootstrap borrows the lease; later Host actions acquire anew.
@@ -418,7 +421,7 @@ async function openNormalValidationHost(options: ValidationHostOptions, inherite
 }
 type ReviewBootstrapOperation = <T>(action: () => Promise<T>) => Promise<T>;
 async function openValidationHostOwned(options: ValidationHostOptions, run: string, root: string,
-  inheritedLease: ProjectMutationSession | undefined, useOpeningRead: boolean, reviewBootstrap?: ReviewBootstrapOperation, opening?: OpeningLeaseOwner) {
+  inheritedLease: ProjectMutationSession | undefined, firstOpening?: typeof BackupRestoreJob.openSelected, reviewBootstrap?: ReviewBootstrapOperation, opening?: OpeningLeaseOwner) {
   const measure = <T>(stage: string, action: () => Promise<T>) => measureValidation(options.timing, stage, action);
   const inspectInput = async (file: Blob | PackageArchive, observe?: Parameters<typeof WorkspaceArchive.fromSelectedArchive>[3]) => {
     const selected = file instanceof PackageArchive ? await file.reopenCapturedControl() : await PackageArchive.inspect(file);
@@ -464,16 +467,18 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
     };
     // Only the normal opening and the successful first restore can consume
     // this connection's verified destination. Preview text never supplies it.
-    let openingRead: { read: MetadataSessionRead; current: () => boolean } | undefined;
-    const initialHost = useOpeningRead && !fresh && !options.initial && !incoming && !options.reviewEdit &&
-      lease.holdsWriteLock && options.mode !== 'view' ? (read: MetadataSessionRead, current: () => boolean) => { openingRead = { read, current }; } : undefined;
+    let openingRead: { read: MetadataSessionRead; current: () => boolean; emptyPackages: boolean } | undefined;
+    const initialHost = (!inheritedLease || opening || firstOpening) && !fresh && !options.initial && !incoming && !options.reviewEdit &&
+      lease.holdsWriteLock && options.mode !== 'view' ? (read: MetadataSessionRead, current: () => boolean, emptyPackages: boolean) => {
+        openingRead = { read, current, emptyPackages };
+      } : undefined;
     connection = await measure('host.open.generation', () => openValidationGeneration(lease.workspace, options,
       fresh && !!(options.initial || incoming || options.reviewEdit) && lease.holdsWriteLock,
-      reading ? { initialHost, observeRead: read => {
+      { initialHost, firstOpening, ...(reading && { observeRead: read => {
         try { openingText = validatedResumeReading(read, run); } catch { /* Keep only optional owned display text. */ }
       }, observeMetadataRead: read => {
         try { showReading(validatedResumeReading(read, run)); } catch { /* Text formatting has no Project authority. */ }
-      } } : { initialHost }));
+      } }) }));
     if (connection.restorePending) withdrawReading();
     if (openingText && !connection.restorePending) await measure('host.open.reading', async () => {
       await connection!.check(); showReading(openingText);
@@ -542,7 +547,7 @@ async function openValidationHostOwned(options: ValidationHostOptions, run: stri
     if (reading && !readingShown && !connection?.restorePending) {
       try { showReading(validatedResumeReading(last, run)); } catch { /* Optional display formatting has no authority. */ }
     }
-    await reloadReceive(last);
+    if (!reused || !openingRead?.emptyPackages) await reloadReceive(last);
     if (reused && (!canUseOpening() || unfinishedReceive() || unfinishedOutput() || outputDiscoveryFailure)) {
       connection.requireStrictChecks?.();
       openingRead = undefined;
