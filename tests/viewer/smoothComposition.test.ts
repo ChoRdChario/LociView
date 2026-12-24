@@ -37,6 +37,19 @@ describe('01g fixed viewport policy and target ownership',()=>{
 });
 
 describe('owned final-alpha hooks before MRT for all admitted material classes',()=>{
+  it('changes only the accumulated colour and weight for half precision and isolates its shader variants',()=>{
+    const material=new THREE.MeshBasicMaterial();
+    patchSmoothCoverage(material,{opacity:.03});
+    const half=smoothAccumulationMaterial(material,true), full=smoothAccumulationMaterial(material);
+    expect(half.customProgramCacheKey()).not.toEqual(full.customProgramCacheKey());
+    for (const gs of [true,false]) {
+      const name=gs?'fragColor':'gl_FragColor';
+      const shader=gs?'out vec4 fragColor;void main(){}':'void main(){}';
+      const standard=mrtShader(shader,gs);
+      expect(mrtShader(shader,gs,true)).toEqual(standard.replace(/\n}$/, '\n'+name+' *= 0.03125;\n}'));
+    }
+    half.dispose();full.dispose();material.dispose();
+  });
   it.each(['basic','standard','phong'] as const)('preserves raw source alpha and reapplies coverage across clone: %s',kind=>{
     const material=kind==='basic'?new THREE.MeshBasicMaterial():kind==='standard'?new THREE.MeshStandardMaterial():new THREE.MeshPhongMaterial();
     material.opacity=.8;material.alphaTest=.5;const sourceMap=new THREE.Texture();material.map=sourceMap;material.vertexColors=true;

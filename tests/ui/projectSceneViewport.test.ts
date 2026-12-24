@@ -270,11 +270,13 @@ describe('synthetic Scene display; GPU mocked, not rendered/browser acceptance',
   });
   it('retains only exact Mesh material frames while Scene and layout transitions still clear compositor owners',async()=>{
     const base=syntheticDisplay(createSyntheticProject(),f.overview,null,null),source=base.models[0]!,canvas=fakeCanvas(),budget=createTargetBudget();
+    const owner=new EventTarget();
+    Object.assign(canvas.canvas,{ownerDocument:{defaultView:owner},width:700,height:500});
     const model:ReadonlyRenderModel={shape:'render-glb',key:'mesh',assetId:source.binding.assetId,assetToProject:source.binding.assetToProject,representation:source.representation as ReadonlyRenderModel['representation']};
     const material=new THREE.MeshBasicMaterial();patchSmoothCoverage(material,{opacity:.5});const mesh=new THREE.Mesh(new THREE.PlaneGeometry(),material),asset=new THREE.Group();asset.add(mesh);
     const frameSeen=vi.fn(),setEffects=vi.fn((effects:any)=>{const previous=mesh.material;mesh.material=new THREE.MeshBasicMaterial();patchSmoothCoverage(mesh.material,{opacity:effects?.slot?.appearance?.opacity??.5});previous.dispose();});
     const composites:{render:ReturnType<typeof vi.fn>;dispose:ReturnType<typeof vi.fn>}[]=[];
-    const presentation={budget,plan:targetLayout,create:vi.fn(async(renderer:any,_budget:any,layout:any)=>{const lease=budget.reserve(layout.bytes),port={layout,depthBits:24,leaseBytes:lease.bytes,render:vi.fn((s:THREE.Scene,c:THREE.Camera)=>renderer.render(s,c)),dispose:vi.fn(()=>lease.release())};composites.push(port);return port;})};
+    const presentation={budget,plan:targetLayout,create:vi.fn(async(renderer:any,_budget:any,layout:any)=>{const lease=budget.reserve(layout.bytes),port={layout,mode:'weighted32' as const,depthBits:24,leaseBytes:lease.bytes,render:vi.fn((s:THREE.Scene,c:THREE.Camera)=>renderer.render(s,c)),dispose:vi.fn(()=>lease.release())};composites.push(port);return port;})};
     const v=applicationViewportFactory({create:()=>({asset,mesh,setMaterialEffects:setEffects,materialFrameSeen:frameSeen,dispose(){mesh.geometry.dispose();mesh.material.dispose();}}),dispose(){}},undefined,undefined,presentation)(canvas.canvas as unknown as HTMLCanvasElement,()=>{}),display={...base,models:[model],readOnly:true as const,pinEdit:undefined,modelEdit:undefined,preview:undefined};
     const tick=()=>{const [id,frame]=[...tracker.raf][0]!;tracker.raf.delete(id);frame();};
     v.update(display);v.setActive(true);canvas.show();await Promise.resolve();tick();const first=composites[0]!,geometry=mesh.geometry;expect(presentation.create).toHaveBeenCalledOnce();
@@ -285,6 +287,14 @@ describe('synthetic Scene display; GPU mocked, not rendered/browser acceptance',
     tick();expect(presentation.create).toHaveBeenCalledOnce();expect(first.dispose).not.toHaveBeenCalled();expect(mesh.geometry).toBe(geometry);expect(first.render.mock.invocationCallOrder.at(-1)).toBeLessThan(frameSeen.mock.invocationCallOrder.at(-1)!);
     v.update({...display,sceneId:'another-scene'});tick();await Promise.resolve();tick();expect(first.dispose).toHaveBeenCalledOnce();expect(presentation.create).toHaveBeenCalledTimes(2);
     canvas.show(700,500);tick();await Promise.resolve();tick();expect(composites[1]!.dispose).toHaveBeenCalledOnce();expect(presentation.create).toHaveBeenCalledTimes(3);
+    owner.dispatchEvent(Object.assign(new Event('pagehide'),{persisted:true}));
+    expect(budget.used).toBeGreaterThan(0);
+    owner.dispatchEvent(Object.assign(new Event('pagehide'),{persisted:false}));
+    v.setActive(true);v.update(display);await Promise.resolve();
+    expect(tracker.raf.size).toBe(0);
+    expect(presentation.create).toHaveBeenCalledTimes(3);
+    expect(budget.used).toBe(0);
+    expect(canvas.canvas).toMatchObject({width:1,height:1});
     v.dispose();for(const port of composites)expect(port.dispose).toHaveBeenCalledOnce();expect(budget.used).toBe(0);
   });
   it('invalidates source texture uploads from current and earlier Scenes before renderer disposal without closing CPU images',()=>{

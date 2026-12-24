@@ -106,7 +106,14 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
   texture: THREE.Texture, bitmap: ImageBitmap, level: number, current: () => boolean, opaque = false, layout?: Layout) {
   const { width, height } = bitmap, factor = 2 ** level;
   const w = layout?.width ?? width / factor, h = layout?.height ?? height / factor;
-  const rows = Math.min(height, Math.floor(bandBytes / (width * 4 * factor)) * factor);
+  // Bound the upload, CPU canvas and temporary mip texture together. Never
+  // split a source mip footprint, even for very wide non-square textures.
+  const largeOverview = !layout && level > 0 && width * height >= 4096 * 4096;
+  const unitBytes = width * 4 * factor;
+  const smallBands = largeOverview && unitBytes <= bandBytes / 2;
+  const limit = smallBands ? bandBytes / 2 : bandBytes;
+  const rows = Math.min(height, Math.floor(limit / unitBytes) * factor);
+  const batchSize = largeOverview && !smallBands ? 2 : 4;
   if (!rows || !current() || gl.isContextLost()) throw failure();
   const mip = texture.generateMipmaps;
   const format = texture.colorSpace === THREE.SRGBColorSpace ? gl.SRGB8_ALPHA8 : gl.RGBA8;
@@ -152,6 +159,8 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
       canvas.width = width; canvas.height = rows;
     }
     const context = canvas?.getContext('2d', { alpha: false, willReadFrequently: true });
+    // The old document's resources can still be retiring. Wait for the
+    // first overview band by itself before queuing the next batch.
     for (let y = 0, batch = 0; y < height; y += rows) {
       if (!current()) throw failure();
       const copies = strips?.get(y);
@@ -187,7 +196,10 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
           if (!layout && mip && y + count === height) gl.generateMipmap(gl.TEXTURE_2D);
         });
       } finally { if ('close' in band) band.close(); }
-      if (++batch === 4 || (!layout && y + count === height)) { await drain(gl, current); batch = 0; }
+      batch++;
+      if ((largeOverview && y === 0) || batch === batchSize || (!layout && y + count === height)) {
+        await drain(gl, current); batch = 0;
+      }
     }
     if (layout) {
       bound(gl, () => {
