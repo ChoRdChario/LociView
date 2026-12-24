@@ -1,9 +1,9 @@
-import { details, recoveryCodes, restorePhases, drawPhases } from './diagnostics.js?v=__CHECK_VERSION__';
+import { details, recoveryCodes, restorePhases, drawPhases, renderNotes, knownRevision, warningText } from './diagnostics.js?v=__CHECK_VERSION__';
 
 // Positional IDs are part of the schema. Do not reorder or reinterpret them.
 const schema = 'lociview.safari-check.trace/1';
 const limit = 192, head = 8, maxTime = 86_400_000, maxDoc = 30;
-const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen', 'restore_phase', 'draw_phase', 'restore_image'];
+const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen', 'restore_phase', 'draw_phase', 'restore_image', 'render_note'];
 export const drawing = ['stage', 'return', 'camera', 'check3d'];
 const stages = ['', 'clean', 'storage', 'load', 'inspect', 'restore', 'stage', 'photo', 'return', 'save',
   'camera', 'reload', 'reopen', 'check3d', 'readback', 'cleanup'];
@@ -46,6 +46,7 @@ const readRow = (row, reasons) => {
     : event === 'restore_phase' ? name === 'restore' && inRange(value, restorePhases.length - 1)
     : event === 'restore_image' ? name === 'restore' && inRange(value, drawPhases.length - 1)
     : event === 'draw_phase' ? drawing.includes(name) && inRange(value, drawPhases.length - 1)
+    : event === 'render_note' ? drawing.includes(name) && inRange(value, renderNotes.length - 1)
     : inRange(value, navigation.length - 1);
   if (valid) return [doc, ms, type, stage, value];
 };
@@ -101,6 +102,11 @@ export function appendTrace(trace, clock, event, stage, value, reasons) {
   return { ...trace, rows, dropped: trace.dropped + Number(full) };
 }
 export function externalKind(value) { return Math.max(0, navigation.indexOf(value)); }
+export function renderSummary(report, reasons) {
+  const rows = readTrace(report?.trace, reasons)?.rows ?? [];
+  const labels = rows.filter(row => events[row[2]] === 'render_note').map(row => renderNotes[row[4]][1]);
+  return labels.length ? '3Dの観測：' + [...new Set(labels)].join('、') : '';
+}
 export function lastRestorePhase(report, reasons) {
   const rows = readTrace(report?.trace, reasons)?.rows ?? [];
   const last = rows.findLast(row => events[row[2]] === 'restore_phase');
@@ -119,8 +125,8 @@ export function lastDrawPhase(report, reasons) {
 }
 export function executionLog(report, { asset, reasons, startError }) {
   const trace = readTrace(report?.trace, reasons);
-  const match = /^([^ ]+) · (検証(?:[1-9]|1[0-7]))$/.exec(typeof report?.build === 'string' ? report.build : '');
-  const build = { module: match?.[1] === asset ? asset : null, checker: match?.[2] ?? null };
+  const checker = knownRevision(report?.build);
+  const build = { module: checker && report.build === asset + ' · ' + checker ? asset : null, checker: checker ?? null };
   const bytes = report?.backupBytes;
   const source = report ? { type: report.sample === true ? 'sample' : 'backup',
     ...(report.sample !== true && inRange(bytes, 1e12) ? { bytes } : {}) } : null;
@@ -130,10 +136,12 @@ export function executionLog(report, { asset, reasons, startError }) {
     captured: Boolean(trace), dropped: trace?.dropped ?? 0, truncated: Boolean(trace?.dropped),
     restoreImageRequests: trace?.restoreImageRequests, drawEventsSampled: trace?.drawEventsSampled,
     rows, last: rows.at(-1) ?? null,
-    outcome: { state: startError ? 'start_failed' : ['running','finishing','passed','stopped','failed'].includes(report?.state) ? report.state : null,
+    outcome: { state: startError ? 'start_failed' : ['running','finishing','passed','warning','stopped','failed'].includes(report?.state) ? report.state : null,
+      ...(warningText(report?.warning) ? { warning: report.warning } : {}),
       reason: known(reasons, startError ?? report?.reason) ? (startError ?? report.reason) : null,
       stage: stages.includes(report?.current) ? report.current : null },
     encoding: { columns: ['document_seq', 'elapsed_ms', 'event_id', 'stage_id', 'value'], events, stages, milestones: marks, lifecycle: life, navigation,
-      restorePhases: restorePhases.map(([name]) => name), drawPhases: drawPhases.map(([name]) => name) },
+      restorePhases: restorePhases.map(([name]) => name), drawPhases: drawPhases.map(([name]) => name),
+      renderNotes: renderNotes.map(([name]) => name) },
   });
 }

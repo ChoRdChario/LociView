@@ -1,10 +1,9 @@
 import { clearCheck, isolate, probe, withOwner } from './storage.js?v=__CHECK_VERSION__';
 import { exercise, cancelExercise } from './exercise.js?v=__CHECK_VERSION__';
-import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases } from './diagnostics.js?v=__CHECK_VERSION__';
-import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, traceClock } from './execution.js?v=__CHECK_VERSION__';
+import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases, renderNotes, revision, knownRevision, warningText } from './diagnostics.js?v=__CHECK_VERSION__';
+import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, renderSummary, traceClock } from './execution.js?v=__CHECK_VERSION__';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
-const revision = '検証17';
 const stamp = '__CHECK_VERSION__';
 const checkPath = location.pathname + '?v=' + stamp;
 document.getElementById('check-loading').hidden = true;
@@ -41,7 +40,9 @@ const reasons = {
   webgl: '3D描画を開始できませんでした（WebGL）。',
   contextLost: '3D描画が途中で中断されました（WebGL）。',
   transfer: 'GPUへの画像転送処理でエラーが発生しました。',
+  renderStopped: '3D表示が停止しました。記録は保持されています。',
   render: '3D画面に再試行の案内が出ています。',
+  retryNoPin: '3D画面に再試行の案内があり、対象のピンを操作できません。',
   record: '同じピンと記録の内容を確認できませんでした。',
   noPhoto: '表示中のピンに添付が見つかりません。写真付きのバックアップでお試しください。',
   image: '写真の表示を確認できませんでした。',
@@ -72,7 +73,7 @@ const reasons = {
   result: '検証結果を保存できないため停止しました。空き容量を確認し、ページを開き直してください。',
   error: '検証を完了できませんでした。最後の工程を確認してください。',
 };
-const titles = { passed: '検証が完了しました', stopped: '検証を中断しました', failed: '検証が止まりました', finishing: '検証用のコピーを削除中' };
+const titles = { passed: '検証が完了しました', warning: '記録の照合完了・3D表示に制限あり', stopped: '検証を中断しました', failed: '検証が止まりました', finishing: '検証用のコピーを削除中' };
 const picker = el('archive');
 let store, running = false, report, wake, leaving = false;
 let startError, freshNavigation, clock, observationsPaused = false;
@@ -101,7 +102,8 @@ function display() {
   el('outcome').textContent = checking ? '検証中 · ' + stages[report.current] + progress : titles[report.state];
   const incomplete = !checking && report.current ? stages[report.current] + 'で停止。' : '';
   el('message').textContent = checking ? 'この画面を表示したままお待ちください。'
-    : report.state === 'passed' ? '再読み込み後も同じピンに保存した本文が残っています。' : incomplete + reasons[report.reason];
+    : report.state === 'passed' || report.state === 'warning' ? '再読み込み後も同じピンに保存した本文が残っています。' : incomplete + reasons[report.reason];
+  if (report.warning) el('message').textContent += warningText(report.warning);
   if (!checking && Object.hasOwn(checkpoints, report.checkpoint))
     el('message').textContent += '（' + checkpoints[report.checkpoint] + '）';
   // The text is fixed, never copy the DOM detail or database/project identifiers.
@@ -215,7 +217,7 @@ function readLast() {
       !last.steps.every(item => Array.isArray(item) && typeof item[0] === 'string' &&
         Object.hasOwn(stages, item[0]) && Number.isFinite(item[1]) && item[1] >= 0)) return;
   const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? key : undefined;
-  const priorBuild = typeof last.build === 'string' ? / · (検証(?:[1-9]|1[0-7]))$/.exec(last.build)?.[1] : undefined;
+  const priorBuild = knownRevision(last.build);
   const bundle = entry.split('/').pop();
   const build = priorBuild ? (last.build.startsWith(bundle + ' · ') ? bundle : '版番号未記録') + ' · ' + priorBuild : '版番号未記録';
   return {
@@ -226,6 +228,7 @@ function readLast() {
     sample: last.sample === true, backupBytes: Number.isSafeInteger(last.backupBytes) &&
       last.backupBytes >= 0 && last.backupBytes < 10 ** 12 ? last.backupBytes : undefined,
     state: last.state === 'running' ? 'running' : known(titles, last.state),
+    warning: warningText(last.warning) ? last.warning : undefined,
     dirty: typeof last.dirty === 'boolean' ? last.dirty : undefined, current: known(stages, last.current) ?? null,
     reason: known(reasons, last.reason), checkpoint: known(checkpoints, last.checkpoint),
     recoveryDetail: recoveryCodes.includes(last.recoveryDetail) ? last.recoveryDetail : undefined,
@@ -283,7 +286,7 @@ function observeRestore() {
 
 // In this isolated document, persist the boundaries of native calls immediately.
 // A page replacement can prevent queued PerformanceObserver callbacks.
-function observeDrawing(stage, failed) {
+function observeDrawing(stage, failed, renderNote) {
   const undo = [];
   let active = true;
   const note = id => {
@@ -301,10 +304,16 @@ function observeDrawing(stage, failed) {
         try { result = Reflect.apply(original, this, args); }
         catch (error) {
           if (key === 'createImageBitmap') note(10);
-          if (owner === gl) { note(9); failed(); }
+          if (key === 'getExtension') renderNote('extensionFailed');
+          else if (key === 'clientWaitSync' || key === 'fenceSync') renderNote('syncFailed');
+          else if (owner === gl) { note(9); failed(); }
           throw error;
         }
-        if (key === 'getError') {
+        if (key === 'getExtension') {
+          if (!result) renderNote(args[0] === 'EXT_float_blend' ? 'noBlend' : 'noFloat');
+        } else if (key === 'clientWaitSync' || key === 'fenceSync') {
+          if (key === 'fenceSync' ? !result : result === this.WAIT_FAILED) renderNote('syncFailed');
+        } else if (key === 'getError') {
           // Observe only the application's own reads. Never consume an error.
           if (result) note(result === this.OUT_OF_MEMORY ? 13 : result === this.CONTEXT_LOST_WEBGL ? 14 : 15);
         } else if (key === 'createImageBitmap') result.then(() => note(after), () => note(10));
@@ -318,6 +327,11 @@ function observeDrawing(stage, failed) {
   watch(window, 'createImageBitmap', 0, 1);
   watch(window.ImageBitmap?.prototype, 'close', null, 2);
   const gl = window.WebGL2RenderingContext?.prototype;
+  if (drawing.includes(stage)) {
+    watch(gl, 'getExtension', null, null, args => ['EXT_float_blend', 'EXT_color_buffer_float'].includes(args[0]));
+    watch(gl, 'fenceSync', null, null);
+    watch(gl, 'clientWaitSync', null, null);
+  }
   watch(gl, 'texStorage2D', 3, 4, args => args[1] > 1);
   watch(gl, 'texSubImage2D', 11, 12, args => args.length === 9 && args[6] === gl.RGBA && args[7] === gl.FLOAT &&
     args[8] instanceof Float32Array && args[8].length === args[4] * args[5] * 4);
@@ -342,11 +356,24 @@ async function step(stage, work, deadline) {
   // Also covers hangs outside DOM polling (image.decode, OPFS and module loading).
   const timeout = deadline === undefined ? (stage === 'photo' ? 60000 : 240000) : deadline - start;
   let graphicsFailure = false;
-  const unwatch = !report.sample && (stage === 'restore' || drawing.includes(stage)) ? observeDrawing(stage, () => { if (stage !== 'restore') graphicsFailure = true; }) : undefined;
+  const seen = new Set();
+  function renderNote(code, warning) {
+    if (!running || leaving || report.current !== stage || !drawing.includes(stage)) return;
+    const id = renderNotes.findIndex(([name]) => name === code);
+    if (id < 0 || seen.has(id)) return;
+    seen.add(id);
+    // A partial result must survive a handoff even if optional tracing stops.
+    if (warningText(warning) && !report.warning) {
+      report.warning = warning;
+      persist();
+    }
+    traceOnly('render_note', id);
+  }
+  const unwatch = !report.sample && (stage === 'restore' || drawing.includes(stage)) ? observeDrawing(stage, () => { if (stage !== 'restore') graphicsFailure = true; }, renderNote) : undefined;
   let value;
   try {
     if (timeout <= 0) throw Error('timeout');
-    value = await bounded(work, timeout);
+    value = await bounded(() => work(renderNote), timeout);
     if (graphicsFailure) throw Error('transfer');
   } catch (error) {
     if (!leaving) {
@@ -412,7 +439,7 @@ async function cleanup(sameRevision = true) {
       if (!sameRevision || hidden || document.hidden) {
         report.state = 'stopped';
         report.reason = sameRevision ? 'hidden' : 'interrupted';
-      } else report.state = 'passed';
+      } else report.state = report.warning ? 'warning' : 'passed';
       report.current = null;
     }
   } catch (error) {
@@ -543,7 +570,7 @@ el('copy').onclick = async () => {
     }
   }
   const options = { stages, reasons, titles, checkpoints, asset: entry.split('/').pop(), freshNavigation, startError,
-    lastRestore: lastRestorePhase(copy, reasons), lastDraw: lastDrawPhase(copy, reasons) };
+    lastRestore: lastRestorePhase(copy, reasons), lastDraw: lastDrawPhase(copy, reasons), renderSummary: renderSummary(copy, reasons) };
   const text = '要約\n' + diagnosticReport(copy, options) + '\n\n実行ログ（JSON）\n' + executionLog(copy, options);
   try { await navigator.clipboard.writeText(text); el('copied').textContent = 'コピーしました'; }
   catch { el('copied').textContent = text; }

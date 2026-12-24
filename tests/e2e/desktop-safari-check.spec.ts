@@ -59,8 +59,8 @@ async function copyOnce(page: Page, denied = false): Promise<string> {
 type TraceRow = [number, number, number, number, number | string | null];
 function execution(text: string): {
   schema:string; build:{checker:string}; interDocumentGapMeasured:boolean; captured:boolean; dropped:number; truncated:boolean;
-  rows:TraceRow[]; last:TraceRow|null; outcome:{state:string;reason:string;stage:string};
-  encoding:{events:string[];stages:string[];lifecycle:string[];restorePhases:string[]};
+  rows:TraceRow[]; last:TraceRow|null; outcome:{state:string;reason:string;stage:string;warning?:string};
+  encoding:{events:string[];stages:string[];lifecycle:string[];restorePhases:string[];renderNotes:string[]};
 } {
   const marker = '\n\n実行ログ（JSON）\n';
   expect(text).toContain('要約\n');
@@ -88,7 +88,7 @@ test('A mismatched check module cannot start, resume or overwrite the previous r
   await page.addInitScript(key => localStorage.setItem(key, 'previous'), storageKey);
   await page.route('**/execution.js?*', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: (await response.text()).replace(/17-[a-f0-9]{16}/, 'stale') });
+    await route.fulfill({ response, body: (await response.text()).replace(/18-[a-f0-9]{16}/, 'stale') });
   });
   await page.goto(server.url + path);
   await expect(page.locator('#check-loading')).toContainText('検証ページが更新されました');
@@ -146,7 +146,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     await page.goto(server.url + path + '?mode=native-gs&run=00000000000000000000000000000000#start');
     await expect(page.locator('#start')).toBeEnabled();
     const stamp = await page.locator('script[data-desktop]').getAttribute('data-version');
-    expect(stamp).toMatch(/^17-[a-f0-9]{16}$/);
+    expect(stamp).toMatch(/^18-[a-f0-9]{16}$/);
     expect(page.url()).toBe(server.url + path + '?v=' + stamp);
     await expect(page.locator('#app')).toBeEmpty();
     await page.screenshot({path:info.outputPath('start.png')});
@@ -170,7 +170,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証17');
+    expect(log.build.checker).toBe('検証18');
     const milestones = (name: string, mark: number) => log.rows.filter(row => log.encoding.events[row[2]] === 'milestone' &&
       log.encoding.stages[row[3]] === name && row[4] === mark);
     expect(milestones('return', 7)).toHaveLength(rounds);
@@ -287,14 +287,20 @@ for (const [fault, expected] of [
       node.replaceWith(notice);
     }, fault);
   }
-  if (fault !== 'jpeg') {
+  if (fault === 'retry') {
+    await expect(page.locator('.lv-project-viewport-tools > button:not([hidden])')).toHaveText('3D表示を再試行');
+    await page.clock.runFor(500);
+  } else if (fault !== 'jpeg') {
     await page.clock.runFor(150);
     await expect(page.locator('#report')).toHaveAttribute('data-state', 'running');
-    if (fault === 'retry') await expect(page.locator('.lv-project-viewport-tools > button:not([hidden])')).toHaveText('3D表示を再試行');
     await page.clock.fastForward(121000);
   }
   await cleanResult(page, 'failed');
   await expect(page.locator('#message')).toContainText(expected);
+  if (fault === 'retry') {
+    const stopped = await page.evaluate(key => JSON.parse(localStorage.getItem(key)!).stoppedAfter, storageKey);
+    expect(stopped).toBeLessThan(5000);
+  }
   expect(await page.evaluate(key => localStorage.getItem(key), storageKey)).not.toContain('private-name');
   await page.reload();
   await expect(page.locator('#message')).toContainText(expected);
@@ -535,9 +541,10 @@ test('An interrupted backup shows the last observed restore phase without trusti
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({
       nonce:'01234567-0123-0123-0123-0123456789ab', created:Date.now(), sample:false, backupBytes:7,
-      build:'private-entry · 検証9', rounds:1, dirty:true, state:'running', current:'restore', steps:[['inspect',12]],
+      build:'private-entry · 検証9', rounds:1, dirty:true, state:'running', warning:'sensitive-warning', current:'restore', steps:[['inspect',12]],
       trace:{schema:'lociview.safari-check.trace/1', rows:[
         [0,12,0,5,null], [0,15,7,5,4], [0,16,7,5,999], [0,17,7,5,'sensitive-name'], [0,18,7,6,5],
+        [0,19,10,5,1], [0,20,10,6,999], [0,21,10,6,'sensitive-text'],
       ]},
     }));
   },storageKey);
@@ -546,7 +553,8 @@ test('An interrupted backup shows the last observed restore phase without trusti
   const report = await copyOnce(page, true);
   expect(report).toContain('復元中に最後に観測した処理：保存したモデルの検査');
   expect(report).toContain('バックアップの復元  未完了');
-  expect(report).not.toMatch(/private-entry|sensitive-name/);
+  expect(report).not.toMatch(/private-entry|sensitive-/);
+  expect(execution(report).rows.some(row => row[2] === 10)).toBe(false);
   expect(execution(report).rows.filter(row => row[2] === 7)).toEqual([[0,15,7,5,4]]);
 });
 
@@ -711,7 +719,85 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
   expect(JSON.parse(result.oldOutput)).toMatchObject({captured:false, rows:[], last:null, dropped:0});
 });
 
+// Change only the visible notice. Pin selection, photo decode, camera, save,
+// both reloads and cleanup still run through the packaged application.
+async function showRetry(page: Page, kind: 'smooth' | 'partial' | 'transfer' | 'transient') {
+  await page.addInitScript(kind => {
+    const observer = new MutationObserver(() => {
+      const tools = document.querySelector('.lv-project-viewport-tools');
+      if (!tools) return;
+      observer.disconnect();
+      const control = document.createElement('button');
+      control.textContent = '3D表示を再試行';
+      const notice = document.createElement('p');
+      notice.className = 'lv-project-viewport-status';
+      notice.textContent = kind === 'smooth'
+        ? 'この環境では滑らかな透過を表示できません。 透過の面は非表示です。設定と記録は保持しています。'
+        : kind === 'transfer' ? '3D表示を停止しました。画像を転送できません。3D表示を再試行してください。 編集内容は保持しています。'
+        : 'sensitive-notice.glb';
+      tools.prepend(notice, control);
+      if (kind === 'transient') {
+        const get = HTMLCanvasElement.prototype.getAttribute;
+        HTMLCanvasElement.prototype.getAttribute = function(name) {
+          return name === 'aria-busy' && control.isConnected ? 'true' : get.call(this, name);
+        };
+        const clear = () => {
+          if (!document.querySelector('.lv-project-stage button[data-caption-id]:enabled')) return requestAnimationFrame(clear);
+          setTimeout(() => { notice.remove(); control.remove(); }, 250);
+        };
+        requestAnimationFrame(clear);
+      }
+    });
+    observer.observe(document, {childList:true, subtree:true});
+  }, kind);
+}
+
+for (const kind of ['smooth', 'partial', 'transient'] as const) test('A retry with live pins is distinguished from complete drawing: ' + kind, async ({page}) => {
+  // A narrow fine-pointer window has a separate tab and no touch callout.
+  if (kind === 'smooth') await page.setViewportSize({width:393,height:695});
+  await showRetry(page,kind);
+  await page.goto(server.url + path);
+  await page.locator('#start').click();
+  const state = kind === 'transient' ? 'passed' : 'warning';
+  await cleanResult(page, state);
+  await page.reload();
+  await expect(page.locator('#report')).toHaveAttribute('data-state', state);
+  const text = await copyOnce(page, true);
+  expect(text).not.toContain('sensitive-notice');
+  expect(text).toContain('保存済み本文が一致');
+  const log = execution(text);
+  const notes = (stage: string) => log.rows.filter(row => log.encoding.events[row[2]] === 'render_note' &&
+    log.encoding.stages[row[3]] === stage).map(row => log.encoding.renderNotes[row[4] as number]);
+  expect(log.outcome.state).toBe(state);
+  expect(notes('stage')).toContain('retry');
+  if (kind === 'transient') {
+    expect(log.outcome.warning).toBeUndefined();
+    expect(notes('stage')).not.toContain('partial');
+  } else {
+    expect(log.outcome.warning).toBe(kind);
+    expect(text).toContain('3D表示に制限あり');
+    expect(text).not.toContain('検証が完了しました');
+    for (const stage of ['stage','return','camera','check3d']) {
+      const observed = notes(stage);
+      expect(observed).toEqual(expect.arrayContaining(['retry','idle','target','partial']));
+      expect(observed.length).toBe(new Set(observed).size);
+      if (kind === 'smooth') expect(observed).toContain('unsupported');
+    }
+  }
+});
+
+test('A terminal texture failure never continues to the photo', async ({page}) => {
+  await showRetry(page,'transfer');
+  await page.goto(server.url + path);
+  await page.locator('#start').click();
+  await cleanResult(page, 'failed');
+  const log = execution(await copyOnce(page));
+  expect(log.outcome).toMatchObject({stage:'stage', reason:'transfer'});
+  expect(log.rows.some(row => log.encoding.stages[row[3]] === 'photo')).toBe(false);
+});
+
 test('Context loss on photo return stops the trace before a false ready milestone', async ({page}) => {
+  await showRetry(page,'smooth');
   await page.addInitScript(() => {
     const click = HTMLElement.prototype.click;
     HTMLElement.prototype.click = function () {
@@ -728,7 +814,7 @@ test('Context loss on photo return stops the trace before a false ready mileston
   await page.locator('#start').click();
   await cleanResult(page, 'failed');
   const log = execution(await copyOnce(page));
-  expect(log.outcome).toMatchObject({stage:'return', reason:'contextLost'});
+  expect(log.outcome).toMatchObject({stage:'return', reason:'contextLost', warning:'smooth'});
   const marks = log.rows.filter(row => log.encoding.events[row[2]] === 'milestone' &&
     log.encoding.stages[row[3]] === 'return').map(row => row[4]);
   expect(marks).toContain(6);

@@ -1,5 +1,26 @@
 // This module describes observations, never authority to start, resume, or clean a check.
 export const maxRows = 30;
+export const revision = '検証18';
+export function knownRevision(build) {
+  return typeof build === 'string' ? /^[^ ]+ · (検証(?:[1-9]|1[0-8]))$/.exec(build)?.[1] : undefined;
+}
+export function warningText(code) {
+  if (code === 'smooth') return '透過の面が非表示でした。';
+  if (code === 'partial') return '3Dの一部に再試行の案内が残りました。';
+  return '';
+}
+// Fixed identifiers only. No GL strings, filenames or raw diagnostics.
+export const renderNotes = [
+  ['retry', '再試行の案内'], ['idle', '準備中の表示が終了'], ['target', '対象ピンあり'],
+  ['detail', '細部を準備中'], ['partial', 'ピンを操作して続行'],
+  ['smooth', '透過の面は非表示'], ['unsupported', '透過描画の機能が不足'],
+  ['targetFailed', '透過描画の領域不足'], ['precision', '色の精度検査で停止'],
+  ['blend', '透過の重なり検査で停止'], ['depth', '奥行き検査で停止'],
+  ['smoothDraw', '透過の描画検査で停止'], ['noFloat', '浮動小数点の描画先が未対応'],
+  ['noBlend', '浮動小数点の合成が未対応'], ['syncFailed', 'GPUの完了確認に失敗'],
+  ['stopped', '3D表示が停止'], ['transfer', '画像転送に失敗'],
+  ['extensionFailed', 'WebGLの機能確認で例外'],
+];
 export const details = {
   clean: ['保存先の一覧', '検証用DBを削除', '専用フォルダを整理'],
   storage: ['専用領域に接続', '少量の書き込みを完了', '同じバイトを読み戻した'],
@@ -86,12 +107,12 @@ export const drawPhases = [
   ['other_gl_error', 'WebGL が描画エラーを通知'],
 ];
 
-export function diagnosticReport(report, { stages, reasons, titles, checkpoints, asset, freshNavigation, startError, lastRestore, lastDraw }) {
+export function diagnosticReport(report, { stages, reasons, titles, checkpoints, asset, freshNavigation, startError, lastRestore, lastDraw, renderSummary }) {
   // Never serialize a stored object or copy DOM output. Build from finite static labels and validated scalars.
   const known = (map, code, fallback = '') => typeof code === 'string' && Object.hasOwn(map, code) ? map[code] : fallback;
   if (startError && !report) return ['LociView · Safari', '検証を開始できません',
     known(reasons, startError, reasons.error), '観測：実行を開始できませんでした。'].join('\n');
-  const revision = /^[^ ]+ · (検証(?:[1-9]|1[0-7]))$/.exec(typeof report.build === 'string' ? report.build : '')?.[1];
+  const revision = knownRevision(report.build);
   const build = revision ? (report.build.startsWith(asset + ' · ') ? asset + ' · ' : '') + revision : '版番号なし';
   const width = /^(\d{2,4}) × \d{2,4}$/.exec(typeof report.size === 'string' ? report.size : '');
   const layout = width ? Number(width[1]) < 680 ? '狭い画面' : '広い画面' : '画面幅未記録';
@@ -101,7 +122,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
   const source = report.sample === true ? '内蔵サンプル' : 'バックアップ' + bytes;
   const started = Number.isSafeInteger(report.created) && report.created >= 0 && report.created < 4.2e12
     ? new Date(report.created).toISOString().slice(0, 19) + 'Z' : '開始時刻未記録';
-  const passed = report.state === 'passed';
+  const passed = report.state === 'passed' || report.state === 'warning';
   const phase = known(stages, report.current);
   const result = passed ? '再読み込み後も同じピンに保存した本文が残っています。'
     : (phase ? phase + 'で停止。' : '') + known(reasons, report.reason, reasons.error);
@@ -109,7 +130,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
   const checkpoint = known(checkpoints, report.checkpoint);
   const lines = ['LociView · Safari', [source, round, started, layout, build].join(' · '),
     startError ? '中断時の最後の保存記録：' + known(reasons, startError, reasons.error) : known(titles, report.state, titles.failed),
-    result + (checkpoint ? '（' + checkpoint + '）' : '')
+    result + warningText(report.warning) + (checkpoint ? '（' + checkpoint + '）' : '')
       + (!passed && report.reason === 'unmatched' && detail !== -1 ? '［診断 R' + (detail + 1) + '］' : '')
       + (report.previousListing === true ? '一覧に残っていた別の検証データは分けて扱いました。' : ''), '工程：'];
   const steps = Array.isArray(report.steps) ? report.steps.slice(0, maxRows) : [];
@@ -125,6 +146,7 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
   }
   if (phase && report.current === 'restore' && lastRestore) lines.push('復元中に最後に観測した処理：' + lastRestore);
   if (phase && lastDraw) lines.push((report.current === 'restore' ? '復元中の画像処理の最終観測：' : '3D準備中に最後に観測した処理：') + lastDraw);
+  if (renderSummary) lines.push(renderSummary);
   const events = list(lifecycle, report.life);
   if (events.length) lines.push('ページの観測：' + events.join('、'));
   if (report.dirty === true) lines.push('検証用コピー：後片付けの完了は未確認。');

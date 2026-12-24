@@ -45,45 +45,80 @@ async function until(lookup, limit = 30000, onTimeout = () => 'timeout') {
 
 // The viewport can stop being busy after a failed model load. Its notice can
 // contain a filename, so only pass fixed reason codes to the persisted report.
-function stageFailure() {
+const smoothSignals = [
+  ['この環境では滑らかな透過を表示できません。', 'unsupported'],
+  ['透過表示の領域を準備できません。', 'targetFailed'],
+  ['透過表示の色の精度を確認できません。', 'precision'],
+  ['透過表示の重なりを確認できません。', 'blend'],
+  ['透過表示の前後関係を確認できません。', 'depth'],
+  ['滑らかな透過の描画を確認できません。', 'smoothDraw'],
+];
+function inspectStage(renderNote) {
   const tools = app.querySelector('.lv-project-viewport-tools');
   const status = tools?.querySelector('.lv-project-viewport-status:not([hidden])')?.textContent ?? '';
-  if (status.endsWith('この端末ではモデルの原寸テクスチャを表示できません。原本と記録は保持しています。')) return 'textureSize';
-  if (status.endsWith('表示に必要な資源を準備できません。原寸画像を閉じるか、表示するモデルを減らして再試行してください。')) return 'resources';
-  if (status.endsWith('JPEGの画像を表示できません。 元のファイルは変更していません。')) return 'jpeg';
-  if (status.endsWith('PNGの画像を表示できません。 元のファイルは変更していません。')) return 'png';
-  if (status.endsWith('モデルのテクスチャを表示できません。')) return 'texture';
-  if (tools?.querySelector('button:not([hidden])')?.textContent === '3D表示を再試行') {
-    if (status.includes('描画環境の復旧') || status.includes('描画環境が復旧')) return 'contextLost';
-    const detail = tools.querySelector('.lv-failure-details:not([hidden]) pre')?.textContent ?? '';
-    return detail.includes('Error creating WebGL') ? 'webgl' : 'render';
+  const retry = tools?.querySelector('button:not([hidden])')?.textContent === '3D表示を再試行';
+  if (retry) renderNote('retry');
+  if (modelFailed()) throw Error('model');
+  if (status.includes('この端末ではモデルの原寸テクスチャを表示できません。')) throw Error('textureSize');
+  if (status.includes('表示に必要な資源を準備できません。')) throw Error('resources');
+  if (status.includes('JPEGの画像を表示できません。')) throw Error('jpeg');
+  if (status.includes('PNGの画像を表示できません。')) throw Error('png');
+  if (status.includes('モデルのテクスチャを表示できません。')) throw Error('texture');
+  if (!retry) return;
+  const detail = tools.querySelector('.lv-failure-details:not([hidden]) pre')?.textContent ?? '';
+  if (status.includes('描画環境の復旧') || status.includes('描画環境が復旧')) throw Error('contextLost');
+  if (detail.includes('Error creating WebGL')) throw Error('webgl');
+  if (status.includes('画像を転送できません。')) {
+    renderNote('transfer');
+    throw Error('transfer');
   }
+  if (detail || status.startsWith('3D表示を停止しました。') || status.startsWith('3Dを表示できません。')) {
+    renderNote('stopped');
+    throw Error('renderStopped');
+  }
+  if (!status.includes('透過の面は非表示です。')) return 'partial';
+  renderNote('smooth');
+  const signal = smoothSignals.find(([message]) => status.startsWith(message));
+  if (signal) renderNote(signal[1]);
+  return 'smooth';
 }
 
-async function waitForPins(selected, note) {
+async function waitForPins(id, note, renderNote, mode = 'first') {
   let waiting = 'stageHidden';
+  let idleRetry = false;
   await until(() => {
-    if (selected && app.querySelector('dialog[open]')) { waiting = 'photoOpen'; return false; }
+    if (mode === 'return' && app.querySelector('dialog[open]')) { waiting = 'photoOpen'; return false; }
     const canvas = stageCanvas();
-    const busy = canvas?.getAttribute('aria-busy');
-    const prepared = ready(canvas);
-    if (canvas) note(2);
-    if (busy === 'true') note(3);
-    const failure = stageFailure();
-    // A generic retry also appears for partial rendering while other models load.
-    if (failure && failure !== 'render') throw Error(failure);
-    if (modelFailed()) throw Error('model');
-    // Loss and failure also clear aria-busy. Require the actual pin.
-    if (!failure && interactive(canvas) && (selected ? active(selected) : pins().length)) {
-      note(7);
-      if (selected) noteReturn(note, 8);
-      if (prepared) { note(4); note(5); return true; }
+    if (canvas) note?.(2);
+    if (canvas?.getAttribute('aria-busy') === 'true') note?.(3);
+    const warning = inspectStage(renderNote);
+    const idle = interactive(canvas);
+    const target = idle && (mode === 'first' ? pins().length :
+      mode === 'reopen' ? pins().some(pin => pin.dataset.captionId === id) : active(id));
+    if (warning && idle) {
+      renderNote('idle');
+      if (target) renderNote('target');
+      if (!ready(canvas)) renderNote('detail');
     }
-    if (failure) waiting = failure;
-    else if (!canvas) waiting = 'stageHidden';
-    else if (!prepared) waiting = 'stageBusy';
+    // Wait for one more poll if the idle flag changed before the pin layer.
+    // A real loading phase can still finish while a different model has failed.
+    const blocked = !!warning && ready(canvas) && !target;
+    if (blocked && idleRetry) throw Error('retryNoPin');
+    idleRetry = blocked;
+    if (target) {
+      note?.(7);
+      if (mode === 'return') noteReturn(note, 8);
+      if (mode === 'camera' || ready(canvas)) {
+        if (warning) renderNote('partial', warning);
+        note?.(4); note?.(5);
+        return true;
+      }
+    }
+    if (!canvas) waiting = 'stageHidden';
+    else if (!ready(canvas)) waiting = 'stageBusy';
+    else if (warning) waiting = 'render';
     else if (app.querySelector('.lv-project-viewport-status:not([hidden])')) waiting = 'stageNotice';
-    else waiting = selected ? 'pinReturn' : 'pins';
+    else waiting = id ? 'pinReturn' : 'pins';
     return false;
   }, 120000, () => waiting);
 }
@@ -158,9 +193,14 @@ async function choosePin(id, sample) {
 
 async function openDetails(id) {
   const open = shown('.lv-mobile-pin-actions button').find(el => el.textContent.includes('記録を開く'));
-  open?.click();
+  // A narrow window with a mouse has a desktop callout but a separate record tab.
+  const tab = !open && !body() && button('3D')?.getAttribute('aria-pressed') === 'true'
+    ? shown('#lv-project-tab-captions').find(el => !el.disabled) : undefined;
+  const control = open ?? tab;
+  if (control && !active(id)) throw Error('record');
+  control?.click();
   const text = await until(body);
-  if (!open && !active(id) && ready()) throw Error('record');
+  if (!control && !active(id) && ready()) throw Error('record');
   return text;
 }
 
@@ -178,11 +218,11 @@ async function photograph(id, sample, note) {
   if (sample && (image.naturalWidth !== 320 || image.naturalHeight !== 240)) throw Error('image');
 }
 
-async function returnToPin(id, note) {
+async function returnToPin(id, note, renderNote) {
   const control = await until(() => button('3Dでピンを見る'));
   note(0);
   control.click();
-  await waitForPins(id, note);
+  await waitForPins(id, note, renderNote, 'return');
 }
 
 async function edit(id, expected, note) {
@@ -202,14 +242,7 @@ async function edit(id, expected, note) {
   note(3);
 }
 
-function cameraInteractive() {
-  const failure = stageFailure();
-  if (failure) throw Error(failure);
-  if (modelFailed()) throw Error('model');
-  return interactive();
-}
-
-async function turnCamera(note) {
+async function turnCamera(note, renderNote) {
   const axis = await until(() => shown('.lv-project-camera button[data-axis]')
     .find(el => !el.disabled && el.dataset.sign === '1' && el.getAttribute('aria-pressed') === 'false'));
   const geometry = () => shown('.lv-project-camera button[data-axis]').map(el => [el.style.left, el.style.top]).join();
@@ -218,9 +251,12 @@ async function turnCamera(note) {
   axis.click();
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   await until(() => {
-    if (!cameraInteractive() || axis.getAttribute('aria-pressed') !== 'true' || geometry() === before) return false;
+    const warning = inspectStage(renderNote);
+    if (!interactive() || axis.getAttribute('aria-pressed') !== 'true' || geometry() === before) return false;
     note(5);
-    return ready();
+    if (!ready()) return false;
+    if (warning) renderNote('partial', warning);
+    return true;
   });
   note(3);
 }
@@ -262,9 +298,9 @@ export async function exercise({ step, file, resume, entry, report, mark, verify
     if (!/^[0-9a-f]{32}$/.test(project()) || resume && project() !== resume.run) throw Error('record');
     mark(resume ? 1 : file ? 5 : 2);
   }, openDeadline);
-  await step(resume ? 'check3d' : 'stage', async () => {
+  await step(resume ? 'check3d' : 'stage', async renderNote => {
     stage(mark);
-    await waitForPins(undefined, mark);
+    await waitForPins(resume?.pin, mark, renderNote, resume ? 'reopen' : 'first');
   });
   if (resume) {
     await step('readback', async () => {
@@ -285,15 +321,15 @@ export async function exercise({ step, file, resume, entry, report, mark, verify
       mark(0);
       await photograph(pin, report.sample, mark);
     });
-    await step('return', () => returnToPin(pin, mark));
+    await step('return', renderNote => returnToPin(pin, mark, renderNote));
   }
   await step('save', () => edit(pin, expected, mark));
   if (project() !== run) throw Error('record');
-  await step('camera', async () => {
+  await step('camera', async renderNote => {
     stage(mark);
-    await until(() => cameraInteractive() && active(pin), 120000);
+    await waitForPins(pin, undefined, renderNote, 'camera');
     noteReturn(mark, 6);
-    await turnCamera(mark);
+    await turnCamera(mark, renderNote);
   });
   return { run, pin };
 }

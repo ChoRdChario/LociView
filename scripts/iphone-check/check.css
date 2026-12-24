@@ -65,7 +65,7 @@
 #lv-check #report { border-bottom: 3px double var(--line); padding: .5rem 0 1rem; margin-bottom: 1.2rem; }
 #lv-check h2 { font-size: 1.1rem; margin: .3rem 0; font-weight: 600; }
 #lv-check [data-state="passed"] h2 { color: #23574c; }
-#lv-check [data-state="failed"] h2, #lv-check [data-state="stopped"] h2 { color: #87381c; }
+#lv-check [data-state="warning"] h2, #lv-check [data-state="failed"] h2, #lv-check [data-state="stopped"] h2 { color: #87381c; }
 #lv-check ol { list-style: none; padding: 0; margin: 1rem 0; }
 #lv-check summary { padding: .85rem 0 .25rem; min-height: 44px; cursor: pointer; }
 #lv-check #copied { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
