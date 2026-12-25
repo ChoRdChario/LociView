@@ -88,7 +88,7 @@ test('A mismatched check module cannot start, resume or overwrite the previous r
   await page.addInitScript(key => localStorage.setItem(key, 'previous'), storageKey);
   await page.route('**/execution.js?*', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: (await response.text()).replace(/18-[a-f0-9]{16}/, 'stale') });
+    await route.fulfill({ response, body: (await response.text()).replace(/22-[a-f0-9]{16}/, 'stale') });
   });
   await page.goto(server.url + path);
   await expect(page.locator('#check-loading')).toContainText('検証ページが更新されました');
@@ -133,8 +133,16 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
       const proto = HTMLCanvasElement.prototype;
       const original = proto.getContext;
       proto.getContext = function (this: HTMLCanvasElement, ...args: Parameters<typeof original>) {
-        if (args[0] === 'webgl2' && this.getAttribute('aria-label') === '3Dモデルの表示') contexts++;
-        return original.apply(this, args);
+        const gl = original.apply(this, args);
+        if (args[0] === 'webgl2' && this.getAttribute('aria-label') === '3Dモデルの表示' && gl instanceof WebGL2RenderingContext) {
+          contexts++;
+          window.addEventListener('pagehide', event => {
+            if (!event.persisted && !sessionStorage.getItem('first-departure')) {
+              sessionStorage.setItem('first-departure', JSON.stringify([this.width, this.height, gl.isContextLost()]));
+            }
+          }, {once:true});
+        }
+        return gl;
       } as typeof original;
       document.addEventListener('click', event => {
         if (!(event.target instanceof Element) || !event.target.matches('.lv-project-stage button[data-caption-id], .lv-project-camera button[data-axis]')) return;
@@ -146,7 +154,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     await page.goto(server.url + path + '?mode=native-gs&run=00000000000000000000000000000000#start');
     await expect(page.locator('#start')).toBeEnabled();
     const stamp = await page.locator('script[data-desktop]').getAttribute('data-version');
-    expect(stamp).toMatch(/^18-[a-f0-9]{16}$/);
+    expect(stamp).toMatch(/^22-[a-f0-9]{16}$/);
     expect(page.url()).toBe(server.url + path + '?v=' + stamp);
     await expect(page.locator('#app')).toBeEmpty();
     await page.screenshot({path:info.outputPath('start.png')});
@@ -159,6 +167,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const rounds = touch ? 8 : 1;
     expect(photoViews.length).toBeGreaterThanOrEqual(rounds + 2);
     expect(new Set(photoViews.slice(0, rounds + 2)).size).toBe(1);
+    expect(await page.evaluate(() => sessionStorage.getItem('first-departure'))).toBe('[1,1,true]');
     await expect(page.locator('#steps li').filter({hasText:'同じピンに戻る'})).toHaveCount(touch ? 8 : 1);
     await expect(page.locator('#steps')).toContainText('同じピンの本文を照合');
     const oneCopy = await copyOnce(page, touch);
@@ -170,7 +179,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証18');
+    expect(log.build.checker).toBe('検証22');
     const milestones = (name: string, mark: number) => log.rows.filter(row => log.encoding.events[row[2]] === 'milestone' &&
       log.encoding.stages[row[3]] === name && row[4] === mark);
     expect(milestones('return', 7)).toHaveLength(rounds);
@@ -537,6 +546,29 @@ test('A downloaded backup is checked, restored and reopened using the file selec
   expect(await page.evaluate(key => localStorage.getItem(key)!.length, storageKey)).toBeLessThan(8192);
 });
 
+test('Only observed blending modes appear by stage, even when a later view is interrupted', async ({page}) => {
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({
+      nonce:'01234567-0123-0123-0123-0123456789ab', created:Date.now(), sample:false,
+      build:'private-entry · 検証20', rounds:1, dirty:true, state:'running', current:'check3d', steps:[['stage',12]],
+      trace:{schema:'lociview.safari-check.trace/1', rows:[
+        [0,1,10,6,13], [0,1,10,6,21], [0,2,10,6,19], [0,3,10,8,20], [0,4,10,10,18],
+        [1,5,10,13,'sensitive-mode'], [1,6,10,13,99], [1,7,10,13,13],
+      ]},
+    }));
+  },storageKey);
+  await page.goto(server.url + path);
+  await expect(page.locator('#report')).toHaveAttribute('data-state','stopped');
+  const summary = '初回 16ビット ／ 写真から復帰 標準合成 ／ カメラ変更 32ビット';
+  await expect(page.locator('#screen')).toContainText(summary);
+  const text = await copyOnce(page, true);
+  expect(text).toContain(summary);
+  expect(text).toContain('初回 最初の転送分のGPU処理完了を確認');
+  expect(text).not.toContain('再開 最初の転送分');
+  expect(text).not.toMatch(/再開 (?:16ビット|32ビット|標準合成)|sensitive-mode/);
+  expect(execution(text).outcome.state).toBe('stopped');
+});
+
 test('An interrupted backup shows the last observed restore phase without trusting stored fields', async ({page}) => {
   await page.addInitScript(key => {
     localStorage.setItem(key, JSON.stringify({
@@ -681,13 +713,23 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
     for (let i=0;i<800;i++)
       bands = api.appendTrace(bands, {start:performance.now(), doc:0, ms:i*100}, 'draw_phase', 'stage', i%9, reasons);
     const recorded = {sample:true, state:'failed', reason:'storage', trace};
+    const timer = api.drawingTimer(trace, 'stage');
+    timer(0, 'decode', 18.2);
+    timer(1, 'drawImage', 0.35);
+    timer(1, 'drawImage', 0.35);
+    trace.drawingStats.sensitive = trace.drawingStats.stage;
+    trace.drawingStats.camera = [trace.drawingStats.stage[0], Array(14).fill('sensitive')];
+    trace.drawingStats.return = [Array(14).fill(-1), Array(14).fill(0)];
+    const resumed = api.readTrace(trace, reasons);
+    api.drawingTimer(resumed, 'stage')(0, 'decode', 7);
+    const summary = api.renderSummary({trace:resumed}, reasons).full;
     const output = api.executionLog(recorded, {asset:'main-DK3HUzcU.js', reasons});
     const oldOutput = api.executionLog({sample:true, state:'failed', reason:'storage'}, {asset:'main-DK3HUzcU.js', reasons});
     const interrupted = api.appendTrace(api.readTrace(restore, reasons), {start:performance.now(), doc:1, ms:30000}, 'restore_image', 'restore', 0, reasons);
     const report = {current:'restore', trace:interrupted};
     const failed = api.appendTrace(interrupted, {start:performance.now(), doc:1, ms:31000}, 'restore_image', 'restore', 10, reasons);
     const memory = api.appendTrace(bands, {start:performance.now(), doc:0, ms:81000}, 'draw_phase', 'stage', 13, reasons);
-    return {trace, output, oldOutput, restore, bands:api.readTrace(bands, reasons), last:api.lastDrawPhase(report, reasons),
+    return {trace, output, oldOutput, restore, summary, bands:api.readTrace(bands, reasons), last:api.lastDrawPhase(report, reasons),
       memory:api.lastDrawPhase({current:'stage',trace:memory},reasons),
       count:JSON.parse(api.executionLog(report, {asset:'a', reasons})).restoreImageRequests,
       failure:api.lastDrawPhase({...report,trace:failed}, reasons),
@@ -710,6 +752,12 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
   expect(result.trace.rows[0][1]).toBe(0);
   expect(result.trace.rows.at(-1)[1]).toBe(22400);
   const log = JSON.parse(result.output);
+  expect(Object.keys(log.drawingStats)).toEqual(['stage']);
+  expect(log.drawingStats.stage[0].slice(0,2)).toEqual([2,25]);
+  expect(log.drawingStats.stage[1].slice(4,6)).toEqual([2,1]);
+  expect(result.output).not.toContain('sensitive');
+  expect(result.summary).toContain('ピン操作可能後　切り出し2回 1ms');
+  expect(JSON.parse(result.oldOutput).drawingStats).toBeUndefined();
   expect(log.rows).toEqual(result.trace.rows);
   expect(log.truncated).toBe(true);
   expect(log.outcome.reason).toBe('storage');
@@ -721,7 +769,7 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
 
 // Change only the visible notice. Pin selection, photo decode, camera, save,
 // both reloads and cleanup still run through the packaged application.
-async function showRetry(page: Page, kind: 'smooth' | 'partial' | 'transfer' | 'transient') {
+async function showRetry(page: Page, kind: 'smooth' | 'partial' | 'transfer' | 'transient' | 'limited') {
   await page.addInitScript(kind => {
     const observer = new MutationObserver(() => {
       const tools = document.querySelector('.lv-project-viewport-tools');
@@ -736,6 +784,17 @@ async function showRetry(page: Page, kind: 'smooth' | 'partial' | 'transfer' | '
         : kind === 'transfer' ? '3D表示を停止しました。画像を転送できません。3D表示を再試行してください。 編集内容は保持しています。'
         : 'sensitive-notice.glb';
       tools.prepend(notice, control);
+      if (kind === 'limited') {
+        const mark = () => {
+          const canvas = document.querySelector<HTMLCanvasElement>('canvas[aria-label="3Dモデルの表示"]');
+          if (canvas && canvas.dataset.textureDetail !== 'limited') {
+            canvas.dataset.textureDetail = 'limited';
+            canvas.dataset.textureDetailFailure = 'source';
+          }
+        };
+        mark();
+        new MutationObserver(mark).observe(document, {childList:true, subtree:true, attributes:true, attributeFilter:['data-texture-detail']});
+      }
       if (kind === 'transient') {
         const get = HTMLCanvasElement.prototype.getAttribute;
         HTMLCanvasElement.prototype.getAttribute = function(name) {
@@ -752,7 +811,7 @@ async function showRetry(page: Page, kind: 'smooth' | 'partial' | 'transfer' | '
   }, kind);
 }
 
-for (const kind of ['smooth', 'partial', 'transient'] as const) test('A retry with live pins is distinguished from complete drawing: ' + kind, async ({page}) => {
+for (const kind of ['smooth', 'partial', 'transient', 'limited'] as const) test('A retry with live pins is distinguished from complete drawing: ' + kind, async ({page}) => {
   // A narrow fine-pointer window has a separate tab and no touch callout.
   if (kind === 'smooth') await page.setViewportSize({width:393,height:695});
   await showRetry(page,kind);
@@ -782,6 +841,10 @@ for (const kind of ['smooth', 'partial', 'transient'] as const) test('A retry wi
       expect(observed).toEqual(expect.arrayContaining(['retry','idle','target','partial']));
       expect(observed.length).toBe(new Set(observed).size);
       if (kind === 'smooth') expect(observed).toContain('unsupported');
+      if (kind === 'limited') {
+        expect(observed).toContain('limited_source');
+        expect(text).toContain('再開 細部の画像を準備できず表示を維持');
+      }
     }
   }
 });
@@ -820,6 +883,44 @@ test('Context loss on photo return stops the trace before a false ready mileston
   expect(marks).toContain(6);
   expect(marks).not.toContain(4);
   expect(marks).not.toContain(5);
+});
+
+for (const fault of ['lost','wrongText','wrongPin'] as const) test('Saved text and reopened 3D are independent: '+fault, async ({page}) => {
+  await page.setViewportSize({width:393,height:695});
+  await page.addInitScript(({key,fault}) => {
+    const results = localStorage;
+    const click = HTMLElement.prototype.click;
+    HTMLElement.prototype.click = function () {
+      const step = JSON.parse(results.getItem(key) ?? 'null')?.current;
+      click.call(this);
+      if (step === 'readback' && this.matches('.lv-caption-select')) {
+        if (fault === 'wrongPin') this.dataset.recordId = 'unrelated';
+        if (fault === 'wrongText') document.querySelector('.lv-caption-detail [data-caption-field="body"] p')!.textContent = 'private discrepancy';
+      }
+      if (fault === 'lost' && step === 'check3d' && this.textContent === '3D') {
+        document.querySelector('canvas[aria-label="3Dモデルの表示"]')!.dispatchEvent(new Event('webglcontextlost',{cancelable:true}));
+      }
+    };
+  },{key:storageKey,fault});
+  await page.goto(server.url + path);
+  await page.locator('#start').click();
+  await cleanResult(page,'failed');
+  const text = await copyOnce(page);
+  const log = execution(text);
+  const index = (stage:string, event:string) => log.rows.findIndex(row =>
+    log.encoding.stages[row[3]] === stage && log.encoding.events[row[2]] === event);
+  expect(text).not.toContain('private discrepancy');
+  if (fault === 'lost') {
+    expect(log.outcome).toMatchObject({stage:'check3d',reason:'contextLost'});
+    expect(index('readback','stage_complete')).toBeGreaterThan(-1);
+    expect(index('check3d','stage_start')).toBeGreaterThan(index('readback','stage_complete'));
+    expect(index('check3d','stage_complete')).toBe(-1);
+    expect(text).toContain('再開後の記録一覧で保存済みの本文は確認できました');
+  } else {
+    expect(log.outcome).toMatchObject({stage:'readback',reason:'record'});
+    expect(index('check3d','stage_start')).toBe(-1);
+    expect(text).not.toContain('保存済み本文が一致');
+  }
 });
 
 test('A normal user cancellation copies the actual stop and cleanup result', async ({page}) => {

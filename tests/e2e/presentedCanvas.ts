@@ -1,8 +1,29 @@
 import type { Locator } from '@playwright/test';
 
+/** Playwright's screenshot style option inserts an inline stylesheet, which
+ * the shipped CSP blocks. Keep layout intact and restore the exact nodes. */
+export async function surfaceScreenshot(canvas: Locator, hideHint = false) {
+  const restore = await canvas.evaluateHandle((node, hideHint) => {
+    const selectors = ['.lv-project-markers','.lv-development-pin-layer','.lv-caption-windows','.lv-caption-window-line'];
+    if (hideHint) selectors.push('.lv-context-help-note');
+    const overlays = node.ownerDocument.querySelectorAll<HTMLElement | SVGElement>(selectors.join(','));
+    const undo = Array.from(overlays, ({ style }) => {
+      const value = style.visibility, priority = style.getPropertyPriority('visibility');
+      style.setProperty('visibility', 'hidden', 'important');
+      return () => style.setProperty('visibility', value, priority);
+    });
+    return () => undo.forEach(reset => reset());
+  }, hideHint);
+  try { return await canvas.screenshot({ scale: 'device' }); }
+  finally {
+    try { await restore.evaluate(reset => reset()); }
+    finally { await restore.dispose(); }
+  }
+}
+
 /** Inspect the 3D image rather than DOM pins/windows or a discarded WebGL buffer. */
 export async function presentedCanvas(canvas: Locator, dx = 0, dy = 0) {
-  const png = await canvas.screenshot({ scale: 'device', style: '.lv-project-markers,.lv-development-pin-layer,.lv-caption-windows,.lv-caption-window-line{visibility:hidden!important}' });
+  const png = await surfaceScreenshot(canvas);
   return canvas.evaluate(async (element, input) => {
     const blob = await (await fetch(`data:image/png;base64,${input.png}`)).blob();
     const bitmap = await createImageBitmap(blob), copy = document.createElement('canvas');
