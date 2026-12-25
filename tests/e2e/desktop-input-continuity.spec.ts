@@ -60,6 +60,25 @@ for (const touch of [false, true]) test(`autosaved text and photos survive file 
     if (touch) { await expect(stage).toBeVisible(); if (await stage.getAttribute('aria-pressed') !== 'true') await stage.click(); }
     await expect(page.getByLabel('3Dモデルの表示', { exact: true })).toHaveAttribute('aria-busy', 'false', { timeout: 90_000 });
     if (touch) {
+      const viewport = page.getByLabel('3Dモデルの表示', { exact: true });
+      const rect = (await viewport.boundingBox())!;
+      const point = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+      const client = await context.newCDPSession(page);
+      const proposal = page.getByRole('button', { name: 'ここに記録を作る', exact: true });
+      await page.touchscreen.tap(point.x, point.y);
+      await expect(proposal).toBeHidden();
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await page.waitForTimeout(550);
+      await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+      await expect(proposal).toBeHidden();
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await page.waitForTimeout(550);
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await expect(proposal).toBeEnabled();
+      await expect(page.locator('.lv-project-marker')).toHaveCount(0);
+      await page.locator('.lv-pin-task').getByRole('button', { name: '取り消す', exact: true }).tap();
+      await client.detach();
+      await stage.tap();
       const tasks = page.getByRole('tablist', { name: '作業', exact: true }), drawing = tasks.getByRole('tab', { name: '描画', exact: true });
       await expect(tasks).toBeVisible(); await expect(tasks.locator('[aria-selected="true"]')).toHaveCount(0);
       const canvas = await page.getByLabel('3Dモデルの表示', { exact: true }).elementHandle();
@@ -198,7 +217,50 @@ for (const touch of [false, true]) test(`autosaved text and photos survive file 
     await page.keyboard.press('Enter'); await description.fill('取り消す説明'); await media.getByRole('region', { name: '説明の編集', exact: true }).getByRole('button', { name: '取り消す', exact: true }).focus();
     await page.keyboard.press('Enter'); await expect(edit).toBeFocused(); await expect(edit).toBeInViewport(); await expect(first).not.toContainText('取り消す説明');
     await context.close(); resumePhase = 'restore-setup';
-    const recipient = await browser.newContext({ viewport: touch ? { width: 390, height: 844 } : { width: 1440, height: 900 }, hasTouch: touch, serviceWorkers: 'block' });
+    const restoreOptions = { viewport: touch ? { width: 390, height: 844 } : { width: 1440, height: 900 }, hasTouch: touch, serviceWorkers: 'block' as const };
+    const interrupted = await browser.newContext(restoreOptions);
+    try {
+      const initial = await interrupted.newPage();
+      await initial.addInitScript(() => {
+        // Interrupt before a receipt is created. An empty, already-created
+        // receipt is corrupt and must still be refused by the recovery reader.
+        const measure = Performance.prototype.measure, file = FileSystemDirectoryHandle.prototype.getFileHandle;
+        let stop = false;
+        Performance.prototype.measure = function(name: string, ...args: any[]) {
+          if (name === 'lociview.metadata.restore.namespace') stop = true;
+          return Reflect.apply(measure, this, [name, ...args]);
+        };
+        FileSystemDirectoryHandle.prototype.getFileHandle = async function(name, options) {
+          if (stop && options?.create) { (window as any).interrupted = true; await new Promise<void>(() => {}); }
+          return file.call(this, name, options);
+        };
+      });
+      await initial.goto(server.url + '?timings=1');
+      await chooseHomeFiles(initial, backup);
+      await initial.getByRole('button', { name: 'このファイルから再開', exact: true }).click();
+      await initial.waitForFunction(() => (window as any).interrupted, null, { timeout: 15_000 });
+      await initial.close();
+      const home = await interrupted.newPage();
+      await home.goto(server.url);
+      const continuation = home.getByRole('button', { name: '復元の続きを確認', exact: true });
+      await expect(continuation).toBeEnabled();
+      await chooseHomeFiles(home, backup);
+      await expect(continuation).toBeFocused();
+      await expect(continuation).toBeInViewport();
+      await expect(home.getByRole('button', { name: 'ファイルを開く', exact: true })).toBeHidden();
+      await home.getByRole('button', { name: '選択を取り消す', exact: true }).click();
+      await expect(continuation).toBeEnabled();
+      await chooseHomeFiles(home, backup);
+      await expect(continuation).toBeFocused();
+      if (touch) await continuation.tap(); else await home.keyboard.press('Enter');
+      const resume = home.getByRole('button', { name: '復元を再開', exact: true });
+      await expect(resume).toBeEnabled();
+      await resume.click();
+      await expect(home.locator('main.lv-project-workspace, .lv-recovery-refusal').first()).toBeVisible({ timeout: 90_000 });
+      await expect(home.locator('.lv-recovery-refusal')).toBeHidden();
+      await expect(home.getByRole('button', { name: '閲覧する', exact: true })).toBeEnabled();
+    } finally { await interrupted.close(); }
+    const recipient = await browser.newContext(restoreOptions);
     await recipient.addInitScript(() => {
       let blocked = false, release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
       const state = { held: 0, release() { blocked = false; release(); } }; (window as any).firstRestoreGate = state;

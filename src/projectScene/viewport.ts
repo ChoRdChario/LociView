@@ -53,11 +53,12 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   let photoRequest: AbortController | undefined;
   const forgetPhoto = () => { photoWitness = undefined; photoRequest?.abort(); photoRequest = undefined; };
   const samePin = (a: PhotoPinTarget, b?: PhotoPinTarget) => a.token === b?.token && a.sceneId === b.sceneId &&
-    a.captionId === b.captionId && a.assetId === b.assetId && a.assetFrameId === b.assetFrameId;
+    a.captionId === b.captionId && a.assetId === b.assetId && a.assetFrameId === b.assetFrameId && a.reviewKey === b.reviewKey;
   function photoModel(view: RenderDisplay | null, target: PhotoPinTarget) {
-    if (!view || view.readOnly || view.materialPreview || view.preview || view.pinEdit || view.modelEdit || view.token !== target.token || view.sceneId !== target.sceneId ||
+    if (!view || view.materialPreview || view.preview || view.pinEdit || view.modelEdit || view.token !== target.token || view.sceneId !== target.sceneId ||
       view.models.length !== 1 || view.hiddenAssetIds?.includes(target.assetId) || !view.pins.some(p => p.id === target.captionId && p.status === 'normal')) return;
     const model = view.models[0];
+    if (view.readOnly && model?.shape === 'render-glb' && !model.proxy && model.assetId === target.assetId && model.key === target.reviewKey) return model;
     if (model?.shape === 'saved-glb' && !model.proxy && model.binding.assetId === target.assetId && model.assetFrame.id === target.assetFrameId) return model;
   }
   const requestModels = (next: RenderDisplay | null, photo?: { representationId: string; signal: AbortSignal }) => {
@@ -107,7 +108,11 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   function cameraMotion(moving: boolean, silent = false) {
     clearTimeout(poseTimer);
     if (disposed) return;
-    if (!moving) poseTimer = setTimeout(rememberPose, 3000);
+    if (moving) detail?.pause(false);
+    else {
+      checkMotionFrame();
+      poseTimer = setTimeout(rememberPose, 3000);
+    }
     const motion = moving ? 'moving' : 'stopped';
     if (silent) changed(motion);
     else notify(motion);
@@ -213,7 +218,21 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     delete canvas.dataset.compositionBytes;
     delete canvas.dataset.renderScale;
   }
-  function clearSmooth(){if(!presentation)return;smoothGeneration++;smoothAbort?.abort();smoothAbort=null;composite?.dispose();composite=null;smoothPending=false;smoothLayout=null;smoothIssue=null;smoothPresented=false;waitingBudget=false;forgetComposition();}
+  function clearSmooth() {
+    if (!presentation) return;
+    smoothGeneration++;
+    smoothAbort?.abort();
+    smoothAbort = null;
+    const previous = composite;
+    composite = null;
+    smoothPending = false;
+    smoothLayout = null;
+    smoothIssue = null;
+    smoothPresented = false;
+    waitingBudget = false;
+    forgetComposition();
+    previous?.dispose();
+  }
   const retiring = new Set<Promise<void>>(); let cleanupFailure: unknown;
   function trackRetirement(work: Promise<void>) {
     const owned = work.catch(error => { cleanupFailure ??= error; }).finally(() => retiring.delete(owned)); retiring.add(owned);
@@ -478,6 +497,21 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       smoothLayout=next;sizeDrawingBuffer(next.width,next.height);configurePoints();coverageProbe?.dispose();coverageProbe=null;pickEpoch++;serial++;
     }catch(error){smoothIssue=errorText(error);waitingBudget=true;refusedAvailable=presentation.budget.available;serial++;notify();}
   }
+  function rejectComposite(error: unknown, fallback?: () => void) {
+    smoothIssue = errorText(error);
+    const failed = composite;
+    composite = null;
+    failed?.dispose();
+    forgetComposition();
+    smoothPresented = false;
+    fallback?.();
+    serial++;
+    notify();
+  }
+  function checkMotionFrame() {
+    try { composite?.checkMotion?.(); }
+    catch (error) { rejectComposite(error); }
+  }
   function drawSmooth(meshes:readonly SmoothMesh[],before:()=>void,frame?:GsFrame){
     if(!renderer||!camera||!presentation)return;
     const fallback=()=>hideSmooth(meshes,()=>{if(frame)frame.renderBase();else{before();renderer!.render(scene,camera!);}});
@@ -489,10 +523,19 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     }
     if(!composite){fallback();return;}
     const helper=gizmo?.helper,wasVisible=helper?.visible;
-    try{if(helper)helper.visible=false;before();composite.render(scene,camera,meshes,frame);smoothPresented=true;
-      canvas.dataset.compositionMode=composite.mode;
-      canvas.dataset.compositionBytes=String(composite.layout.bytes);canvas.dataset.renderScale=String(smoothLayout.renderScale);
-    }catch(error){smoothIssue=errorText(error);const failed=composite;composite=null;failed.dispose();forgetComposition();smoothPresented=false;fallback();serial++;notify();}
+    try{
+      if(helper)helper.visible=false;
+      before();
+      // A second model may still be uploading on the same GL context.
+      const moving = smoothPresented && display?.models.length === 1 &&
+        (dragging || !!navigation) && !textureSwap && !wasVisible;
+      composite.render(scene,camera,meshes,frame,moving);
+      if (!smoothPresented) {
+        canvas.dataset.compositionMode=composite.mode;
+        canvas.dataset.compositionBytes=String(composite.layout.bytes);canvas.dataset.renderScale=String(smoothLayout.renderScale);
+      }
+      smoothPresented=true;
+    }catch(error){rejectComposite(error, fallback);}
     finally{if(helper)helper.visible=wasVisible!;}
     if(smoothPresented&&helper&&wasVisible){const parent=helper.parent,auto=renderer.autoClear;try{overlayScene.add(helper);renderer.autoClear=false;renderer.clearDepth();renderer.render(overlayScene,camera);}finally{helper.removeFromParent();parent?.add(helper);renderer.autoClear=auto;}}
   }
@@ -516,7 +559,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     else if(presentation&&smooth.length)drawSmooth(smooth,before);else{before();renderer.render(scene,camera);}
     textureSwap = false;
     detail?.frame(models, camera, modelKey, dragging || !!navigation);
-    if(presentation)canvas.dataset.compositionDocumentBytes=String(presentation.budget.used);
+    if(presentation && canvas.dataset.compositionDocumentBytes!==String(presentation.budget.used))
+      canvas.dataset.compositionDocumentBytes=String(presentation.budget.used);
     // New draw owners have acquired their program refs before the old source table retires.
     for(const surface of resident.values())surface.materialFrameSeen?.();
   }
@@ -525,6 +569,9 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     try {
       // Reserve before notification: ready -> host render -> ensure may reenter synchronously.
       raf = requestAnimationFrame(draw);
+      // Also runs on idle ticks if the pointer has stopped moving but is still down.
+      checkMotionFrame();
+      if (!active || disposed || !renderer || !camera) return;
       if (rawPixelRatio !== (globalThis.devicePixelRatio || 1)) ensure();
       const owner = { display, generation: frameGeneration, renderer, camera, serial };
       const frameChanged = visualDirty || lastDrawSerial !== serial;
@@ -544,8 +591,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         if (frameChanged && current) {
           painted = owner.display;
           const model = painted?.models.length === 1 ? painted.models[0] : undefined;
-          paintedModelKey = model?.shape === 'saved-glb' && !modelFailures.has(model.binding.assetId) &&
-            !smoothIssue && !smoothPending && !waitingBudget ? residentModelKeys.get(model.binding.assetId) : undefined;
+          paintedModelKey = (model?.shape === 'saved-glb' || model?.shape === 'render-glb') && !modelFailures.has(renderOwner(model)) &&
+            !smoothIssue && !smoothPending && !waitingBudget ? residentModelKeys.get(renderOwner(model)) : undefined;
           if (photoRequest && paintedModelKey === photoWitness?.modelKey && paintedModelKey) {
             photoRequest = undefined; photoWitness = undefined;
           }
@@ -759,7 +806,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         forgetPhoto();
         canvas.dataset.recordView = photo ? 'changed' : 'released';
         const model = photo && photoModel(painted, photo);
-        const modelKey = model && residentModelKeys.get(model.binding.assetId);
+        const modelKey = model && residentModelKeys.get(renderOwner(model));
         const pin = photo && painted?.pins.find(row => row.id === photo.captionId);
         if (photo && modelKey && modelKey === paintedModelKey && pin && projectPosition(pin.position).visible && !issue && !contextLost &&
           !modelFailures.has(photo.assetId) && !smoothIssue && !smoothPending && !waitingBudget) {

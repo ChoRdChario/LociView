@@ -303,6 +303,9 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
     // one-time allocation, so require two stalls on the same image before
     // paying for explicit reads. Never upload a probe or repeat an upload.
     let stalls = 0;
+    // Yield to pointer input between expensive synchronous pixel reads. Keep
+    // the same band order, residency limits and completion fence.
+    const transferBatch = () => stalls >= 2 ? 1 : batchSize;
     let readsAllowed = true;
     const sendCanvas = (ctx: CanvasRenderingContext2D, top: number, shelf?: ReturnType<typeof packShelf>) => {
       gl.bindTexture(gl.TEXTURE_2D, temp ?? target);
@@ -336,7 +339,7 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
       for (let next = 0; next < packed.pages.length;) {
         if (!current()) throw failure();
         bound(gl, () => {
-          for (let n = 0; n < batchSize && next < packed.pages.length; n++) {
+          for (let n = 0; n < transferBatch() && next < packed.pages.length; n++) {
             const shelf = packShelf(span, bitmap, sourceOrder, next);
             sendCanvas(context, 0, shelf);
             next = shelf.next;
@@ -346,7 +349,7 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
       }
     } else for (let y = 0; y < height;) {
       // First overview band alone. Skipped atlas strips use no queue space.
-      const limit = largeOverview && y === 0 ? 1 : batchSize;
+      const limit = largeOverview && y === 0 ? 1 : transferBatch();
       const batch: number[] = [];
       for (; y < height && batch.length < limit; y += rows) {
         if (!strips || strips.has(y)) batch.push(y);

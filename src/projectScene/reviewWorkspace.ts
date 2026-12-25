@@ -284,7 +284,7 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
   const mobilePinCallout = createMobilePinCallout(document,
     () => { if (!mobilePinId || !phone?.matches) return; readingDetail = true; render(); revealReading(selectedText, 'start'); selectedText.focus({ preventScroll: true }); },
     () => { const id = mobilePinId; mobilePinId = null; render(); const pin = id && pins.get(id); (pin && !pin.hidden ? pin : canvas).focus({ preventScroll: true }); },
-    () => { if (mobilePinId) returnToPin(mobilePinId, true); });
+    () => { if (mobilePinId) returnToPin(mobilePinId, true); }, gallery);
   const selectedMedia = make('section'); selectedMedia.setAttribute('aria-label', '選択中の記録のメディア');
   const selectedText = make('section'), recordTitle = make(switchScene && view.scenes.length > 1 ? 'h2' : 'h3'), recordBody = make('p');
   selectedText.setAttribute('aria-label', '記録の詳細'); selectedText.tabIndex = -1; selectedText.className = 'lv-caption-value';
@@ -544,11 +544,13 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
         previousDetailsHidden !== failureDetails.root.hidden) {
       windows.invalidateObstacles(); mobilePinCallout.invalidateObstacles();
     }
+    const bounds = canvas.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 };
     const wanted = new Set(display.pins.map(p => p.id));
     for (const [id, pin] of pins) if (!wanted.has(id)) { if (gesture?.node === pin) endPinGesture(); pin.remove(); pins.delete(id); }
     for (const pin of display.pins) {
       let button = pins.get(pin.id);
       if (!button) { button = make('button'); button.type = 'button'; button.className = 'lv-development-pin';
+        button.style.left = button.style.top = '0';
         button.dataset.captionId = pin.id;
         const node = button;
         button.addEventListener('click', event => activatePin(node, event)); pins.set(pin.id, button); overlay.append(button); }
@@ -570,9 +572,9 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
       const hide = offscreen && gesture?.node !== button;
       if (button.hidden !== hide) button.hidden = hide;
       button.style.opacity = offscreen ? '0' : '';
-      if (point) { button.style.left = `${point.x}px`; button.style.top = `${point.y}px`; }
+      if (point) button.style.transform = `translate(${point.x}px, ${point.y}px) translate(-50%, -50%)`;
     }
-    const bounds = canvas.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 }; windows.project({ ready, width: bounds.width, height: bounds.height,
+    windows.project({ ready, width: bounds.width, height: bounds.height,
       sourceToken: display.token, sceneId: display.sceneId, pins: ready ? observation!.pins : [] });
     mobilePinCallout.project({ ready, width: bounds.width, height: bounds.height,
       sourceToken: display.token, sceneId: display.sceneId, pins: ready ? observation!.pins : [] });
@@ -630,10 +632,20 @@ export function createReviewWorkspace(document: Document, view: ReviewView, fact
           pinIssue: pinIssue || undefined, filtered: pinFiltered, locateAvailable: !pinFiltered && !pinIssue,
           mediaCount: selectedCaption.mediaCount.kind === 'value' && selectedCaption.mediaCount.value > 0 ? selectedCaption.mediaCount.value : undefined,
           sceneId: view.source.sceneId, sourceToken: display.token } : null,
-      !!phone?.matches && !readingDetail && document.hidden !== true && !mediaWork.active);
+      !!phone?.matches && !readingDetail && document.hidden !== true);
       const empty=view.source.captions.length===0;emptyCaptions.hidden=!empty;list.root.hidden=windows.tools.hidden=empty;
       if (detailChanged) list.revealSelected();
-      display = view.display(memory.pinColors, memory.selectedCaptionId); runtime?.setActive(!handoffBusy && !mediaWork.active && document.hidden !== true); runtime?.update(display); paint(); }
+      display = view.display(memory.pinColors, memory.selectedCaptionId);
+      const visible = !handoffBusy && document.hidden !== true;
+      const model = display.models[0];
+      const photo = visible && !mediaWork.exclusive && mobileCalloutVisible && mobilePinId && display.selectedId === mobilePinId &&
+        display.models.length === 1 && model?.shape === 'render-glb'
+        ? { token: display.token, sceneId: display.sceneId, captionId: mobilePinId, assetId: model.assetId, reviewKey: model.key, returning: false as const }
+        : undefined;
+      const active = visible && !mediaWork.active;
+      if (photo) runtime?.setActive(active, photo);
+      else runtime?.setActive(active);
+      runtime?.update(display); paint(); }
     catch (error) { failure = (error as Error).message; paint(); } finally { rendering = false; }
   }
   function startRenderer() {

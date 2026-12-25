@@ -105,6 +105,13 @@ test('image details, Scene keyboard focus and dismissible header sheets retain P
     await page.keyboard.press('Enter'); await expect(previousPhoto).toBeFocused();
     await dialog.getByRole('button', { name: '閉じる', exact: true }).click();
     const phoneSource = await backup(page, info, 'with-portrait');
+    // A narrow desktop window has the same 3D tab, even without touch.
+    await page.setViewportSize({ width: 690, height: 830 });
+    await page.getByRole('tab', { name: 'モデル', exact: true }).click();
+    await page.getByRole('button', { name: '3D', exact: true }).click();
+    await expect(page.locator('.lv-caption-list')).toBeVisible();
+    await expect(page.getByLabel('3Dモデルの表示', { exact: true })).toBeVisible();
+    await page.setViewportSize({ width: 1440, height: 900 });
     const phoneContext = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, serviceWorkers: 'block', acceptDownloads: true });
     await phoneContext.route('**/*', route => { const u = new URL(route.request().url()); if (u.origin === new URL(server.url).origin || ['blob:','data:'].includes(u.protocol)) return route.continue(); remote.push(u.href); return route.abort(); });
     const phone = await phoneContext.newPage(); phone.setDefaultTimeout(15_000); phone.on('pageerror', e => errors.push(e.message));
@@ -118,7 +125,12 @@ test('image details, Scene keyboard focus and dismissible header sheets retain P
     await expect(pinCard.getByRole('heading')).toBeVisible();
     await expect(pinCard).toContainText('模型のこの部分に残した記録です。');
     await expect(phone.locator('.lv-mobile-pin-callout > .lv-caption-window-line')).toBeVisible();
-    await expect(pinCard.locator('img')).toHaveCount(0);
+    await expect(pinCard.locator('img').first()).toBeVisible();
+    await expect(phone.locator('.lv-caption-list')).toBeVisible();
+    await pinCard.getByRole('button', { name: '画像を表示', exact: true }).first().tap();
+    await expect(phone.locator('dialog[open] img')).toBeVisible();
+    await phone.locator('dialog[open]').getByRole('button', { name: '閉じる', exact: true }).tap();
+    await expect(pinCard).toBeVisible();
     await expect(pinCard.locator('.lv-mobile-pin-scrollbar')).toBeHidden();
     const actionLayout = await pinCard.evaluate(node => {
       const strip = node.querySelector<HTMLElement>('.lv-mobile-pin-actions')!;
@@ -146,8 +158,19 @@ test('image details, Scene keyboard focus and dismissible header sheets retain P
     await pin.tap(); await expect(pinCard).toBeVisible();
     await pinCard.getByRole('button', { name: '記録の窓を閉じる', exact: true }).tap();
     await expect(pinCard).toBeHidden(); await expect(pin).toBeFocused();
+    const touchClient = await phoneContext.newCDPSession(phone);
+    const targetBox = (await pin.boundingBox())!;
+    const center = { x: targetBox.x + targetBox.width / 2, y: targetBox.y + targetBox.height / 2 };
+    await touchClient.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [center] });
+    await phone.waitForTimeout(550);
+    await touchClient.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(phone.getByRole('button', { name: 'ここに記録を作る', exact: true })).toBeEnabled();
+    await expect(pinCard).toBeHidden();
+    await phone.locator('.lv-pin-task').getByRole('button', { name: '取り消す', exact: true }).tap();
+    await touchClient.detach();
     await pin.tap(); await expect(pinCard).toBeVisible();
     await pinCard.getByRole('button', { name: '記録を開く', exact: true }).tap();
+    await expect(phoneCanvas).toBeVisible();
     const showPhoto = phone.getByRole('region', { name: '記録の詳細', exact: true }).getByRole('button', { name: '画像を表示', exact: true }).first();
     await expect(phone.locator('.lv-caption-windows')).toBeHidden();
     await expect(showPhoto).toBeVisible(); await showPhoto.tap();

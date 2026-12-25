@@ -53,6 +53,7 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
   const entries = new Map<THREE.Texture, Resident>();
   const lifetime = new AbortController();
   let revision = 0, previous = '', timer: ReturnType<typeof setTimeout> | undefined;
+  let settledView = '';
   let ready = false, closed = false, finishing = false, pending: Promise<void> | undefined;
   let decoding = false;
   let limitation: TextureTransferError['reason'] | 'capacity' | undefined;
@@ -200,6 +201,8 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
             return {levels,plans};
           }
           await new Promise(resolve => setTimeout(resolve, 8));
+          // A cancelled probe must not consume the next camera frame's GL error.
+          if (!current()) return {levels,plans};
         }
         const result = gl.getQueryParameter(q, gl.QUERY_RESULT);
         if (result === true || result === 1) levels.set(item, Math.min(level, levels.get(item)!));
@@ -211,10 +214,16 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
   }
   const identity = new THREE.Matrix3();
 
-  async function refresh(models: THREE.Object3D, camera: THREE.Camera, version: number) {
+  async function refresh(models: THREE.Object3D, camera: THREE.Camera, version: number, view: string) {
     const current = () => !closed && revision === version;
     const {levels, plans} = await demand(models, camera, current);
     if (!current()) return;
+    // Resizing the list can shrink the canvas without moving the camera.
+    // Reuse the current bindings only if the entire new view is covered.
+    // Smaller level numbers represent finer texels. Trimming clears demand.
+    if (settledView === view && plans.size &&
+        [...plans].every(([item, plan]) => plan.every((level, i) => item.pages!.demand[i]! <= level)) &&
+        [...levels].every(([item, level]) => item.level <= level)) return;
     const layouts = new Map<Resident,NonNullable<ReturnType<typeof layoutPages>>>();
     for (const [item,plan] of plans) {
       const pages = item.pages!;
@@ -309,9 +318,9 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
       if (previous) pause(false);
       return;
     }
-    const key = [structure, ...models.children.flatMap(asset => asset.matrixWorld.elements),
-      gl.drawingBufferWidth, gl.drawingBufferHeight, ...camera.projectionMatrix.elements,
-      ...camera.matrixWorldInverse.elements].join('/');
+    const view = [structure, ...models.children.flatMap(asset => asset.matrixWorld.elements),
+      camera.projectionMatrix.elements[5], ...camera.matrixWorldInverse.elements].join('/');
+    const key = [view, gl.drawingBufferWidth, gl.drawingBufferHeight, ...camera.projectionMatrix.elements].join('/');
     if (finishing) { finishing = false; delete canvas.dataset.textureDetail; }
     if (previous !== key) {
       previous = key;
@@ -325,8 +334,8 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
     if (!ready || pending) return;
     ready = false;
     const version = revision;
-    pending = refresh(models, camera, version).then(() => {
-      if (!closed && version === revision) { finishing = true; redraw(); }
+    pending = refresh(models, camera, version, view).then(() => {
+      if (!closed && version === revision) { settledView = view; finishing = true; redraw(); }
     }, error => {
       if (closed || version !== revision) return;
       const reason = error instanceof TextureTransferError ? error.reason :
@@ -345,6 +354,7 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
   // request. The owner waits for native work to drain before decoding a photo.
   function pause(trim: boolean) {
     if (trim) {
+      settledView = '';
       for (const item of entries.values()) {
         if (!item.pages?.area) continue;
         item.pages.retire();

@@ -124,8 +124,12 @@ export async function createValidationBrowserWorkspace(document: Document, compo
       return { factory: viewportFor(resident), dispose: () => resident.dispose() };
     },
     renderReview: async view => {
-      const resident = await prepareReadonlyResidents(view.models, view.content,
-        (source, signal) => decodeValidationModel(source, signal, raster, view.isReinspectedGlb(source)), false, raster, timing, view.models);
+      // Keep a single review GLB under the same texture budget as its editor.
+      // The review still owns admission and supplies every original image.
+      const sole = view.models.length === 1 ? view.models[0] : undefined;
+      const serial = raster && sole?.shape === 'render-glb' && !sole.proxy;
+      const resident = await prepareReadonlyResidents(view.models, serial ? { ...view.content, serialTextures: true } : view.content,
+        serial ? undefined : (source, signal) => decodeValidationModel(source, signal, raster, view.isReinspectedGlb(source)), false, raster, timing, view.models);
       try {
         const display = view.display(null, null);
         for (const model of view.models) resident.validate(model, display.savedMaterials?.[model.assetId]);

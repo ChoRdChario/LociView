@@ -217,6 +217,9 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
   let lociDraft = 0, lociDecision: string | undefined;
   let selectionGeneration = 0, creationDraft = 0, selectionPending = false;
   let selectedFileError: string | undefined;
+  // Only a validated backup for this project can yield its picker to an interrupted restore.
+  let selectedBackupRun: string | undefined;
+  const pendingRestores = new Map<string, HTMLButtonElement>();
   let queuedFiles: readonly File[] | undefined;
   let pendingImport: { run: string; generation: number; context: ReturnType<typeof selectionContext> } &
     ({ kind: 'update'; file: File } | { kind: 'import'; archive: PackageArchive; newWorkspace: boolean }) | undefined;
@@ -289,17 +292,23 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     workspaceInput.disabled = title.disabled = inactive || !!creationAttempt;
     cancelSelection.disabled = !!retirementFailure || busy && !nativeSelectionChecking || composing || !!creationAttempt;
     cancelSelection.hidden = !selectionPending || !conversionPanel.hidden || !!pendingImport || !!firstRecovery || !!host?.hasPending();
+    const continuation = selectedBackupRun && selectionPending ? pendingRestores.get(selectedBackupRun) : undefined;
+    for (const button of pendingRestores.values()) button.className = button === continuation ? 'lv-restore-next' : '';
+    list.dataset.continuation = String(!!continuation);
     const reselect = !!selectedFileError && !inactive && !navigation.hidden && !cancelSelection.hidden && form.hidden;
     workspaceForm.dataset.reselect = String(reselect);
-    if (!form.hidden) {
+    if (continuation?.parentElement) {
+      if (cancelSelection.parentElement !== continuation.parentElement) continuation.parentElement.append(cancelSelection);
+    } else if (!form.hidden) {
       if (cancelSelection.parentElement !== form) form.append(cancelSelection);
     } else if (reselect) {
       if (cancelSelection.parentElement !== workspaceForm) workspaceForm.insertBefore(cancelSelection, workspaceLabel);
     } else if (cancelSelection.parentElement !== root) root.insertBefore(cancelSelection, navigation);
     const deciding = !form.hidden || !conversionPanel.hidden || !!pendingImport;
-    help.hidden = fileHelp.hidden = dropHint.hidden = listHeading.hidden = list.hidden = refresh.hidden = deciding;
-    legacy.hidden = deciding || !ports.openLegacy;
-    openFile.hidden = deciding;
+    list.hidden = deciding;
+    help.hidden = fileHelp.hidden = dropHint.hidden = listHeading.hidden = refresh.hidden = deciding || !!continuation;
+    legacy.hidden = deciding || !!continuation || !ports.openLegacy;
+    openFile.hidden = deciding || !!continuation;
     sample.hidden = !ports.sampleFiles || openFile.hidden;
     importConfirm.textContent = pendingImport?.kind === 'import' ? 'プロジェクトを取り込む' : '既存に取り込む';
     importPanel.hidden = !pendingImport; importConfirm.disabled = importCancel.disabled = inactive || composing;
@@ -360,6 +369,9 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
           (!document.activeElement || document.activeElement === operationFocus || document.activeElement === document.body)) {
         back.focus({ preventScroll: true });
         return;
+      }
+      if (fileInspection && selectedBackupRun && !navigation.hidden && pendingRestores.has(selectedBackupRun)) {
+        pendingRestores.get(selectedBackupRun)!.focus(); return;
       }
       if (!focusIsUnclaimed() && !confirmFocused) return;
 
@@ -455,7 +467,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     if (disposed) return;
     catalog = entries;
     catalogLoaded = true;
-    projectOpenButtons.clear();list.replaceChildren();
+    projectOpenButtons.clear();pendingRestores.clear();list.replaceChildren();
     if (!entries.length) { list.textContent = 'このブラウザに保存した作業はありません。'; return; }
     for (const item of entries) {
       const row = document.createElement('div'), name = document.createElement('span'), state = document.createElement('span'), actions = document.createElement('div');
@@ -468,7 +480,19 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
         open.disabled=busy||composing;projectOpenButtons.add(open);
         open.textContent = item.firstRestore === 'pending' ? '復元の続きを確認' : mode === 'view' ? '閲覧で開く' : '編集で開く';
         open.setAttribute('aria-describedby', name.id);
-        open.addEventListener('click', () => execute(async () => { ensureMayLeaveSelection(); await closeCurrent(); await openProject(item.run, undefined, mode); }));
+        if (item.firstRestore === 'pending') pendingRestores.set(item.run, open);
+        open.addEventListener('click', () => execute(async () => {
+          if (!projectOpenButtons.has(open)) return;
+          if (pendingRestores.get(item.run) === open && selectedBackupRun === item.run && selectionPending &&
+              !host && !pendingImport && !rawSelection && !creationAttempt && conversionPanel.hidden) {
+            ensureMaySwitch();
+            clearSelection();
+          }
+          ensureMayLeaveSelection();
+          await closeCurrent();
+          await openProject(item.run, undefined, mode);
+          if (firstRecovery) firstRestoreHeading?.focus();
+        }));
         actions.append(open);
       }
       list.append(row);
@@ -711,7 +735,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
       clearResumeReading(); if (disposed) { await opened.dispose(); return; }
       selected = run; navigation.hidden = true;
       if (opened.kind === 'interrupted-local-edit-recovery') { localRecovery = opened; renderLocalRecovery(); }
-      else { firstRecovery = opened; renderFirstRecovery(); }
+      else { firstRecovery = opened; status.textContent = ''; renderFirstRecovery(); }
       return;
     }
     await adoptProject(run, opened, remembered ? mode : undefined);
@@ -847,6 +871,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     if (lociPreview) conversionNote.textContent = '入力が変わりました。「変換内容を確認」で確認し直してください。'; controls(); };
   const clearConversion = () => { const old = lociPreview; legacyFile=undefined;fallback.hidden=true; lociDraft++; lociDecision = undefined; conversion = null; lociPreview = null; lociEvaluation = null; lociChoices.hidden = true; conversionPanel.hidden = true;materialNotice.render();clearImageOmissions(true); void old?.dispose().catch(() => {}); };
   const clearSelection = () => {
+    selectedBackupRun = undefined;
     queuedFiles = undefined; selectionAbort?.abort(); selectionAbort = undefined; nativeSelectionChecking = false;
     selectionGeneration++; creationDraft++; selectionPending = false; pendingImport = undefined; rawSelection = undefined; creationAttempt = undefined; selectionHost = undefined;
     pickedName.textContent = ''; pickedName.hidden = true;
@@ -926,6 +951,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     if (!files.length || disposed || retirementFailure || creationAttempt || composing ||
         navigation.hidden || (busy && !nativeSelectionChecking && !queuedFiles)) return;
     if (selectedFileError && status.textContent === selectedFileError) status.textContent = '';
+    selectedBackupRun = undefined;
     selectedFileError = undefined;
     selectionAbort?.abort(); selectionAbort = undefined; nativeSelectionChecking = false;
     selectionGeneration++; creationDraft++; selectionPending = true; pendingImport = undefined; rawSelection = undefined;
@@ -1018,6 +1044,7 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
   const openSelection=async(files:readonly File[], inspection?: {generation?: number}, bundledSample = false)=>{
     ensureMaySwitch(); if (creationAttempt) throw Error('作成を再試行してください。');
     const generation = ++selectionGeneration, draft = creationDraft, context = selectionContext(); selectionPending = true;
+    selectedBackupRun = undefined;
     pickedName.textContent = files.length ? files[0]!.name + (files.length > 1 ? ` ほか${files.length - 1}件` : '') : '';
     pickedName.hidden = !pickedName.textContent;
     if (inspection) inspection.generation = generation;
@@ -1158,7 +1185,17 @@ export function createValidationWorkspace(document: Document, ports: ValidationW
     }
     if (purpose === 'backup') {
       const archive = await BackupArchive.fromSelectedArchive(selectedArchive, validationMetadataLimits); if (!guardSelection(generation, context)) return;
-      const run = (archive.source.proof.identity.projectId as string).slice(4), opened = await ports.open(run, undefined, 'edit', undefined, undefined,
+      const run = (archive.source.proof.identity.projectId as string).slice(4);
+      if (!host && !selectionHost) {
+        if (!catalogLoaded) await updateList();
+        if (!guardSelection(generation, context)) return;
+        selectedBackupRun = run;
+        if (pendingRestores.has(run)) {
+          status.textContent = 'このプロジェクトの復元が途中です。前回の復元記録を確認してください。';
+          return;
+        }
+      }
+      const opened = await ports.open(run, undefined, 'edit', undefined, undefined,
         { file, archive: { sha256: archive.archive.sha256, byteLength: archive.archive.byteLength } });
       try { if (!guardSelection(generation, context)) { await opened.dispose(); return; } } catch (error) { await opened.dispose(); throw error; }
       if (!('kind' in opened) || opened.kind !== 'first-backup-recovery') { await opened.dispose(); throw Error('バックアップの復元用の入口に接続できません。'); }

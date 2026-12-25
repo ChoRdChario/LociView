@@ -10,7 +10,8 @@ export interface SmoothMesh {readonly object:THREE.Mesh}
 export interface SmoothComposite {
   readonly mode:'weighted32'|'weighted16'|'standard';
   readonly layout:TargetLayout;readonly depthBits:number;readonly leaseBytes:number;
-  render(scene:THREE.Scene,camera:THREE.Camera,meshes:readonly SmoothMesh[],gs?:GsFrame):void;
+  render(scene:THREE.Scene,camera:THREE.Camera,meshes:readonly SmoothMesh[],gs?:GsFrame,moving?:boolean):void;
+  checkMotion?():void;
   dispose():void;
 }
 export interface SmoothPresentation {readonly budget:TargetBudget;readonly plan:typeof targetLayout;readonly create:typeof createSmoothComposite}
@@ -19,7 +20,10 @@ export interface SmoothPresentation {readonly budget:TargetBudget;readonly plan:
 export async function createSmoothComposite(renderer:THREE.WebGLRenderer,budget:TargetBudget,layout:TargetLayout,gs?:GsFrame,signal?:AbortSignal):Promise<SmoothComposite>{
   signal?.throwIfAborted();await verifyCompositionPolicy();signal?.throwIfAborted();return allocateSmoothComposite(renderer,budget,layout,gs);
 }
-function checkedDraw<T>(renderer: THREE.WebGLRenderer, action:()=>T):T {
+function checkGraphics(gl: WebGLRenderingContext | WebGL2RenderingContext, pending = false) {
+  if (gl.isContextLost() || (!pending && gl.getError() !== gl.NO_ERROR)) throw Error('滑らかな透過の描画を確認できません。');
+}
+function checkedDraw<T>(renderer: THREE.WebGLRenderer, action:()=>T, moving = false):T {
   const gl=renderer.getContext();
   const check=renderer.debug.checkShaderErrors,onError=renderer.debug.onShaderError;
   let shaderError=false;
@@ -27,7 +31,8 @@ function checkedDraw<T>(renderer: THREE.WebGLRenderer, action:()=>T):T {
   renderer.debug.onShaderError=(...args)=>{shaderError=true;onError?.(...args);};
   try {
     const result=action();
-    if(shaderError || gl.isContextLost() || gl.getError()!==gl.NO_ERROR) throw Error('滑らかな透過の描画を確認できません。');
+    if(shaderError) throw Error('滑らかな透過の描画を確認できません。');
+    checkGraphics(gl, moving);
     return result;
   } finally {
     renderer.debug.checkShaderErrors=check;
@@ -81,10 +86,10 @@ function allocateSmoothComposite(renderer:THREE.WebGLRenderer,budget:TargetBudge
       #include <colorspace_fragment>
       }`});
     const output=new THREE.Scene(),outputCamera=new THREE.OrthographicCamera(-1,1,1,-1,0,1);output.add(new THREE.Mesh(geometry,resolve));
-    const withState=<T>(action:()=>T):T=>{
+    const withState=<T>(action:()=>T,moving=false):T=>{
       const target=renderer.getRenderTarget(),cube=renderer.getActiveCubeFace(),mip=renderer.getActiveMipmapLevel(),color=renderer.getClearColor(new THREE.Color()).clone(),alpha=renderer.getClearAlpha(),auto=renderer.autoClear;
       renderer.autoClear=false;
-      try{return checkedDraw(renderer,action);}
+      try{return checkedDraw(renderer,action,moving);}
       finally{renderer.setRenderTarget(target,cube,mip);renderer.setClearColor(color,alpha);renderer.autoClear=auto;}
     };
     const bind=(target:THREE.WebGLRenderTarget)=>{renderer.setRenderTarget(target);if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw Error('透過表示の領域を準備できません。');};
@@ -125,24 +130,42 @@ function allocateSmoothComposite(renderer:THREE.WebGLRenderer,budget:TargetBudge
     const skip=new THREE.MeshBasicMaterial({visible:false});materials.set(skip,skip);
     const gsVariant=(frame:GsFrame)=>{let material=materials.get(frame.sourceMaterial) as THREE.ShaderMaterial|undefined;if(!material){material=frame.sourceMaterial.clone();material.uniforms=frame.sourceMaterial.uniforms;configureAccumulation(material);
       material.onBeforeCompile=shader=>{shader.fragmentShader=mrtShader(shader.fragmentShader,true,half);};material.customProgramCacheKey=()=>half?'lociview-desktop-gs-mrt-1:half':'lociview-desktop-gs-mrt-1';materials.set(frame.sourceMaterial,material);}return material;};
-    return {mode:half?'weighted16':'weighted32',layout,depthBits,leaseBytes:lease.bytes,dispose,render(scene,camera,meshes,frame){
+    // getError immediately after the resolve serializes the GPU and input.
+    // Allow just one outstanding check, scoped to this target pair.
+    let pendingCheck = false;
+    const checkMotion = () => {
+      if (!pendingCheck || closed) return;
+      pendingCheck = false;
+      checkGraphics(gl);
+    };
+    return {mode:half?'weighted16':'weighted32',layout,depthBits,leaseBytes:lease.bytes,checkMotion,
+      dispose() {
+        // Resize and model replacement can retire a target between animation ticks.
+        try { checkMotion(); } finally { dispose(); }
+      },
+      render(scene,camera,meshes,frame,moving){
       if(closed||frame?.baseTarget!==gs?.baseTarget)throw Error('透過表示の世代が一致しません。');
+      checkMotion();
+      const defer = !!moving && !frame;
       const visibility=new Map<THREE.Object3D,boolean>(),swaps=new Map<THREE.Mesh,THREE.Material|THREE.Material[]>(),sourceVisibility=new Map<THREE.Material,boolean>(),background=scene.background;
       const allowed=new Set(meshes.map(row=>row.object)),usedSources=new Set<THREE.Material>([skip]);if(frame)allowed.add(frame.object);
       try{withState(()=>{
         for(const {object}of meshes)for(const material of Array.isArray(object.material)?object.material:[object.material])if(smoothCoverage(material)&&!sourceVisibility.has(material)){sourceVisibility.set(material,material.visible);material.visible=false;}
         if(frame){visibility.set(frame.object,frame.object.visible);frame.object.visible=false;}
-        bind(base!);renderer.clear(true,true,false);renderer.render(scene,camera);
+        // Both framebuffers were checked by the probe for this exact target pair.
+        renderer.setRenderTarget(base!);renderer.clear(true,true,false);renderer.render(scene,camera);
         for(const [material,visible]of sourceVisibility)material.visible=visible;sourceVisibility.clear();
         if(frame)frame.object.visible=visibility.get(frame.object)!;
         scene.background=null;
         // Hide only each draw, never its descendants: glTF may parent a smooth Mesh under an opaque Mesh.
         scene.traverse(object=>{if(object instanceof THREE.Mesh&&!allowed.has(object)){swaps.set(object,object.material);object.material=skip;}});
         for(const {object}of meshes){swaps.set(object,object.material);const convert=(source:THREE.Material)=>{if(!source.visible||!smoothCoverage(source))return skip;usedSources.add(source);let material=materials.get(source);if(!material){material=smoothAccumulationMaterial(source as CoverageMaterial,half);materials.set(source,material);}return material;};object.material=Array.isArray(object.material)?object.material.map(convert):convert(object.material);}
-        bind(mrt!);renderer.setClearColor(0,0);renderer.clear(true,false,false);
+        renderer.setRenderTarget(mrt!);renderer.setClearColor(0,0);renderer.clear(true,false,false);
         if(frame){usedSources.add(frame.sourceMaterial);frame.withMaterial(gsVariant(frame),()=>renderer.render(scene,camera));}else renderer.render(scene,camera);
         renderer.setRenderTarget(null);renderer.render(output,outputCamera);
-      });}finally{scene.background=background;for(const [object,material]of swaps)object.material=material;for(const [object,visible]of visibility)object.visible=visible;for(const [material,visible]of sourceVisibility)material.visible=visible;}
+      },defer);
+      pendingCheck = defer;
+      }finally{scene.background=background;for(const [object,material]of swaps)object.material=material;for(const [object,visible]of visibility)object.visible=visible;for(const [material,visible]of sourceVisibility)material.visible=visible;}
       // Keep old same-key programs until replacement variants have actually drawn, not merely been created.
       const errors:unknown[]=[];for(const [source,material]of materials)if(!usedSources.has(source)){materials.delete(source);try{material.dispose();}catch(error){errors.push(error);}}
       if(errors.length)throw new AggregateError(errors,'透過表示の古い材質を解放できません。');

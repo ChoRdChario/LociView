@@ -1,8 +1,10 @@
 // This module describes observations, never authority to start, resume, or clean a check.
 export const maxRows = 30;
-export const revision = '検証24';
+const revisionNumber = 25;
+export const revision = `検証${revisionNumber}`;
 export function knownRevision(build) {
-  return typeof build === 'string' ? /^[^ ]+ · (検証(?:[1-9]|1[0-9]|2[0-4]))$/.exec(build)?.[1] : undefined;
+  const match = typeof build === 'string' && /^[^ ]+ · (検証([1-9][0-9]?))$/.exec(build);
+  return match && Number(match[2]) <= revisionNumber ? match[1] : undefined;
 }
 export function warningText(code) {
   if (code === 'smooth') return '透過の面が非表示でした。';

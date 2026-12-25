@@ -97,8 +97,21 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   const mobileLayout = document.defaultView?.matchMedia?.(MOBILE_WORKSPACE_LAYOUT_QUERY);
   const compactLayout = () => !!mobileLayout?.matches || !!document.defaultView?.matchMedia?.(COMPACT_WORKSPACE_LAYOUT_QUERY).matches;
   const inlinePreview = () => compactLayout() && compactSurface === 'panel' && (task === 'materials' || task === 'models');
-  const stageVisible = () => compactSurface === 'stage' || !compactLayout() || inlinePreview();
-  const showStage = button('3D', () => { if(!viewBlocked()){cancelPinReturn(); compactSurface = 'stage'; render();} });
+  // Keep the initial text-only opening light. Once requested, both record
+  // layouts share the same viewport, camera, selection and scrolling list.
+  let stageRequested = false;
+  const recordsWithStage = () => compactLayout() && task === 'captions' && stageRequested && !positionInput();
+  const stageVisible = () => compactSurface === 'stage' || !compactLayout() || inlinePreview() || recordsWithStage();
+  const showStage = button('3D', () => {
+    if (viewBlocked()) return;
+    cancelPinReturn();
+    if (compactLayout() && compactSurface !== 'stage') {
+      const captionId = memory().selectedCaptionId;
+      mobilePin = mobileLayout?.matches && task === 'captions' && captionSurface === 'detail' && captionId ? { sceneId, captionId } : null;
+      task = 'captions';
+    }
+    compactSurface = 'stage'; render(); list.revealSelected();
+  });
   compactNavigation.append(showStage);
   const stage = make('section'), canvas = make('canvas');
   stage.className = 'lv-project-stage'; canvas.setAttribute('aria-label', '3Dモデルの表示'); canvas.tabIndex = 0;
@@ -165,7 +178,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         selectCaption(target, { openWindow: !mobileLayout?.matches });
         if (mobileLayout?.matches) { mobilePin = { sceneId, captionId: target }; task = 'captions'; compactSurface = 'stage'; }
         render();
-        if (mobileLayout?.matches) mobilePinCallout.focus();
+        if (mobileLayout?.matches) { list.revealSelected(); mobilePinCallout.focus(); }
         else list.revealSelected();
       };
       if (needsCaptionFlush()) void afterCaptionFlush(select); else select();
@@ -175,7 +188,11 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   const cameraSurface = createPinCameraSurface(document, canvas, searchRecords, markers, stageDisplay, () => {
     invalidateGesture();
     return !disposed && (!(busy || pending) || !!autosave?.saving) && !windowMoving && !ports.otherPending() && !composingInput() && !choosing;
-  }, (marker, event) => markersLayer.activateMarker(marker, event));
+  }, (marker, event) => {
+    // The touch surface only forwards an uncancelled single-finger tap here.
+    if (gesture?.pointerId === event.pointerId && heldLongEnough(gesture, event)) finishPlacement(event);
+    else { invalidateGesture(); markersLayer.activateMarker(marker, event); }
+  });
   stageDisplay.append(cameraSurface);
   const viewportTools = make('section'); viewportTools.className = 'lv-project-viewport-tools'; viewportTools.setAttribute('aria-label', '3D表示の操作');
   const viewportFailureDetails = createFailureDetails(document);
@@ -244,11 +261,13 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     if (originNeedsOwner && pinAction.assetId) proposeAtOrigin(); else render();
   });
   pinArea.setAttribute('aria-label', 'ピンの操作');
-  const addPin = button('新規ピンを追加', () => { const add = () => { if (guardInput()) {
+  function prepareAddition() {
     const candidates = [...candidateAssets()];
     pinAction = { kind: 'add', token: provider().token, sceneId, captionId: null, assetId: visibleSelectedSurface() ?? (candidates.length === 1 ? candidates[0] : undefined), color: addColorValue() };
-    choosing = true; originNeedsOwner = false; placingCaption = null; render();
-  } };
+    choosing = true; originNeedsOwner = false; placingCaption = null;
+  }
+  const addPin = button('新規ピンを追加', () => {
+    const add = () => { if (guardInput()) { prepareAddition(); render(); } };
     if (needsCaptionFlush()) void afterCaptionFlush(add); else add(); });
   const addColorLabel = make('label'), addColor = make('input'); addColor.type = 'color';
   addColorLabel.className = 'lv-new-pin-color'; addColor.setAttribute('aria-label', '新しいピンの色'); addColor.title = '新しいピンの色'; addColorLabel.append(addColor);
@@ -464,7 +483,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   type SelectedMedia = { token: string; sceneId: string; captionId: string; file: File;
     attachmentId: string; eventId: string; orderKey: string; recordApplied: boolean };
   let selectedMedia: SelectedMedia | null = null;
-  let gesture: { pointerId: number; action: PinAction | null; token: string; sceneId: string; receipt: string; x: number; y: number; left: number; top: number; width: number; height: number; generation: number; shifted: boolean; color: string } | null = null;
+  let gesture: { pointerId: number; action: PinAction | null; token: string; sceneId: string; receipt: string; x: number; y: number; left: number; top: number; width: number; height: number; generation: number; shifted: boolean; color: string; touchStarted?: number } | null = null;
   let gestureGeneration = 0, gestureContext = '';
   let rendering = false, renderAgain = false, windowMoving = false;
   let viewportFeedback = '';
@@ -597,8 +616,16 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       else { list.render(next); updateCaptionNavigation(next); }
       return;
     }
-    if (plan.kind === 'change') { memories.set(sceneId, plan.memory); if (plan.intent === 'select') { mobilePin = null; resetDraft(); if(!reading)openCaptionWindow(memory().selectedCaptionId!); captionSurface = 'detail'; } }
-    if (plan.kind === 'unchanged' && plan.explicitSelection) { mobilePin = null; if(!reading)openCaptionWindow(plan.explicitSelection.captionId); captionSurface = 'detail'; }
+    if (plan.kind === 'change') memories.set(sceneId, plan.memory);
+    const selectedFromList = plan.kind === 'change' && plan.intent === 'select' || plan.kind === 'unchanged' && !!plan.explicitSelection;
+    if (selectedFromList) {
+      const captionId = memory().selectedCaptionId!;
+      if (plan.kind === 'change') resetDraft();
+      if (compactLayout()) stageRequested = true;
+      mobilePin = mobileLayout?.matches && compactSurface === 'stage' ? { sceneId, captionId } : null;
+      if (!reading && !mobileLayout?.matches) openCaptionWindow(captionId);
+      captionSurface = 'detail';
+    }
     if (plan.kind === 'effect' && plan.action === 'review') {
       selectCaption(plan.captionId); feedback = '記録の競合・配置先・メディアの状態を確認してください。';
     }
@@ -614,8 +641,10 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     }
     render();
     if (plan.kind === 'effect' && plan.action === 'review') recovery?.reveal(group => 'captionId' in group.target && group.target.captionId === plan.captionId);
-    if (plan.kind === 'change' && plan.intent === 'select' || plan.kind === 'unchanged' && plan.explicitSelection) {
-      list.revealSelected(); detailHeading.focus?.({ preventScroll: true });
+    if (selectedFromList) {
+      list.revealSelected();
+      if (mobilePin) mobilePinCallout.focus();
+      else detailHeading.focus?.({ preventScroll: true });
     }
   }
   const detail = createCaptionDetailControls(document, event => {
@@ -948,7 +977,8 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   const mobilePinCallout = createMobilePinCallout(document,
     () => { if (!mobilePin || !mobileLayout?.matches) return; task = 'captions'; captionSurface = 'detail'; compactSurface = 'panel'; render(); detailHeading.focus({ preventScroll: true }); },
     () => { const id = mobilePin?.captionId; mobilePin = null; render(); if (!markersLayer.focusMarker(sceneId, id)) canvas.focus({ preventScroll: true }); },
-    () => { if (mobilePin && canLocatePin(mobilePin.captionId)) showPinLocation(mobilePin.captionId, false, true); });
+    () => { if (mobilePin && canLocatePin(mobilePin.captionId)) showPinLocation(mobilePin.captionId, false, true); },
+    captionId => mediaManager!.gallery(captionId));
   stageDisplay.append(mobilePinCallout.root);
   models = createProjectModels(document, panelHost); panels.set('models', models);
   pinScale = createProjectPinScale(document,panelHost); panels.set('captions',pinScale);
@@ -976,6 +1006,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       if (taskEntryBlocked(key) || (busy || pending) && !autosave?.saving && !(key === 'captions' && readingDuringTagSave()) || windowMoving ||
         ports.otherPending() && !(key === 'captions' && readDuringOutput()) || composingInput()) return;
       cancelPinReturn();
+      if (key === 'captions' && compactLayout()) stageRequested = true;
       task = key; if (compactLayout()) compactSurface = 'panel'; feedback = ''; render();
     });
     tab.setAttribute('role', 'tab'); tab.setAttribute('aria-controls', `lv-project-${key}`); tab.id = `lv-project-tab-${key}`; tabButtons.set(key, tab); taskTabs.append(tab);
@@ -1302,35 +1333,60 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     try { canvas.setPointerCapture?.(event.pointerId); }
     catch { pressedPointers.delete(event.pointerId); if (!pressedPointers.size) viewport.reservePointer(false); return; }
     if (hadMarkerNavigation) return;
+    beginPlacement(event, false);
+  }, true);
+  // Marker hit targets extend beyond their visible dots. Share the surface
+  // pick with the canvas, leaving pointer capture and pinch handling intact.
+  markers.addEventListener('pointerdown', event => {
+    if (disposed || event.pointerType !== 'touch') return;
+    invalidateGesture();
+    if (event.isPrimary) beginPlacement(event, true);
+  });
+  markers.addEventListener('pointercancel', invalidateGesture);
+  function beginPlacement(event: PointerEvent, marker: boolean) {
     const read = viewport.read(), direct = event.shiftKey && !pinAction && !dirty();
-    if (pressedPointers.size === 1 && event.isPrimary && event.button === 0 && (choosing || direct) && !read.dragging) {
+    const hold = event.pointerType === 'touch' && !event.shiftKey && !pinAction && !choosing && !ports.readOnly && !dirty();
+    if (marker && !hold) return;
+    if (!marker && pressedPointers.size === 1 && event.isPrimary && event.button === 0 && (choosing || direct) && !read.dragging) {
       viewport.reservePointer(true); canvas.setPointerCapture?.(event.pointerId);
     }
-    if (pressedPointers.size !== 1 || !event.isPrimary || event.button !== 0 || modifiedPointer(event) || (!direct && !choosing) || mutationBlock() || composingInput()) return;
+    if (pressedPointers.size !== (marker ? 0 : 1) || !event.isPrimary || event.button !== 0 || modifiedPointer(event) || (!direct && !hold && !choosing) || mutationBlock() || composingInput()) return;
     const rect = canvas.getBoundingClientRect();
-    if (!read.ready || read.dragging || read.token !== provider().token || !read.pickToken || !direct && !pinCurrent() ||
+    if (!read.ready || read.dragging || read.token !== provider().token || !read.pickToken || !direct && !hold && !pinCurrent() ||
       ![event.clientX, event.clientY, rect.left, rect.top, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) return;
     gesture = { pointerId: event.pointerId, action: pinAction, token: read.token, sceneId, receipt: read.pickToken, x: event.clientX, y: event.clientY,
-      left: rect.left, top: rect.top, width: rect.width, height: rect.height, generation: gestureGeneration, shifted: Boolean(event.shiftKey), color: addColorValue() };
-  }, true);
+      left: rect.left, top: rect.top, width: rect.width, height: rect.height, generation: gestureGeneration, shifted: Boolean(event.shiftKey), color: addColorValue(),
+      touchStarted: hold ? event.timeStamp : undefined };
+  }
+  canvas.addEventListener('contextmenu', event => { if (gesture?.touchStarted !== undefined) event.preventDefault(); });
   const cancelPointer = (event: PointerEvent) => { if (disposed) return; pressedPointers.delete(event.pointerId); invalidateGesture(); if (!pressedPointers.size) viewport.reservePointer(false); };
   canvas.addEventListener('pointercancel', cancelPointer, true);
   canvas.addEventListener('lostpointercapture', event => { if (pressedPointers.has(event.pointerId)) cancelPointer(event); }, true);
   const movePointer = (event: PointerEvent) => {
     if (disposed) return;
-    if (gesture?.pointerId === event.pointerId && (Boolean(event.shiftKey) !== gesture.shifted || modifiedPointer(event) ||
-      !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY) || Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 4)) invalidateGesture();
+    if (gesture?.pointerId !== event.pointerId) return;
+    const hold = gesture.touchStarted !== undefined;
+    if (Boolean(event.shiftKey) !== gesture.shifted || modifiedPointer(event) ||
+      !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY) ||
+      Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > (hold ? 8 : 4)) invalidateGesture();
+    else if (hold && event.type === 'pointermove') event.stopImmediatePropagation();
   };
   canvas.addEventListener('pointermove', movePointer, true);
-  canvas.addEventListener('pointerup', event => {
+  function heldLongEnough(down: NonNullable<typeof gesture>, event: PointerEvent) {
+    return down.touchStarted !== undefined && event.pointerType === 'touch' && event.timeStamp - down.touchStarted >= 500;
+  }
+  canvas.addEventListener('pointerup', finishPlacement, true);
+  function finishPlacement(event: PointerEvent) {
     if (disposed) return;
     const down = gesture; movePointer(event); pressedPointers.delete(event.pointerId);
     if (!pressedPointers.size) viewport.reservePointer(false);
     if (!down || down !== gesture || !event.isPrimary || event.button !== 0 || down.pointerId !== event.pointerId || pressedPointers.size || modifiedPointer(event)) { invalidateGesture(); return; }
     gesture = null;
-    queueMicrotask(() => {
-      if (disposed || down.generation !== gestureGeneration || pressedPointers.size || down.action !== pinAction || down.sceneId !== sceneId || mutationBlock() || composingInput()) return;
-      const direct = down.shifted && !down.action;
+    const held = down.touchStarted !== undefined;
+    if (held && !heldLongEnough(down, event)) return;
+    const propose = () => {
+      if (disposed || document.hidden || down.generation !== gestureGeneration || pressedPointers.size || down.action !== pinAction || down.sceneId !== sceneId || mutationBlock() || composingInput()) return;
+      const direct = (down.shifted || held) && !down.action;
       if (direct ? dirty() || down.color !== addColorValue() : !choosing || !pinCurrent()) return;
       const read = viewport.read(), rect = canvas.getBoundingClientRect();
       if (!read.ready || read.dragging || read.token !== down.token || read.pickToken !== down.receipt || provider().token !== down.token ||
@@ -1340,16 +1396,21 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
           const after = viewport.read();
           if (!after.ready || after.dragging || after.token !== down.token || after.pickToken !== down.receipt ||
               provider().token !== down.token || sceneId !== down.sceneId) return;
-          if (!direct && pinAction?.kind === 'add') proposeAtOrigin();
+          if (held && candidateAssets().size > 0) {
+            mobilePin = null; task = 'captions'; prepareAddition(); proposeAtOrigin();
+          } else if (!direct && pinAction?.kind === 'add') proposeAtOrigin();
           else { feedback = 'この場所にはピンを置けません。別の場所を選んでください。'; render(); }
           return;
         }
         if (pinAction?.assetId && hit.target.assetId !== pinAction.assetId || hit.target.token !== provider().token || hit.target.sceneId !== sceneId || !hit.position.every(Number.isFinite)) return;
+        if (held) { mobilePin = null; task = 'captions'; }
         if (direct) { pinAction = { kind: 'add', token: down.token, sceneId, captionId: null, color: down.color }; placingCaption = null; }
         setPin({ ...hit, point: pinAction?.kind === 'reparent' ? undefined : hit.point, captionId: placingCaption }); render();
       } catch (error) { feedback = (error as Error).message; render(); }
-    });
-  }, true);
+    };
+    // Let the camera finish its pointerup first, then revalidate the pick.
+    if (held) setTimeout(propose, 0); else queueMicrotask(propose);
+  }
   const cameraGizmo = createCameraGizmo(document, axis => viewAction(() => viewport.camera(axis)), () => viewAction(() => viewport.camera('fit')),event=>{
     if(event.phase==='end')return viewport.navigateCamera?.(event)??false;
     if(cameraNavigationBlocked()||event.phase==='begin'&&viewportDragging())return false;
@@ -1423,7 +1484,8 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       if (markersLayer.navigatingMatches(p.token, sceneId)) markersLayer.finishNavigation();
       captionPanel.dataset.selected = String(!!selected);
       root.dataset.mobileLayout = String(!!mobileLayout?.matches);
-      const mobileDetail = !!mobileLayout?.matches && !!selected && captionSurface === 'detail';
+      if (compactLayout() && compactSurface === 'stage') stageRequested = true;
+      const mobileDetail = !!mobileLayout?.matches && compactSurface === 'panel' && !!selected && captionSurface === 'detail';
       if (mobileLayout?.matches) captionPanel.dataset.mobileSurface = mobileDetail ? 'detail' : 'list';
       else delete captionPanel.dataset.mobileSurface;
       detailPane.hidden = !selected || !!mobileLayout?.matches && !mobileDetail;
@@ -1531,7 +1593,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         filtered: pinFiltered, locateAvailable: !pinFiltered && canLocatePin(pinnedCaption.id),
         mediaCount: pinnedCaption.mediaCount.kind === 'value' && pinnedCaption.mediaCount.value > 0 ? pinnedCaption.mediaCount.value : undefined,
         sceneId, sourceToken: p.token } : null,
-      !!mobileLayout?.matches && compactSurface === 'stage' && document.hidden !== true && !mediaWork.active);
+      !!mobileLayout?.matches && compactSurface === 'stage' && document.hidden !== true && !positionInput());
       addPin.disabled = (!!blocked || dirty()) && !canFlushCaption() || !sceneId;
       movePin.disabled = !!blocked || dirty() || !selected;movePin.hidden=!selected;
       excludeSelected.hidden = !selected; excludeSelected.disabled = !!blocked || dirty();
@@ -1609,6 +1671,8 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       organization!.render();
       body.setAttribute('aria-busy', String(busy && !autosave?.saving && !localTagSave)); body.inert = bodyInert();
       body.dataset.surface = compactSurface; body.dataset.inlinePreview = String(inlinePreview());
+      if (recordsWithStage() && (compactSurface === 'panel' || captions.length)) body.dataset.records = compactSurface === 'stage' ? 'list' : 'panel';
+      else delete body.dataset.records;
       body.dataset.drawingEditing = String(inlinePreview() && task === 'materials' && materials.hasChanges());
       const resolved = sceneId ? sceneMembers(p, sceneId).scene : null;
       const selectedCaption = selected ? captions.find(caption => caption.id === selected) : undefined;
@@ -1653,7 +1717,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       showStage.setAttribute('aria-pressed', String(compactSurface === 'stage'));
       const seen = viewport.read();
       const extent = canvas.getBoundingClientRect?.() ?? { width: 0, height: 0 };
-      viewportStatus.dataset.busy = String(!!ports.presentation?.()?.busy || !!seen.loading);
+      viewportStatus.dataset.busy = String(mediaWork.active || !!ports.presentation?.()?.busy || !!seen.loading);
       canvas.setAttribute('aria-busy', viewportStatus.dataset.busy);
       const viewportFailure = [viewportFeedback, seen.issue, ports.presentation?.()?.reason].filter(Boolean).map(error => failurePresentation(error, '3Dを表示できません。記録は保持しています。「3D表示を再試行」を選択してください。'));
       viewportFailureDetails.render([...new Set(viewportFailure.map(error => error.diagnostic).filter(Boolean))].join('\n') || undefined);

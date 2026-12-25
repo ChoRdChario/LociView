@@ -24,7 +24,7 @@ const saveState = () => app.querySelector('.lv-caption-detail [data-save-state]'
 const caption = () => shown('.lv-mobile-pin-card h3, .lv-caption-window[data-active="true"] .lv-caption-window-title')[0];
 const project = () => new URL(location.href).searchParams.get('run');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const photoButton = () => shown('.lv-caption-window[data-active="true"] .lv-media-thumbnails button, .lv-caption-detail .lv-media-thumbnails button')
+const photoButton = () => shown('.lv-mobile-pin-card .lv-media-thumbnails button, .lv-caption-window[data-active="true"] .lv-media-thumbnails button, .lv-caption-detail .lv-media-thumbnails button')
   .find(el => !el.disabled && el.textContent === '画像を表示' && el.hasAttribute('aria-describedby'));
 const stage = (note) => {
   const view = button('3D');
@@ -190,12 +190,6 @@ async function choosePin(id, sample) {
     await until(() => active(candidate) && caption());
     if (sample && caption().textContent.trim() !== 'パネルの傷') throw Error('record');
     if (id || photoButton()) return candidate;
-    if (shown('.lv-mobile-pin-media').length) {
-      await openDetails(candidate);
-      if (photoButton()) return candidate;
-      stage();
-      await until(ready, 120000);
-    }
   }
   throw Error(id ? 'record' : 'noPhoto');
 }

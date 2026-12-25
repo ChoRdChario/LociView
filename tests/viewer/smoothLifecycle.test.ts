@@ -24,6 +24,33 @@ class Renderer {
 }
 afterEach(()=>vi.unstubAllGlobals());
 describe('01g resource ownership and presented geometry',()=>{
+  it('checks each moving mesh frame before the next draw and still rejects failed or stopped frames', async () => {
+    vi.stubGlobal('WebGL2RenderingContext', Gl);
+    const budget = createTargetBudget(), renderer = new Renderer();
+    const port = await createSmoothComposite(renderer as unknown as THREE.WebGLRenderer, budget, targetLayout(8,8,1,budget.available,8192));
+    const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
+    const errors = vi.spyOn(renderer.gl, 'getError');
+    const move = () => port.render(scene, camera, [], undefined, true);
+    port.render(scene, camera, []);
+    expect(errors).toHaveBeenCalledOnce();
+    move();
+    expect(errors).toHaveBeenCalledOnce();
+    move();
+    expect(errors).toHaveBeenCalledTimes(2);
+    errors.mockReturnValueOnce(1285);
+    expect(() => port.checkMotion?.()).toThrow('描画');
+    port.checkMotion?.();
+    expect(errors).toHaveBeenCalledTimes(3);
+    errors.mockReturnValueOnce(1285);
+    expect(() => port.render(scene, camera, [])).toThrow('描画');
+    vi.spyOn(renderer.gl, 'isContextLost').mockReturnValueOnce(true);
+    expect(move).toThrow('描画');
+    move();
+    errors.mockReturnValueOnce(1285);
+    expect(() => port.dispose()).toThrow('描画');
+    port.dispose();
+    expect(budget.used).toBe(0);
+  });
   it('uses ordinary alpha on a healthy mesh only, without charging targets or hiding context loss',async()=>{
     vi.stubGlobal('WebGL2RenderingContext',Gl);
     const budget=createTargetBudget(),layout=targetLayout(800,600,1,budget.available,8192);
