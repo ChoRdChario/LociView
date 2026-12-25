@@ -114,6 +114,50 @@ for (const touch of [false, true]) test(`autosaved text and photos survive file 
     if (touch) await expect(detail.getByRole('heading',{name:'無題',exact:true})).toBeFocused();
     else await expect(detail.getByLabel('タイトル',{exact:true})).toBeFocused();
     await expect(page.locator('.lv-caption-window')).toHaveCount(0);
+    // The selected marker covers the centre handle. Use real input through
+    // that overlap and check that only the provisional position changes.
+    const pinTask = page.locator('.lv-pin-task'), marker = page.locator('.lv-project-marker');
+    const client = touch ? await context.newCDPSession(page) : null;
+    if (client) {
+      await stage.tap();
+      await expect(marker).toBeVisible();
+      const dot = (await marker.boundingBox())!;
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: dot.x + dot.width / 2, y: dot.y + dot.height / 2 }] });
+      await page.waitForTimeout(550);
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    } else {
+      await page.getByRole('button', { name: '位置を調整', exact: true }).click();
+    }
+    await expect(pinTask.getByRole('button', { name: touch ? 'ここに記録を作る' : '位置を確定' })).toBeEnabled();
+    await expect(marker).toHaveCount(1);
+    await expect(firstCanvas).toHaveAttribute('aria-busy', 'false');
+    const bounds = (await firstCanvas.boundingBox())!;
+    if (touch) expect((await pinTask.boundingBox())!.y).toBeGreaterThanOrEqual(bounds.y + bounds.height - 1);
+    const overlap = (await marker.boundingBox())!;
+    const centre = { x: overlap.x + overlap.width / 2, y: overlap.y + overlap.height / 2 };
+    expect(await firstCanvas.evaluate((node, p) => document.elementFromPoint(p.x, p.y) === node, centre)).toBe(true);
+    const camera = () => page.locator('.lv-camera-axes button').evaluateAll(nodes => nodes.map(n => n.getAttribute('style')));
+    const position = () => pinTask.locator('input').evaluateAll(inputs => inputs.map(n => (n as HTMLInputElement).valueAsNumber));
+    const orientation = await camera(), original = await position();
+    expect(orientation.length).toBeGreaterThan(0);
+    expect(original).toHaveLength(3);
+    if (client) {
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [centre] });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: centre.x + 40, y: centre.y }] });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await client.detach();
+    } else {
+      await page.mouse.move(centre.x, centre.y);
+      await page.mouse.down();
+      await page.mouse.move(centre.x + 40, centre.y, { steps: 4 });
+      await page.mouse.up();
+    }
+    await expect.poll(position).not.toEqual(original);
+    expect(await camera()).toEqual(orientation);
+    await pinTask.getByRole('button', { name: '取り消す', exact: true }).click();
+    await expect(pinTask).toBeHidden();
+    await expect(page.locator('.lv-project-markers')).toHaveJSProperty('inert', false);
+    await expect(detail).toBeVisible();
     // Hold a real immutable save while newer text and a distinct File intent stay editable.
     await page.evaluate(() => { (window as any).captionWriteProbe.hold = true; });
     await detail.getByLabel('タイトル', { exact: true }).fill('再開時の記録'); await detail.getByLabel('本文', { exact: true }).fill('保存中の途中本文');

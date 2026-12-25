@@ -1606,6 +1606,9 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         } });
       }
       pinTask.hidden = !pinActive;
+      // Existing pin hit boxes overlap the canvas handles. Preserve the dots as
+      // references, but let the canvas resolve gizmo vs orbit during adjustment.
+      markers.inert = !!pin;
       adjustment.hidden = choosing || !pin && !numericTarget;
       if (numericTarget) adjustment.open = true;
       finishPin.hidden = choosing || !pin && !numericTarget; cancelPin.hidden = !pinActive;
@@ -1694,7 +1697,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       for (const [key, tab] of tabButtons) { tab.setAttribute('aria-selected', String(task === key && (!compact || compactSurface === 'panel'))); tab.tabIndex = task === key ? 0 : -1;
         tab.disabled = taskEntryBlocked(key) || (busy || !!pending) && !canFlushCaption() && !(key === 'captions' && localTagSave) || windowMoving || ports.otherPending() && !(key==='captions'&&readDuringOutput()) || composingInput(); }
       searchRecords.disabled = !!tabButtons.get('captions')?.disabled || composingInput();
-      searchRecords.hidden = captionList.source.kind !== 'ready' || !captionList.source.captions.length;
+      searchRecords.hidden = !!pin || captionList.source.kind !== 'ready' || !captionList.source.captions.length;
       captionPanel.hidden = task !== 'captions'; for (const [key, panel] of panels) { panel.root.hidden = key==='views'?!cameraPositions.open:key !== task; if (key === task||key==='views') panel.render(); }
       sidebar.dataset.task=task;closeCamera.disabled=viewBlocked()||views.composing();
       const hasCaptionInput = draftInput() || !!mediaManager?.hasChanges() || !!recovery?.hasChanges() || !!organization?.hasChanges();
