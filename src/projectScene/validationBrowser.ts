@@ -56,13 +56,15 @@ async function failedDisplay(resident:{dispose():void;idle?():Promise<void>},err
   try{await resident.idle?.();}catch(failure){errors.push(failure);}
   if(errors.length)throw new DisplayRetirementError([error,...errors]);throw error;
 }
-export async function createValidationBrowserWorkspace(document: Document, composition:BrowserWorkspaceComposition, run?: string) {
+export interface BrowserStartup {
+  progress(phase: 'engine' | 'storage' | 'home'): void;
+  signal: AbortSignal;
+}
+export async function createValidationBrowserWorkspace(document: Document, composition:BrowserWorkspaceComposition, run?: string, startup?: BrowserStartup) {
   if(composition.smoothDisplay&&import.meta.env.MODE!=='project-scene-desktop'&&import.meta.env.MODE!=='project-scene-offline')throw Error('専用のPC候補ビルドで開いてください。');
   if (!import.meta.env.DEV && import.meta.env.MODE !== 'project-scene-validation' && import.meta.env.MODE !== 'project-scene-desktop' && import.meta.env.MODE !== 'project-scene-offline')
     throw Error('開発サーバーまたは専用の検証ビルドで開いてください。');
   const policy=projectFilePolicy(composition.filePolicy ?? validationBrowserLimits);
-  const raster = policy.nonGs.maxStaticPixels === undefined ? undefined : createRasterResources();
-  const rasterDecoders = raster ? createRasterDecoders(policy.nonGs, raster) : undefined;
   const metrics = new Map<string, { count: number; milliseconds: number }>(); let measures = 0;
   const publish = (stage: string, milliseconds: number) => {
     if (++measures > 2000) return;
@@ -74,8 +76,9 @@ export async function createValidationBrowserWorkspace(document: Document, compo
     const previous = metrics.get(stage) ?? { count: 0, milliseconds: 0 };
     metrics.set(stage, { count: previous.count + 1, milliseconds: previous.milliseconds + milliseconds });
   } : undefined;
+  startup?.progress('engine');
   await measureValidation(timing, 'browser.metadata.initialize', initializeBrowserMetadata);
-  const snapshot=()=>publish('snapshot',0);if(timing)document.addEventListener('lociview-timing-snapshot',snapshot);
+  startup?.signal.throwIfAborted();
   const observed = <T extends object>(target: T, label: (method: string, args: unknown[]) => string): T => !timing ? target : new Proxy(target, {
     get(object, key) {
       const value: unknown = Reflect.get(object, key, object);
@@ -83,11 +86,17 @@ export async function createValidationBrowserWorkspace(document: Document, compo
       return (...args: unknown[]) => measureValidation(timing, label(key, args), () => Reflect.apply(value, object, args));
     },
   });
+  startup?.progress('storage');
   const base = observed(await OpfsFS.open(), (method, args) => {
     const path = typeof args[0] === 'string' ? args[0] : '';
     const family = path.includes('/v2/local-restore/') ? 'restore-controls' : path.includes('/v2/packages/') ? 'packages' : path.includes('/v2/metadata/') ? 'metadata' : 'other';
     return `io.opfs.${family}.${method}`;
   }), locks = navigator.locks ?? null;
+  startup?.signal.throwIfAborted();
+  startup?.progress('home');
+  const raster = policy.nonGs.maxStaticPixels === undefined ? undefined : createRasterResources();
+  const rasterDecoders = raster ? createRasterDecoders(policy.nonGs, raster) : undefined;
+  const snapshot=()=>publish('snapshot',0);if(timing)document.addEventListener('lociview-timing-snapshot',snapshot);
   const openStorage = async (name: string, create: boolean) => {
     const connection = await openBrowserMetadataStorage(name, create);
     return { ...connection, factory: () => observed(connection.factory(), method => `io.idb.${method}`) };

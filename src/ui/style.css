@@ -30,6 +30,38 @@ body {
 }
 #app { height: 100%; }
 
+#lv-startup {
+  color-scheme: light;
+  background: #dfdbcf;
+  color: #353229;
+  padding: max(12vh, env(safe-area-inset-top)) max(6vw, 20px) 24px;
+  line-height: 1.7;
+}
+#lv-startup:not([hidden]) ~ #app:empty { height: auto; }
+#lv-startup:not([hidden]) ~ #app > button {
+  margin-inline: max(6vw, 20px);
+  min-height: 44px;
+  padding: 8px 14px;
+  border: 1px solid #817968;
+  border-radius: 4px;
+  color: #353229;
+  background: #f8f5ed;
+}
+body:has(> #lv-startup:not([hidden])) { background: #dfdbcf; color: #353229; }
+#lv-startup h1 { margin: 0; font-size: 22px; letter-spacing: .05em; }
+#lv-startup p { margin: 12px 0 20px; font-size: 17px; font-weight: 600; }
+#lv-startup span { color: #5e584b; font: 13px monospace; }
+#lv-startup div { max-width: 30em; }
+#lv-startup a {
+  display: inline-block;
+  margin-top: 12px;
+  padding: 10px 16px;
+  border-radius: 4px;
+  background: #504b3e;
+  color: #fff;
+  text-decoration: none;
+}
+
 button, input, select, textarea {
   background: var(--input-bg);
   border: 1px solid var(--line);

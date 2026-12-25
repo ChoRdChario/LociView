@@ -82,13 +82,113 @@ test('Only private packaging adds the check and the root stays byte identical', 
   expect(html).not.toContain('src="/assets/main-');
 });
 
+test('Ordinary entry stays visible before scripts and engine are ready, then yields to the home screen', async ({page}) => {
+  const panel = page.locator('#lv-startup');
+  const home = page.getByRole('button', {name:'ファイルを開く', exact:true});
+  let releaseScript!: () => void, releaseEngine!: () => void;
+  const script = new Promise<void>(resolve => { releaseScript = resolve; });
+  const engine = new Promise<void>(resolve => { releaseEngine = resolve; });
+  server.setGate(async path => {
+    if (/\/main-.*\.js$/.test(path)) await script;
+    if (path.endsWith('.wasm')) await engine;
+  });
+  try {
+    await page.goto(server.url, {waitUntil:'commit'});
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText('S0');
+    await expect(panel.getByRole('link')).toBeVisible();
+    releaseScript();
+    await expect(panel).toContainText('S2');
+    await expect(home).toHaveCount(0);
+    releaseEngine();
+    await expect(home).toBeEnabled();
+    await expect(panel).toBeHidden();
+    await expect(page.getByRole('link', {name:'画面を開き直す'})).toHaveCount(0);
+  } finally {
+    releaseScript(); releaseEngine(); server.setGate(undefined);
+  }
+});
+
+test('Ordinary page reports a missing app chunk and supports manual reload', async ({page}) => {
+  server.setFault(path => /\/desktopEntry-.*\.js$/.test(path) ? 'missing' : undefined);
+  try {
+    await page.goto(server.url);
+    await expect(page.locator('#lv-startup')).toContainText('アプリを読み込めませんでした。 S1');
+  } finally { server.setFault(undefined); }
+  await page.getByRole('link',{name:'画面を開き直す'}).click();
+  await expect(page.getByRole('button',{name:'ファイルを開く',exact:true})).toBeEnabled();
+});
+
+test('Ordinary page cannot start a new storage session after leaving during engine preparation', async ({page}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.storage, 'getDirectory', {value: () => {
+      document.body.dataset.opened = 'yes';
+      return Promise.reject(Error('retired'));
+    }});
+  });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  server.setGate(async path => { if (path.endsWith('.wasm')) await gate; });
+  try {
+    await page.goto(server.url + '?timings=1', {waitUntil:'commit'});
+    const panel = page.locator('#lv-startup');
+    await expect(panel).toContainText('S2');
+    await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})));
+    const loaded = page.waitForResponse(response=>response.url().endsWith('.wasm'));
+    release();
+    await (await loaded).finished();
+    await page.waitForFunction(() => performance.getEntriesByName('lociview.browser.metadata.initialize').length > 0);
+    await expect(panel).toContainText('S5');
+    await expect(page.locator('body')).not.toHaveAttribute('data-opened','yes');
+  } finally { release(); server.setGate(undefined); }
+});
+
+for (const touch of [false,true]) test('Ordinary startup and history recovery ' + (touch ? 'touch' : 'PC'), async ({browser}) => {
+  const page = await browser.newPage({viewport:touch ? {width:393,height:695} : {width:1440,height:900},isMobile:touch,hasTouch:touch});
+  const panel = page.locator('#lv-startup');
+  const home = page.getByRole('button',{name:'ファイルを開く',exact:true});
+  const retry = panel.getByRole('link',{name:'画面を開き直す'});
+  try {
+    await page.goto(server.url + path);
+    await expect(panel).toHaveCount(0);
+    await page.evaluate(()=>localStorage.setItem('test-before-boot','untouched'));
+    await page.addInitScript(() => {
+      if (location.pathname !== '/' || sessionStorage.getItem('probed')) return;
+      sessionStorage.setItem('probed','1');
+      Object.defineProperty(navigator.storage, 'getDirectory', {value: () => new Promise((_, reject) => {
+        window.addEventListener('test-reject',()=>reject(Error('secret/path')), {once:true});
+      })});
+    });
+    await page.getByRole('link',{name:'LociViewを開く'}).click();
+    await expect(panel).toContainText('接続しています。 S3');
+    await expect(home).toHaveCount(0);
+    await expect(retry).toBeVisible({timeout:15000});
+    await page.evaluate(()=>window.dispatchEvent(new Event('test-reject')));
+    await expect(panel).toContainText('接続できませんでした。 S3');
+    await expect(page.locator('body')).not.toContainText('secret/path');
+    await expect(page.getByRole('button',{name:'以前のプロジェクトを開く'})).toBeEnabled();
+    await retry.click();
+    await expect(home).toBeEnabled();
+    await expect(panel).toBeHidden();
+    await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})));
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText('S5');
+    await expect(home).toHaveCount(0);
+    await expect(retry).toBeVisible();
+    await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})));
+    await expect(home).toBeEnabled();
+    await expect(panel).toBeHidden();
+    expect(await page.evaluate(()=>localStorage.getItem('test-before-boot'))).toBe('untouched');
+  } finally { await page.close(); }
+});
+
 test('A mismatched check module cannot start, resume or overwrite the previous result', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(key => localStorage.setItem(key, 'previous'), storageKey);
   await page.route('**/execution.js?*', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: (await response.text()).replace(/23-[a-f0-9]{16}/, 'stale') });
+    await route.fulfill({ response, body: (await response.text()).replace(/24-[a-f0-9]{16}/, 'stale') });
   });
   await page.goto(server.url + path);
   await expect(page.locator('#check-loading')).toContainText('検証ページが更新されました');
@@ -154,7 +254,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     await page.goto(server.url + path + '?mode=native-gs&run=00000000000000000000000000000000#start');
     await expect(page.locator('#start')).toBeEnabled();
     const stamp = await page.locator('script[data-desktop]').getAttribute('data-version');
-    expect(stamp).toMatch(/^23-[a-f0-9]{16}$/);
+    expect(stamp).toMatch(/^24-[a-f0-9]{16}$/);
     expect(page.url()).toBe(server.url + path + '?v=' + stamp);
     await expect(page.locator('#app')).toBeEmpty();
     await page.screenshot({path:info.outputPath('start.png')});
@@ -179,7 +279,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証23');
+    expect(log.build.checker).toBe('検証24');
     const milestones = (name: string, mark: number) => log.rows.filter(row => log.encoding.events[row[2]] === 'milestone' &&
       log.encoding.stages[row[3]] === name && row[4] === mark);
     expect(milestones('return', 7)).toHaveLength(rounds);

@@ -69,6 +69,16 @@ export default defineConfig(({ mode }) => {
       transformIndexHtml: {
         order: 'pre',
         handler(html) {
+          // Remain visible even if a module cannot load or the workspace has been retired.
+          if (isProjectSceneDesktop) html = html.replace('<div id="app">', `
+  <section id="lv-startup" aria-label="LociView の起動">
+    <h1>LociView</h1>
+    <p role="status">アプリを読み込んでいます。<span> S0</span></p>
+    <div>進まないときは、サイトデータを消さずに開き直してください。<br>
+      <a href="">画面を開き直す</a>
+    </div>
+  </section>
+  <div id="app">`);
           if(isProjectSceneDesktop||isOffline)return html.replace(/<link\b[^>]*rel="(?:icon|apple-touch-icon)"[^>]*>/g,'')
             .replace(/<meta\b[^>]*name="apple-mobile-web-app[^"]*"[^>]*>/g,'')
             .replace(/<meta\b[^>]*name="description"[^>]*>/g,'<meta name="description" content="LociViewは、3Dモデルに記録を付け、ファイルで作業を受け渡すアプリです。" />');
