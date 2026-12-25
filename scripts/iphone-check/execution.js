@@ -5,6 +5,8 @@ const schema = 'lociview.safari-check.trace/1';
 const limit = 192, head = 8, maxTime = 86_400_000, maxDoc = 30;
 const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen', 'restore_phase', 'draw_phase', 'restore_image', 'render_note'];
 export const drawing = ['stage', 'return', 'camera', 'check3d'];
+const metrics = ['decode', 'bitmap_crop', 'drawImage', 'texSubImage2D', 'copyTexSubImage2D', 'generateMipmap', 'fence'];
+const metricNames = ['展開', '画像分割', '切り出し', '転送', 'GPUコピー', '縮小', '完了待ち'];
 const stages = ['', 'clean', 'storage', 'load', 'inspect', 'restore', 'stage', 'photo', 'return', 'save',
   'camera', 'reload', 'reopen', 'check3d', 'readback', 'cleanup'];
 const phase3d = ['view_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'pin_available', 'webgl_context_lost', 'interactive'];
@@ -32,6 +34,34 @@ if (Object.entries(marks).some(([stage, codes]) => codes.length !== details[stag
   throw Error('Trace milestone definition mismatch');
 
 const inRange = (value, max) => Number.isSafeInteger(value) && value >= 0 && value <= max;
+function readStats(stats) {
+  if (!stats) return;
+  const valid = {};
+  for (const stage of drawing) {
+    const phases = stats[stage];
+    if (Array.isArray(phases) && phases.length === 2 && phases.every(row =>
+      Array.isArray(row) && row.length === metrics.length * 2 && row.every(n => inRange(n, maxTime)))) {
+      valid[stage] = phases;
+    }
+  }
+  if (Object.keys(valid).length) return valid;
+}
+
+// Count completed calls in memory. Round the accumulated duration, since most
+// individual calls are shorter than the precision of the document clock.
+export function drawingTimer(trace, stage) {
+  if (!trace || !drawing.includes(stage)) return;
+  const stats = trace.drawingStats ??= {};
+  const elapsed = [0, 1].map(i => metrics.map((_, k) => stats[stage]?.[i][k*2+1] ?? 0));
+  return (phase, name, duration) => {
+    const index = metrics.indexOf(name);
+    if (index < 0) return;
+    const rows = stats[stage] ??= elapsed.map(() => Array(metrics.length * 2).fill(0));
+    rows[phase][index * 2]++;
+    elapsed[phase][index] += duration;
+    rows[phase][index * 2 + 1] = Math.round(elapsed[phase][index]);
+  };
+}
 const known = (map, value) => typeof value === 'string' && Object.hasOwn(map, value);
 const readRow = (row, reasons) => {
   if (!Array.isArray(row) || row.length !== 5) return;
@@ -58,7 +88,7 @@ export function readTrace(value, reasons) {
     if (row && (!last || row[0] >= last[0] && row[1] >= last[1])) rows.push(row);
   }
   const requests = value.restoreImageRequests;
-  return { schema, rows, ...(value.drawEventsSampled === true ? {drawEventsSampled: true} : {}), ...(inRange(requests, 1_000_000) ? { restoreImageRequests: requests } : {}),
+  return { schema, rows, drawingStats: readStats(value.drawingStats), ...(value.drawEventsSampled === true ? {drawEventsSampled: true} : {}), ...(inRange(requests, 1_000_000) ? { restoreImageRequests: requests } : {}),
     dropped: (inRange(value.dropped, 1_000_000) ? value.dropped : 0)
     + Math.max(0, value.rows.length - limit) };
 }
@@ -103,7 +133,7 @@ export function appendTrace(trace, clock, event, stage, value, reasons) {
 }
 export function externalKind(value) { return Math.max(0, navigation.indexOf(value)); }
 export function renderSummary(report, reasons) {
-  const rows = readTrace(report?.trace, reasons)?.rows ?? [];
+  const { rows = [], drawingStats } = readTrace(report?.trace, reasons) ?? {};
   const observed = new Set(), other = new Set();
   const labels = { stage: '初回', return: '写真から復帰', camera: 'カメラ変更', check3d: '再開' };
   for (const row of rows) {
@@ -115,7 +145,16 @@ export function renderSummary(report, reasons) {
   }
   const composition = observed.size ? '半透明の表示方式　' + [...observed].join(' ／ ') : '';
   const notes = other.size ? '3Dの観測：' + [...other].join('、') : '';
-  return { composition, full: [composition, notes].filter(Boolean).join('\n') };
+  const times = [];
+  for (const [stage, phases] of Object.entries(drawingStats ?? {})) {
+    phases.forEach((row, i) => {
+      const fields = metricNames.flatMap((name, k) => row[k*2] ? [name + row[k*2] + '回 ' + row[k*2+1] + 'ms'] : []);
+      const point = stage === 'camera' ? '軸の応答' : 'ピン操作可能';
+      if (fields.length) times.push(labels[stage] + ' ' + point + (i ? '後' : '前') + '　' + fields.join('、'));
+    });
+  }
+  if (times.length) times.push('完了分を開始時点で分け、複数回は合計しています。完了待ちにはブラウザの待機時間を含み、各時間は重なる場合があります。');
+  return { composition, full: [composition, notes, ...times].filter(Boolean).join('\n') };
 }
 export function lastRestorePhase(report, reasons) {
   const rows = readTrace(report?.trace, reasons)?.rows ?? [];
@@ -145,13 +184,15 @@ export function executionLog(report, { asset, reasons, startError }) {
     schema, build, source, clock: 'accumulated_observed_document_ms', interDocumentGapMeasured: false,
     captured: Boolean(trace), dropped: trace?.dropped ?? 0, truncated: Boolean(trace?.dropped),
     restoreImageRequests: trace?.restoreImageRequests, drawEventsSampled: trace?.drawEventsSampled,
-    rows, last: rows.at(-1) ?? null,
+    drawingStats: trace?.drawingStats, rows, last: rows.at(-1) ?? null,
     outcome: { state: startError ? 'start_failed' : ['running','finishing','passed','warning','stopped','failed'].includes(report?.state) ? report.state : null,
       ...(warningText(report?.warning) ? { warning: report.warning } : {}),
       reason: known(reasons, startError ?? report?.reason) ? (startError ?? report.reason) : null,
       stage: stages.includes(report?.current) ? report.current : null },
     encoding: { columns: ['document_seq', 'elapsed_ms', 'event_id', 'stage_id', 'value'], events, stages, milestones: marks, lifecycle: life, navigation,
       restorePhases: restorePhases.map(([name]) => name), drawPhases: drawPhases.map(([name]) => name),
+      drawingStats: trace?.drawingStats && { phases: ['started_before_interactive', 'started_after_interactive'], cameraBoundary: 'axis_response', completedOnly: true, repeatedSteps: 'sum',
+        columns: metrics.flatMap(name => [name + '_count', name + '_ms']) },
       renderNotes: renderNotes.map(([name]) => name) },
   });
 }

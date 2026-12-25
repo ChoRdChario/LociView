@@ -21,9 +21,14 @@ for (const [size,mime] of [[2048,'image/png'],[4096,'image/png'],[4096,'image/jp
     await page.goto(server.url);
     const encoded = await page.evaluate(({size,mime}) => {
       const gl = WebGL2RenderingContext.prototype;
-      const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, pages: 0, retired: 0, overview: [] as number[] };
+      const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, pages: 0, retired: 0, grouped: 0, overview: [] as number[] };
       if (mime === 'image/jpeg') {
         const proto = CanvasRenderingContext2D.prototype, lost = proto.isContextLost;
+        const draw = proto.drawImage;
+        proto.drawImage = function (this: CanvasRenderingContext2D, ...args: any[]) {
+          if (this.canvas.height === 136 && args[3] > 136 && args[3] === args[7]) state.grouped++;
+          return Reflect.apply(draw, this, args);
+        };
         proto.isContextLost = function () {
           if (this.canvas.width === size && this.canvas.height < size) {
             proto.isContextLost = lost;
@@ -125,11 +130,13 @@ for (const [size,mime] of [[2048,'image/png'],[4096,'image/png'],[4096,'image/jp
       const retained = await canvas.screenshot();
       expect(retained).not.toEqual(before);
       expect(await page.evaluate(() => (window as any).uploads)).toMatchObject({ pages:1, retired:1 });
+      const grouped = await page.evaluate(() => (window as any).uploads.grouped);
       await retry.click();
       await expect.poll(() => page.evaluate(() => (window as any).uploads.pages)).toBe(2);
       await expect(canvas).not.toHaveAttribute('data-texture-detail', /.+/);
       await expect(retry).toBeHidden();
       await expect(canvas).not.toHaveAttribute('data-texture-detail-failure', /.+/);
+      if (mime === 'image/jpeg') expect(await page.evaluate(() => (window as any).uploads.grouped)).toBeGreaterThan(grouped);
     }
     await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
     expect(await canvas.screenshot()).not.toEqual(before);

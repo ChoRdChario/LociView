@@ -129,31 +129,47 @@ function drawRegion(ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, x: numbe
   catch { throw new TextureTransferError('source'); }
 }
 
-// Pack only the requested opaque texels. Adjacent destinations on a shelf
-// share one GPU copy. The padding wraps in the source image, not the atlas.
+// Neighbouring pages overlap at the padded edges. Draw each source run
+// once, then copy its overlapping windows into separate atlas entries.
+// All offsets, including shared borders, stay aligned to every source mip.
 function packShelf(ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, layout: Layout, start: number) {
   const { pages, side, border } = layout;
-  const first = pages[start]!, l = first.level;
+  const copies: PageCopy[] = [];
+  const spare = Math.max(0, ctx.canvas.width - (pages.length - start) * side);
   let used = 0, next = start;
   while (next < pages.length && used + side <= ctx.canvas.width) {
-    const page = pages[next]!;
-    if (page.y !== first.y || page.level !== l || page.x !== first.x + (used >> l)) break;
+    const first = pages[next]!;
+    let extent = 0;
+    while (next < pages.length) {
+      const page = pages[next]!;
+      const offset = page.left - first.left;
+      // Spend only space saved by overlapping borders or unused at the end.
+      // Bridging a gap must never cost another upload.
+      const sourceX = used + offset;
+      if (page.top !== first.top || sourceX + side > ctx.canvas.width || sourceX > (next - start) * side + spare) break;
+      const l = page.level, size = side >> l;
+      const sx = sourceX >> l, last = copies.at(-1);
+      if (last && last[0] === l && last[2] === page.y && last[1] + last[5] === page.x && last[3] + last[5] === sx) {
+        last[5] += size;
+      } else copies.push([l, page.x, page.y, sx, 0, size, size]);
+      extent = offset + side;
+      next++;
+    }
     for (let j = 0; j < side;) {
-      const y = (page.top - border + j + bitmap.height) % bitmap.height;
+      const y = (first.top - border + j + bitmap.height) % bitmap.height;
       const h = Math.min(side - j, bitmap.height - y);
-      for (let i = 0; i < side;) {
-        const x = (page.left - border + i + bitmap.width) % bitmap.width;
-        const w = Math.min(side - i, bitmap.width - x);
+      for (let i = 0; i < extent;) {
+        const x = (first.left - border + i + bitmap.width) % bitmap.width;
+        const w = Math.min(extent - i, bitmap.width - x);
         drawRegion(ctx, bitmap, x, y, w, h, used + i, j);
         i += w;
       }
       j += h;
     }
-    used += side;
-    next++;
+    used += extent;
   }
-  const copy: PageCopy = [l, first.x, first.y, 0, 0, used >> l, side >> l];
-  return { next, copy };
+  copies.sort((a, b) => a[0] - b[0]);
+  return { next, copies };
 }
 
 export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterResources,
@@ -246,12 +262,13 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
     };
     if (packed) {
       if (!context) throw new TextureTransferError('source');
+      const sourceOrder = { ...packed, pages: [...packed.pages].sort((a, b) => a.top - b.top || a.left - b.left) };
       for (let next = 0; next < packed.pages.length;) {
         if (!current()) throw failure();
         bound(gl, () => {
           for (let n = 0; n < batchSize && next < packed.pages.length; n++) {
-            const shelf = packShelf(context, bitmap, packed, next);
-            sendCanvas(context, 0, [shelf.copy]);
+            const shelf = packShelf(context, bitmap, sourceOrder, next);
+            sendCanvas(context, 0, shelf.copies);
             next = shelf.next;
           }
         });

@@ -1,7 +1,7 @@
 import { clearCheck, isolate, probe, withOwner } from './storage.js?v=__CHECK_VERSION__';
 import { exercise, cancelExercise } from './exercise.js?v=__CHECK_VERSION__';
 import { addMark, addLifecycle, diagnosticReport, recoveryCodes, restorePhases, renderNotes, revision, knownRevision, warningText } from './diagnostics.js?v=__CHECK_VERSION__';
-import { appendTrace, drawing, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, renderSummary, traceClock } from './execution.js?v=__CHECK_VERSION__';
+import { appendTrace, drawing, drawingTimer, executionLog, externalKind, lastDrawPhase, lastRestorePhase, newTrace, readTrace, renderSummary, traceClock } from './execution.js?v=__CHECK_VERSION__';
 
 const entry = document.querySelector('script[data-desktop]').dataset.desktop;
 const stamp = '__CHECK_VERSION__';
@@ -149,8 +149,13 @@ function failure(reason) {
   el('options').hidden = false;
 }
 
+function serializedReport() {
+  const text = JSON.stringify(report);
+  if (text.length <= 8192 || !report.trace?.drawingStats) return text;
+  return JSON.stringify({ ...report, trace: { ...report.trace, drawingStats: undefined } });
+}
 function persist() {
-  try { store.setItem(key, JSON.stringify(report)); }
+  try { store.setItem(key, serializedReport()); }
   catch { storageFailure(); throw Error('result'); }
   display();
 }
@@ -160,7 +165,7 @@ function observe(change) {
   if (!report || leaving || observationsPaused) return;
   const { observed, life, trace } = report;
   if (!change()) return;
-  try { store.setItem(key, JSON.stringify(report)); }
+  try { store.setItem(key, serializedReport()); }
   catch {
     report.observed = observed; report.life = life; report.trace = trace; observationsPaused = true;
   }
@@ -175,7 +180,9 @@ function traceOnly(event, value) {
     return report.trace !== was;
   });
 }
+let drawingPhase = 0;
 function mark(signal) {
+  if (signal === (report?.current === 'camera' ? 5 : 7)) drawingPhase = 1;
   if (running) observe(() => {
     if (!addMark(report, report.steps.length, signal)) return false;
     record('milestone', signal);
@@ -292,15 +299,18 @@ function observeRestore() {
 // A page replacement can prevent queued PerformanceObserver callbacks.
 function observeDrawing(stage, failed, renderNote) {
   const undo = [];
+  const measure = drawingTimer(report.trace, stage);
+  const fences = new WeakMap();
+  const cropped = new WeakSet();
   let active = true;
   let uploadContext, uploadFence, lastSample = 0;
-  const note = id => {
+  const note = (id, crop = false) => {
     if (!active || !running || leaving || report.current !== stage) return;
     // Persist the first band and exceptional events immediately. Keep a
     // rolling in-memory tail for the repeated native calls, committed on
     // the next sample, milestone, stop or stage transition.
     try {
-      if (uploadFence && id >= 5 && id <= 8) {
+      if (crop || (uploadFence && id >= 5 && id <= 8)) {
         if (performance.now() - lastSample < 250) {
           if (!observationsPaused) record('draw_phase', id);
           return;
@@ -310,13 +320,17 @@ function observeDrawing(stage, failed, renderNote) {
       traceOnly(stage === 'restore' ? 'restore_image' : 'draw_phase', id);
     } catch { /* Diagnostics are optional. */ }
   };
-  function watch(owner, key, before, after, enabled = () => true) {
+  function watch(owner, key, before, after, enabled = () => true, timed = false) {
     try {
       const original = owner?.[key];
       if (typeof original !== 'function') return;
       function wrapped(...args) {
         if (!enabled(args)) return Reflect.apply(original, this, args);
-        if (before !== null) note(before);
+        const crop = key === 'createImageBitmap' && typeof ImageBitmap === 'function' && args[0] instanceof ImageBitmap;
+        if (before !== null) note(before, crop);
+        const phase = drawingPhase;
+        const measured = measure && (owner !== gl || this.canvas?.getAttribute?.('aria-label') === '3Dモデルの表示');
+        const started = measured && timed ? performance.now() : 0;
         let result;
         try { result = Reflect.apply(original, this, args); }
         catch (error) {
@@ -326,21 +340,35 @@ function observeDrawing(stage, failed, renderNote) {
           else if (owner === gl) { note(9); failed(); }
           throw error;
         }
+        if (measured && timed && key !== 'createImageBitmap') measure(phase, key, performance.now() - started);
         if (key === 'getExtension') {
           if (!result) renderNote(args[0] === 'EXT_float_blend' ? 'noBlend' : 'noFloat');
         } else if (key === 'clientWaitSync' || key === 'fenceSync') {
           if (key === 'fenceSync' ? !result : result === this.WAIT_FAILED) renderNote('syncFailed');
-          else if (key === 'fenceSync' && this === uploadContext && !uploadFence) uploadFence = result;
-          else if (key === 'clientWaitSync' && this === uploadContext && uploadFence && args[0] === uploadFence &&
-            (result === this.ALREADY_SIGNALED || result === this.CONDITION_SATISFIED)) renderNote('uploadDrained');
+          else if (key === 'fenceSync') {
+            if (measured) fences.set(result, { phase, at: performance.now() });
+            if (this === uploadContext && !uploadFence) uploadFence = result;
+          } else if (result === this.ALREADY_SIGNALED || result === this.CONDITION_SATISFIED) {
+            const fence = fences.get(args[0]);
+            if (fence) {
+              measure(fence.phase, 'fence', performance.now() - fence.at);
+              fences.delete(args[0]);
+            }
+            if (this === uploadContext && uploadFence && args[0] === uploadFence) renderNote('uploadDrained');
+          }
         } else if (key === 'getError') {
           // Observe only the application's own reads. Never consume an error.
           if (result) note(result === this.OUT_OF_MEMORY ? 13 : result === this.CONTEXT_LOST_WEBGL ? 14 : 15);
           if (result === this.CONTEXT_LOST_WEBGL && this.canvas?.getAttribute?.('aria-label') === '3Dモデルの表示') failed('contextLost');
-        } else if (key === 'createImageBitmap') result.then(() => note(after), () => note(10));
-        else {
+        } else if (key === 'createImageBitmap') {
+          result.then(bitmap => {
+            if (crop) cropped.add(bitmap);
+            if (active && measured) measure(phase, crop ? 'bitmap_crop' : 'decode', performance.now() - started);
+            note(after, crop);
+          }, () => note(10));
+        } else if (after !== null) {
           if (after === 6 && !uploadContext && this.canvas?.getAttribute?.('aria-label') === '3Dモデルの表示') uploadContext = this;
-          note(after);
+          note(after, key === 'close' && cropped.has(this));
         }
         return result;
       }
@@ -348,10 +376,13 @@ function observeDrawing(stage, failed, renderNote) {
       undo.push(() => { if (owner[key] === wrapped) owner[key] = original; });
     } catch { /* Some browsers expose read-only methods. */ }
   }
-  watch(window, 'createImageBitmap', 0, 1);
+  watch(window, 'createImageBitmap', 0, 1, undefined, true);
   watch(window.ImageBitmap?.prototype, 'close', null, 2);
   const gl = window.WebGL2RenderingContext?.prototype;
   if (drawing.includes(stage)) {
+    watch(window.CanvasRenderingContext2D?.prototype, 'drawImage', null, null,
+      args => args.length === 9 && typeof ImageBitmap === 'function' && args[0] instanceof ImageBitmap, true);
+    watch(gl, 'copyTexSubImage2D', null, null, undefined, true);
     watch(gl, 'getExtension', null, null, args => ['EXT_float_blend', 'EXT_color_buffer_float'].includes(args[0]));
     watch(gl, 'fenceSync', null, null);
     watch(gl, 'clientWaitSync', null, null);
@@ -361,8 +392,8 @@ function observeDrawing(stage, failed, renderNote) {
     args[8] instanceof Float32Array && args[8].length === args[4] * args[5] * 4);
   watch(gl, 'getError', null, null);
   watch(gl, 'texSubImage2D', 5, 6, args => (typeof ImageBitmap === 'function' && args.at(-1) instanceof ImageBitmap) ||
-    args.at(-1) instanceof ImageData || args.at(-1) instanceof HTMLCanvasElement);
-  watch(gl, 'generateMipmap', 7, 8);
+    args.at(-1) instanceof ImageData || args.at(-1) instanceof HTMLCanvasElement, true);
+  watch(gl, 'generateMipmap', 7, 8, undefined, true);
   return () => {
     active = false;
     // Unwind stacked observers of the same WebGL method in reverse order.
@@ -374,6 +405,7 @@ let stepStarted;
 async function step(stage, work, deadline) {
   if (leaving || document.hidden) throw Error('hidden');
   report.current = stage;
+  drawingPhase = 0;
   stepStarted = performance.now();
   record('stage_start');
   persist();

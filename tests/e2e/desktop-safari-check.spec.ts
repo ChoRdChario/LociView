@@ -88,7 +88,7 @@ test('A mismatched check module cannot start, resume or overwrite the previous r
   await page.addInitScript(key => localStorage.setItem(key, 'previous'), storageKey);
   await page.route('**/execution.js?*', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: (await response.text()).replace(/21-[a-f0-9]{16}/, 'stale') });
+    await route.fulfill({ response, body: (await response.text()).replace(/22-[a-f0-9]{16}/, 'stale') });
   });
   await page.goto(server.url + path);
   await expect(page.locator('#check-loading')).toContainText('検証ページが更新されました');
@@ -154,7 +154,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     await page.goto(server.url + path + '?mode=native-gs&run=00000000000000000000000000000000#start');
     await expect(page.locator('#start')).toBeEnabled();
     const stamp = await page.locator('script[data-desktop]').getAttribute('data-version');
-    expect(stamp).toMatch(/^21-[a-f0-9]{16}$/);
+    expect(stamp).toMatch(/^22-[a-f0-9]{16}$/);
     expect(page.url()).toBe(server.url + path + '?v=' + stamp);
     await expect(page.locator('#app')).toBeEmpty();
     await page.screenshot({path:info.outputPath('start.png')});
@@ -179,7 +179,7 @@ for (const touch of [false, true]) test('Private Safari check works alongside or
     const saved = await page.evaluate(key => localStorage.getItem(key)!, storageKey);
     expect(saved.length).toBeLessThan(8192);
     const log = execution(oneCopy);
-    expect(log.build.checker).toBe('検証21');
+    expect(log.build.checker).toBe('検証22');
     const milestones = (name: string, mark: number) => log.rows.filter(row => log.encoding.events[row[2]] === 'milestone' &&
       log.encoding.stages[row[3]] === name && row[4] === mark);
     expect(milestones('return', 7)).toHaveLength(rounds);
@@ -713,13 +713,23 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
     for (let i=0;i<800;i++)
       bands = api.appendTrace(bands, {start:performance.now(), doc:0, ms:i*100}, 'draw_phase', 'stage', i%9, reasons);
     const recorded = {sample:true, state:'failed', reason:'storage', trace};
+    const timer = api.drawingTimer(trace, 'stage');
+    timer(0, 'decode', 18.2);
+    timer(1, 'drawImage', 0.35);
+    timer(1, 'drawImage', 0.35);
+    trace.drawingStats.sensitive = trace.drawingStats.stage;
+    trace.drawingStats.camera = [trace.drawingStats.stage[0], Array(14).fill('sensitive')];
+    trace.drawingStats.return = [Array(14).fill(-1), Array(14).fill(0)];
+    const resumed = api.readTrace(trace, reasons);
+    api.drawingTimer(resumed, 'stage')(0, 'decode', 7);
+    const summary = api.renderSummary({trace:resumed}, reasons).full;
     const output = api.executionLog(recorded, {asset:'main-DK3HUzcU.js', reasons});
     const oldOutput = api.executionLog({sample:true, state:'failed', reason:'storage'}, {asset:'main-DK3HUzcU.js', reasons});
     const interrupted = api.appendTrace(api.readTrace(restore, reasons), {start:performance.now(), doc:1, ms:30000}, 'restore_image', 'restore', 0, reasons);
     const report = {current:'restore', trace:interrupted};
     const failed = api.appendTrace(interrupted, {start:performance.now(), doc:1, ms:31000}, 'restore_image', 'restore', 10, reasons);
     const memory = api.appendTrace(bands, {start:performance.now(), doc:0, ms:81000}, 'draw_phase', 'stage', 13, reasons);
-    return {trace, output, oldOutput, restore, bands:api.readTrace(bands, reasons), last:api.lastDrawPhase(report, reasons),
+    return {trace, output, oldOutput, restore, summary, bands:api.readTrace(bands, reasons), last:api.lastDrawPhase(report, reasons),
       memory:api.lastDrawPhase({current:'stage',trace:memory},reasons),
       count:JSON.parse(api.executionLog(report, {asset:'a', reasons})).restoreImageRequests,
       failure:api.lastDrawPhase({...report,trace:failed}, reasons),
@@ -742,6 +752,12 @@ test('Execution JSON preserves recorded time and stage codes with a bounded know
   expect(result.trace.rows[0][1]).toBe(0);
   expect(result.trace.rows.at(-1)[1]).toBe(22400);
   const log = JSON.parse(result.output);
+  expect(Object.keys(log.drawingStats)).toEqual(['stage']);
+  expect(log.drawingStats.stage[0].slice(0,2)).toEqual([2,25]);
+  expect(log.drawingStats.stage[1].slice(4,6)).toEqual([2,1]);
+  expect(result.output).not.toContain('sensitive');
+  expect(result.summary).toContain('ピン操作可能後　切り出し2回 1ms');
+  expect(JSON.parse(result.oldOutput).drawingStats).toBeUndefined();
   expect(log.rows).toEqual(result.trace.rows);
   expect(log.truncated).toBe(true);
   expect(log.outcome.reason).toBe('storage');
