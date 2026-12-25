@@ -340,7 +340,15 @@ function observeDrawing(stage, failed, renderNote) {
           else if (owner === gl) { note(9); failed(); }
           throw error;
         }
-        if (measured && timed && key !== 'createImageBitmap') measure(phase, key, performance.now() - started);
+        if (measured && timed && key !== 'createImageBitmap') {
+          const ms = performance.now() - started;
+          measure(phase, key, ms);
+          if (key === 'texSubImage2D') {
+            const type = args[8] instanceof Uint8Array ? (args.length === 10 ? 'runs' : 'bytes')
+              : args.at(-1) instanceof HTMLCanvasElement ? 'canvas' : 'bitmap';
+            measure(phase, type, ms);
+          }
+        }
         if (key === 'getExtension') {
           if (!result) renderNote(args[0] === 'EXT_float_blend' ? 'noBlend' : 'noFloat');
         } else if (key === 'clientWaitSync' || key === 'fenceSync') {
@@ -382,6 +390,7 @@ function observeDrawing(stage, failed, renderNote) {
   if (drawing.includes(stage)) {
     watch(window.CanvasRenderingContext2D?.prototype, 'drawImage', null, null,
       args => args.length === 9 && typeof ImageBitmap === 'function' && args[0] instanceof ImageBitmap, true);
+    watch(window.CanvasRenderingContext2D?.prototype, 'getImageData', null, null, undefined, true);
     watch(gl, 'copyTexSubImage2D', null, null, undefined, true);
     watch(gl, 'getExtension', null, null, args => ['EXT_float_blend', 'EXT_color_buffer_float'].includes(args[0]));
     watch(gl, 'fenceSync', null, null);
@@ -392,7 +401,8 @@ function observeDrawing(stage, failed, renderNote) {
     args[8] instanceof Float32Array && args[8].length === args[4] * args[5] * 4);
   watch(gl, 'getError', null, null);
   watch(gl, 'texSubImage2D', 5, 6, args => (typeof ImageBitmap === 'function' && args.at(-1) instanceof ImageBitmap) ||
-    args.at(-1) instanceof ImageData || args.at(-1) instanceof HTMLCanvasElement, true);
+    args.at(-1) instanceof ImageData || args.at(-1) instanceof HTMLCanvasElement ||
+    (args[6] === gl.RGBA && args[7] === gl.UNSIGNED_BYTE && args[8] instanceof Uint8Array && args[8].byteLength > 4), true);
   watch(gl, 'generateMipmap', 7, 8, undefined, true);
   return () => {
     active = false;

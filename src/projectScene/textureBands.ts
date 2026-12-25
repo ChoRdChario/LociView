@@ -129,15 +129,18 @@ function drawRegion(ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, x: numbe
   catch { throw new TextureTransferError('source'); }
 }
 
+type Cut = { x: number; y: number; w: number; h: number; dx: number; dy: number };
+
 // Neighbouring pages overlap at the padded edges. Draw each source run
 // once, then copy its overlapping windows into separate atlas entries.
 // All offsets, including shared borders, stay aligned to every source mip.
-function packShelf(ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, layout: Layout, start: number) {
+function packShelf(span: number, bitmap: ImageBitmap, layout: Layout, start: number) {
   const { pages, side, border } = layout;
   const copies: PageCopy[] = [];
-  const spare = Math.max(0, ctx.canvas.width - (pages.length - start) * side);
+  const cuts: Cut[] = [];
+  const spare = Math.max(0, span - (pages.length - start) * side);
   let used = 0, next = start;
-  while (next < pages.length && used + side <= ctx.canvas.width) {
+  while (next < pages.length && used + side <= span) {
     const first = pages[next]!;
     let extent = 0;
     while (next < pages.length) {
@@ -146,7 +149,7 @@ function packShelf(ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, layout: L
       // Spend only space saved by overlapping borders or unused at the end.
       // Bridging a gap must never cost another upload.
       const sourceX = used + offset;
-      if (page.top !== first.top || sourceX + side > ctx.canvas.width || sourceX > (next - start) * side + spare) break;
+      if (page.top !== first.top || sourceX + side > span || sourceX > (next - start) * side + spare) break;
       const l = page.level, size = side >> l;
       const sx = sourceX >> l, last = copies.at(-1);
       if (last && last[0] === l && last[2] === page.y && last[1] + last[5] === page.x && last[3] + last[5] === sx) {
@@ -161,7 +164,7 @@ function packShelf(ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, layout: L
       for (let i = 0; i < extent;) {
         const x = (first.left - border + i + bitmap.width) % bitmap.width;
         const w = Math.min(extent - i, bitmap.width - x);
-        drawRegion(ctx, bitmap, x, y, w, h, used + i, j);
+        cuts.push({ x, y, w, h, dx: used + i, dy: j });
         i += w;
       }
       j += h;
@@ -169,7 +172,52 @@ function packShelf(ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, layout: L
     used += extent;
   }
   copies.sort((a, b) => a[0] - b[0]);
-  return { next, copies };
+  return { next, copies, cuts };
+}
+
+// Canvas and one RGBA band share the two existing CPU slots. Never present
+// the whole decoded image as the source of a sub-rectangle upload.
+function readBand(ctx: CanvasRenderingContext2D, width: number, height: number) {
+  if (ctx.isContextLost?.()) throw new TextureTransferError('source');
+  let pixels: ImageData;
+  try { pixels = ctx.getImageData(0, 0, width, height); }
+  catch {
+    if (ctx.isContextLost?.()) throw new TextureTransferError('source');
+    return null;
+  }
+  if (ctx.isContextLost?.()) throw new TextureTransferError('source');
+  if (pixels.width !== width || pixels.height !== height || pixels.data.byteLength !== width * height * 4) throw failure();
+  return new Uint8Array(pixels.data.buffer, pixels.data.byteOffset, pixels.data.byteLength);
+}
+
+// When repeated draws from one large source stall, read nearby cuts as a
+// single rectangle. Upload only the requested columns to the original
+// positions. No extra atlas space or additional source bitmap is needed.
+function uploadRuns(gl: WebGL2RenderingContext, ctx: CanvasRenderingContext2D, bitmap: ImageBitmap, cuts: Cut[]) {
+  for (let i = 0; i < cuts.length;) {
+    const first = cuts[i]!;
+    let end = i + 1, width = first.w;
+    while (end < cuts.length) {
+      const cut = cuts[end]!;
+      const extent = cut.x - first.x + cut.w;
+      if (cut.y !== first.y || cut.h !== first.h || cut.x < first.x || extent > ctx.canvas.width) break;
+      width = Math.max(width, extent);
+      end++;
+    }
+    drawRegion(ctx, bitmap, first.x, first.y, width, first.h, 0, 0);
+    const bytes = readBand(ctx, width, first.h);
+    if (!bytes) {
+      if (i === 0) return false;
+      throw new TextureTransferError('source');
+    }
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, width);
+    for (; i < end; i++) {
+      const cut = cuts[i]!;
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, cut.dx, cut.dy, cut.w, cut.h, gl.RGBA, gl.UNSIGNED_BYTE, bytes, 4 * (cut.x - first.x));
+    }
+  }
+  gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+  return true;
 }
 
 export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterResources,
@@ -232,16 +280,12 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
       canvas.width = span; canvas.height = rows;
     }
     const context = canvas?.getContext('2d', { alpha: false, willReadFrequently: true });
-    // A batch never holds raw bindings over an await. Reuse one opaque
-    // canvas and upload its texels directly, without a second ImageData copy.
-    const transfer = (band: ImageBitmap | HTMLCanvasElement, y: number, copies?: PageCopy[]) => {
-      gl.bindTexture(gl.TEXTURE_2D, temp ?? target);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, temp ? 0 : y, gl.RGBA, gl.UNSIGNED_BYTE, band);
+    const finishBand = (heightSent: number, y: number, copies?: PageCopy[]) => {
       if (temp) {
         if (!copies || copies.some(([l]) => l > 0)) gl.generateMipmap(gl.TEXTURE_2D);
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
         gl.bindTexture(gl.TEXTURE_2D, target);
-        if (!copies) gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, y / factor, 0, 0, w, band.height / factor);
+        if (!copies) gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, y / factor, 0, 0, w, heightSent / factor);
         else {
           let attached = -1;
           for (const [l, x, dy, sx, sy, cw, ch] of copies) {
@@ -253,12 +297,38 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
           }
         }
       }
-      if (!layout && mip && y + band.height === height) gl.generateMipmap(gl.TEXTURE_2D);
+      if (!layout && mip && y + heightSent === height) gl.generateMipmap(gl.TEXTURE_2D);
     };
-    const sendCanvas = (ctx: CanvasRenderingContext2D, top: number, copies?: PageCopy[]) => {
-      if (ctx.isContextLost?.()) throw new TextureTransferError('source');
-      transfer(ctx.canvas, top, copies);
-      if (ctx.isContextLost?.()) throw new TextureTransferError('source');
+    // Start with the existing canvas path. A slow first upload can include
+    // one-time allocation, so require two stalls on the same image before
+    // paying for explicit reads. Never upload a probe or repeat an upload.
+    let stalls = 0;
+    let readsAllowed = true;
+    const sendCanvas = (ctx: CanvasRenderingContext2D, top: number, shelf?: ReturnType<typeof packShelf>) => {
+      gl.bindTexture(gl.TEXTURE_2D, temp ?? target);
+      let sent = false;
+      if (readsAllowed && stalls >= 2) {
+        if (shelf) sent = uploadRuns(gl, ctx, bitmap, shelf.cuts);
+        else {
+          const bytes = readBand(ctx, span, ctx.canvas.height);
+          if (bytes) {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, temp ? 0 : top, span, ctx.canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+            sent = true;
+          }
+        }
+        // A browser can deny pixel reads on a working canvas. Fall back
+        // only before any of this band was submitted, never on a GPU error.
+        readsAllowed = sent;
+      }
+      if (!sent) {
+        const started = performance.now();
+        if (shelf) for (const c of shelf.cuts) drawRegion(ctx, bitmap, c.x, c.y, c.w, c.h, c.dx, c.dy);
+        if (ctx.isContextLost?.()) throw new TextureTransferError('source');
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, temp ? 0 : top, gl.RGBA, gl.UNSIGNED_BYTE, ctx.canvas);
+        if (ctx.isContextLost?.()) throw new TextureTransferError('source');
+        if (performance.now() - started > 16) stalls++;
+      }
+      finishBand(ctx.canvas.height, top, shelf?.copies ?? strips?.get(top));
     };
     if (packed) {
       if (!context) throw new TextureTransferError('source');
@@ -267,8 +337,8 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
         if (!current()) throw failure();
         bound(gl, () => {
           for (let n = 0; n < batchSize && next < packed.pages.length; n++) {
-            const shelf = packShelf(context, bitmap, sourceOrder, next);
-            sendCanvas(context, 0, shelf.copies);
+            const shelf = packShelf(span, bitmap, sourceOrder, next);
+            sendCanvas(context, 0, shelf);
             next = shelf.next;
           }
         });
@@ -289,7 +359,7 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
             const count = Math.min(rows, height - top);
             if (context.canvas.height !== count) context.canvas.height = count;
             drawRegion(context, bitmap, 0, top, width, count, 0, 0);
-            sendCanvas(context, top, strips?.get(top));
+            sendCanvas(context, top);
           }
         });
       } else {
@@ -301,7 +371,11 @@ export async function uploadBands(gl: WebGL2RenderingContext, resources: RasterR
             .catch(() => { throw new TextureTransferError('source'); });
           try {
             if (!current() || band.width !== width || band.height !== count) throw failure();
-            bound(gl, () => transfer(band, top, strips?.get(top)));
+            bound(gl, () => {
+              gl.bindTexture(gl.TEXTURE_2D, temp ?? target);
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, temp ? 0 : top, gl.RGBA, gl.UNSIGNED_BYTE, band);
+              finishBand(band.height, top, strips?.get(top));
+            });
           } finally { band.close(); }
         }
       }

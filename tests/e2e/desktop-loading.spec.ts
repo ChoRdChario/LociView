@@ -21,8 +21,11 @@ for (const [size,mime] of [[2048,'image/png'],[4096,'image/png'],[4096,'image/jp
     await page.goto(server.url);
     const encoded = await page.evaluate(({size,mime}) => {
       const gl = WebGL2RenderingContext.prototype;
-      const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, pages: 0, retired: 0, grouped: 0, overview: [] as number[] };
+      const state = (window as any).uploads = { max: 0, transfers: 0, full: 0, pages: 0, retired: 0, grouped: 0, overview: [] as number[], bands: 0, runs: 0 };
+      let clockOffset = 0;
       if (mime === 'image/jpeg') {
+        const now = performance.now.bind(performance);
+        performance.now = () => now() + clockOffset;
         const proto = CanvasRenderingContext2D.prototype, lost = proto.isContextLost;
         const draw = proto.drawImage;
         proto.drawImage = function (this: CanvasRenderingContext2D, ...args: any[]) {
@@ -47,8 +50,14 @@ for (const [size,mime] of [[2048,'image/png'],[4096,'image/png'],[4096,'image/jp
       const upload = gl.texSubImage2D, allocate = gl.texStorage2D, free = gl.deleteTexture;
       const large = new Set<WebGLTexture>();
       gl.texSubImage2D = function (this: WebGL2RenderingContext, ...args: any[]) {
-        const pixels = args.at(-1);
-        if (pixels instanceof ImageBitmap || pixels instanceof ImageData || pixels instanceof HTMLCanvasElement) {
+        const raw = args[6] === this.RGBA && args[7] === this.UNSIGNED_BYTE && args[8] instanceof Uint8Array && args[8].byteLength > 4;
+        const pixels = raw ? {width:args[4],height:args[5]} : args.at(-1);
+        if (raw || pixels instanceof ImageBitmap || pixels instanceof ImageData || pixels instanceof HTMLCanvasElement) {
+          if (pixels instanceof HTMLCanvasElement) clockOffset += 20;
+          if (raw) {
+            if (args.length === 10) state.runs++; else state.bands++;
+            state.max = Math.max(state.max, args[8].byteLength);
+          }
           if (pixels.width === size && sourceRows < size) {
             sourceRows += pixels.height;
             queued += pixels.width * pixels.height * 4;
@@ -136,7 +145,12 @@ for (const [size,mime] of [[2048,'image/png'],[4096,'image/png'],[4096,'image/jp
       await expect(canvas).not.toHaveAttribute('data-texture-detail', /.+/);
       await expect(retry).toBeHidden();
       await expect(canvas).not.toHaveAttribute('data-texture-detail-failure', /.+/);
-      if (mime === 'image/jpeg') expect(await page.evaluate(() => (window as any).uploads.grouped)).toBeGreaterThan(grouped);
+      if (mime === 'image/jpeg') {
+        const upload = await page.evaluate(() => (window as any).uploads);
+        expect(upload.grouped).toBeGreaterThan(grouped);
+        expect(upload.bands).toBeGreaterThan(0);
+        expect(upload.runs).toBeGreaterThan(0);
+      }
     }
     await expect(canvas).not.toHaveAttribute('data-texture-detail','pending');
     expect(await canvas.screenshot()).not.toEqual(before);

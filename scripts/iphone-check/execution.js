@@ -5,8 +5,10 @@ const schema = 'lociview.safari-check.trace/1';
 const limit = 192, head = 8, maxTime = 86_400_000, maxDoc = 30;
 const events = ['stage_start', 'stage_complete', 'milestone', 'lifecycle', 'internal_error', 'stop', 'external_reopen', 'restore_phase', 'draw_phase', 'restore_image', 'render_note'];
 export const drawing = ['stage', 'return', 'camera', 'check3d'];
-const metrics = ['decode', 'bitmap_crop', 'drawImage', 'texSubImage2D', 'copyTexSubImage2D', 'generateMipmap', 'fence'];
-const metricNames = ['展開', '画像分割', '切り出し', '転送', 'GPUコピー', '縮小', '完了待ち'];
+const metrics = ['decode', 'bitmap_crop', 'drawImage', 'texSubImage2D', 'copyTexSubImage2D', 'generateMipmap', 'fence',
+  'getImageData', 'canvas', 'bitmap', 'bytes', 'runs'];
+const metricNames = ['展開', '画像分割', '切り出し', '転送', 'GPUコピー', '縮小', '完了待ち',
+  '画素読出し', '転送元Canvas', '転送元画像', '転送元画素列', '転送元まとめ読み'];
 const stages = ['', 'clean', 'storage', 'load', 'inspect', 'restore', 'stage', 'photo', 'return', 'save',
   'camera', 'reload', 'reopen', 'check3d', 'readback', 'cleanup'];
 const phase3d = ['view_requested', 'view_already_selected', 'canvas_visible', 'canvas_busy', 'canvas_ready', 'pin_available', 'webgl_context_lost', 'interactive'];
@@ -37,10 +39,14 @@ const inRange = (value, max) => Number.isSafeInteger(value) && value >= 0 && val
 function readStats(stats) {
   if (!stats) return;
   const valid = {};
+  let columns;
   for (const stage of drawing) {
     const phases = stats[stage];
-    if (Array.isArray(phases) && phases.length === 2 && phases.every(row =>
-      Array.isArray(row) && row.length === metrics.length * 2 && row.every(n => inRange(n, maxTime)))) {
+    const length = phases?.[0]?.length;
+    if (Array.isArray(phases) && phases.length === 2 && (length === 14 || length === metrics.length * 2) &&
+      (!columns || columns === length) && phases.every(row =>
+        Array.isArray(row) && row.length === length && row.every(n => inRange(n, maxTime)))) {
+      columns = length;
       valid[stage] = phases;
     }
   }
@@ -153,7 +159,7 @@ export function renderSummary(report, reasons) {
       if (fields.length) times.push(labels[stage] + ' ' + point + (i ? '後' : '前') + '　' + fields.join('、'));
     });
   }
-  if (times.length) times.push('完了分を開始時点で分け、複数回は合計しています。完了待ちにはブラウザの待機時間を含み、各時間は重なる場合があります。');
+  if (times.length) times.push('完了分を開始時点で分け、複数回は合計しています。転送元別の時間は転送の内訳です。完了待ちにはブラウザの待機時間を含み、各時間は重なる場合があります。');
   return { composition, full: [composition, notes, ...times].filter(Boolean).join('\n') };
 }
 export function lastRestorePhase(report, reasons) {
@@ -192,7 +198,7 @@ export function executionLog(report, { asset, reasons, startError }) {
     encoding: { columns: ['document_seq', 'elapsed_ms', 'event_id', 'stage_id', 'value'], events, stages, milestones: marks, lifecycle: life, navigation,
       restorePhases: restorePhases.map(([name]) => name), drawPhases: drawPhases.map(([name]) => name),
       drawingStats: trace?.drawingStats && { phases: ['started_before_interactive', 'started_after_interactive'], cameraBoundary: 'axis_response', completedOnly: true, repeatedSteps: 'sum',
-        columns: metrics.flatMap(name => [name + '_count', name + '_ms']) },
+        columns: metrics.slice(0, Object.values(trace.drawingStats)[0][0].length / 2).flatMap(name => [name + '_count', name + '_ms']) },
       renderNotes: renderNotes.map(([name]) => name) },
   });
 }
