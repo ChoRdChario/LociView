@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { rasterBytes, type RasterResources } from '../viewer/rasterResources';
-import { keepMipTail, previewLevel, uploadBands } from './textureBands';
+import { RasterResourceError, rasterBytes, type RasterResources } from '../viewer/rasterResources';
+import { keepMipTail, previewLevel, TextureTransferError, uploadBands } from './textureBands';
 import { emptyDemand, layoutPages, pageSize, visiblePages } from './texturePages';
 import { registerPages } from '../viewer/virtualMap';
 
@@ -46,15 +46,25 @@ function footprintMaterial() {
 }
 
 export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: RasterResources,
-  redraw: (swapped?: boolean) => void, failed: (error: unknown) => void) {
+  redraw: (swapped?: boolean, statusChanged?: boolean) => void, failed: (error: unknown) => void) {
   const gl = renderer.getContext() as WebGL2RenderingContext;
   const canvas = renderer.domElement;
   const material = footprintMaterial();
   const entries = new Map<THREE.Texture, Resident>();
   const lifetime = new AbortController();
   let revision = 0, previous = '', timer: ReturnType<typeof setTimeout> | undefined;
+  let settledView = '';
   let ready = false, closed = false, finishing = false, pending: Promise<void> | undefined;
   let decoding = false;
+  let limitation: TextureTransferError['reason'] | 'capacity' | undefined;
+
+  function setLimitation(reason: typeof limitation) {
+    if (limitation === reason) return;
+    limitation = reason;
+    if (reason) canvas.dataset.textureDetailFailure = reason;
+    else delete canvas.dataset.textureDetailFailure;
+    redraw(false, true);
+  }
 
   async function install(root: THREE.Object3D, textures: Set<THREE.Texture>, image: Blob,
     bitmap: ImageBitmap, active: () => boolean) {
@@ -102,6 +112,9 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
         demand: emptyDemand({width,height,coarse}), area: 0, retire() {} } : undefined;
       const item: Resident = { image, width, height, texture, level: coarse, coarse, release: gpu.release, pages };
       entries.set(texture, item);
+      // The record list can become usable before the first frame computes
+      // texture demand. Do not report a finished view in that interval.
+      if (coarse) canvas.dataset.textureDetail = 'pending';
       const remove = () => {
         texture.removeEventListener('dispose', remove);
         entries.delete(texture);
@@ -188,6 +201,8 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
             return {levels,plans};
           }
           await new Promise(resolve => setTimeout(resolve, 8));
+          // A cancelled probe must not consume the next camera frame's GL error.
+          if (!current()) return {levels,plans};
         }
         const result = gl.getQueryParameter(q, gl.QUERY_RESULT);
         if (result === true || result === 1) levels.set(item, Math.min(level, levels.get(item)!));
@@ -199,10 +214,16 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
   }
   const identity = new THREE.Matrix3();
 
-  async function refresh(models: THREE.Object3D, camera: THREE.Camera, version: number) {
+  async function refresh(models: THREE.Object3D, camera: THREE.Camera, version: number, view: string) {
     const current = () => !closed && revision === version;
     const {levels, plans} = await demand(models, camera, current);
     if (!current()) return;
+    // Resizing the list can shrink the canvas without moving the camera.
+    // Reuse the current bindings only if the entire new view is covered.
+    // Smaller level numbers represent finer texels. Trimming clears demand.
+    if (settledView === view && plans.size &&
+        [...plans].every(([item, plan]) => plan.every((level, i) => item.pages!.demand[i]! <= level)) &&
+        [...levels].every(([item, level]) => item.level <= level)) return;
     const layouts = new Map<Resident,NonNullable<ReturnType<typeof layoutPages>>>();
     for (const [item,plan] of plans) {
       const pages = item.pages!;
@@ -255,7 +276,7 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
         try {
           const bitmap = await createImageBitmap(item.image, {
             premultiplyAlpha: item.image.type === 'image/jpeg' ? 'default' : 'none', colorSpaceConversion: 'none',
-          });
+          }).catch(() => { throw new TextureTransferError('source'); });
           try {
             if (!valid()) return;
             if (bitmap.width !== item.width || bitmap.height !== item.height) throw Error('保存した画像の寸法が一致しません。');
@@ -290,31 +311,41 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
 
   function frame(models: THREE.Object3D, camera: THREE.Camera, structure: string, navigating: boolean) {
     if (closed) return;
-    if (!entries.size) { delete canvas.dataset.textureDetail; return; }
+    if (!entries.size) { delete canvas.dataset.textureDetail; setLimitation(undefined); return; }
     // During navigation continue painting the last valid textures. The end
     // event invalidates the frame and requests detail for the final view once.
     if (navigating) {
       if (previous) pause(false);
       return;
     }
-    const key = [structure, ...models.children.flatMap(asset => asset.matrixWorld.elements),
-      gl.drawingBufferWidth, gl.drawingBufferHeight, ...camera.projectionMatrix.elements,
-      ...camera.matrixWorldInverse.elements].join('/');
+    const view = [structure, ...models.children.flatMap(asset => asset.matrixWorld.elements),
+      camera.projectionMatrix.elements[5], ...camera.matrixWorldInverse.elements].join('/');
+    const key = [view, gl.drawingBufferWidth, gl.drawingBufferHeight, ...camera.projectionMatrix.elements].join('/');
     if (finishing) { finishing = false; delete canvas.dataset.textureDetail; }
     if (previous !== key) {
       previous = key;
       revision++;
       ready = false;
       canvas.dataset.textureDetail = 'pending';
+      setLimitation(undefined);
       clearTimeout(timer);
       timer = setTimeout(() => { ready = true; redraw(); }, 100);
     }
     if (!ready || pending) return;
     ready = false;
     const version = revision;
-    pending = refresh(models, camera, version).then(() => {
-      if (!closed && version === revision) { finishing = true; redraw(); }
-    }, error => { if (!closed && version === revision) failed(error); }).finally(() => {
+    pending = refresh(models, camera, version, view).then(() => {
+      if (!closed && version === revision) { settledView = view; finishing = true; redraw(); }
+    }, error => {
+      if (closed || version !== revision) return;
+      const reason = error instanceof TextureTransferError ? error.reason :
+        error instanceof RasterResourceError && error.code === 'unavailable' ? 'capacity' : undefined;
+      if (!reason || gl.isContextLost() || gl.getError() !== gl.NO_ERROR) { failed(error); return; }
+      // No candidate is visible before its fence. Keep the previous bindings
+      // and the view key so a status redraw cannot restart the failed job.
+      canvas.dataset.textureDetail = 'limited';
+      setLimitation(reason);
+    }).finally(() => {
       pending = undefined;
       if (!closed && ready) redraw();
     });
@@ -323,6 +354,7 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
   // request. The owner waits for native work to drain before decoding a photo.
   function pause(trim: boolean) {
     if (trim) {
+      settledView = '';
       for (const item of entries.values()) {
         if (!item.pages?.area) continue;
         item.pages.retire();
@@ -338,14 +370,21 @@ export function createTextureDetail(renderer: THREE.WebGLRenderer, resources: Ra
     }
     return pending;
   }
+  function retry() {
+    if (closed || !limitation) return;
+    previous = '';
+    canvas.dataset.textureDetail = 'pending';
+    setLimitation(undefined);
+  }
   function dispose() {
     closed = true;
     clearTimeout(timer);
     lifetime.abort();
     delete canvas.dataset.textureDetail;
+    delete canvas.dataset.textureDetailFailure;
     material.dispose();
     for (const texture of entries.keys()) texture.dispose();
     return pending ?? Promise.resolve();
   }
-  return { install, frame, dispose, pause, get decoding() { return decoding; } };
+  return { install, frame, dispose, pause, retry, get limited() { return !!limitation; }, get decoding() { return decoding; } };
 }

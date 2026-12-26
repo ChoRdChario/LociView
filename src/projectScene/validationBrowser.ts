@@ -25,13 +25,16 @@ export const validationBrowserLimits: FileValidationLimits = { maxFileBytes: 64 
   maxJsonBytes: 4 * 1024 * 1024, maxItems: 100_000, maxValues: 8_000_000, maxPixels: 16_777_216 };
 export interface BrowserWorkspaceComposition { readonly offline?:DesktopOfflinePort;readonly mountEditor:MountedEditorFactory;readonly smoothDisplay?:SmoothPresentation;readonly progressivePresentation?:boolean;readonly filePolicy?:ProjectFilePolicy;readonly residency?:GsResidency;readonly introduction?:string;readonly initialFiles?:readonly File[];sampleFiles?():readonly File[];openLegacy?(file?:File):Promise<void> }
 /** Own only this browser composition; preserve all teardown errors and ordering. */
-export function createValidationBrowserDisposal(owners:{detach():void;workspace():Promise<void>;raster():void|Promise<void>}) {
+export function createValidationBrowserDisposal(owners:{departure?:AbortController;detach():void;workspace():Promise<void>;raster():void|Promise<void>}) {
   let pending:Promise<void>|undefined;
-  return()=>{
+  return(event?:PageTransitionEvent)=>{
     if(pending)return pending;let resolve!:()=>void,reject!:(error:unknown)=>void;
     const work=new Promise<void>((yes,no)=>{resolve=yes;reject=no;});pending=work;
     // pagehide cannot await; explicit callers still receive this rejecting work.
     void work.catch(()=>{});
+    // Workspace disposal can remove the viewport before its own pagehide
+    // listener runs. Retire the outgoing document synchronously, once.
+    if (event?.persisted === false) owners.departure?.abort();
     const errors:unknown[]=[];try{owners.detach();}catch(error){errors.push(error);}
     void(async()=>{for(const action of [()=>owners.workspace(),()=>owners.raster()])try{await action();}catch(error){errors.push(error);}
       if(errors.length)throw new AggregateError(errors,'画面の終了処理を完了できませんでした。保存済みの記録は保持しています。');
@@ -53,13 +56,15 @@ async function failedDisplay(resident:{dispose():void;idle?():Promise<void>},err
   try{await resident.idle?.();}catch(failure){errors.push(failure);}
   if(errors.length)throw new DisplayRetirementError([error,...errors]);throw error;
 }
-export async function createValidationBrowserWorkspace(document: Document, composition:BrowserWorkspaceComposition, run?: string) {
+export interface BrowserStartup {
+  progress(phase: 'engine' | 'storage' | 'home'): void;
+  signal: AbortSignal;
+}
+export async function createValidationBrowserWorkspace(document: Document, composition:BrowserWorkspaceComposition, run?: string, startup?: BrowserStartup) {
   if(composition.smoothDisplay&&import.meta.env.MODE!=='project-scene-desktop'&&import.meta.env.MODE!=='project-scene-offline')throw Error('専用のPC候補ビルドで開いてください。');
   if (!import.meta.env.DEV && import.meta.env.MODE !== 'project-scene-validation' && import.meta.env.MODE !== 'project-scene-desktop' && import.meta.env.MODE !== 'project-scene-offline')
     throw Error('開発サーバーまたは専用の検証ビルドで開いてください。');
   const policy=projectFilePolicy(composition.filePolicy ?? validationBrowserLimits);
-  const raster = policy.nonGs.maxStaticPixels === undefined ? undefined : createRasterResources();
-  const rasterDecoders = raster ? createRasterDecoders(policy.nonGs, raster) : undefined;
   const metrics = new Map<string, { count: number; milliseconds: number }>(); let measures = 0;
   const publish = (stage: string, milliseconds: number) => {
     if (++measures > 2000) return;
@@ -71,8 +76,9 @@ export async function createValidationBrowserWorkspace(document: Document, compo
     const previous = metrics.get(stage) ?? { count: 0, milliseconds: 0 };
     metrics.set(stage, { count: previous.count + 1, milliseconds: previous.milliseconds + milliseconds });
   } : undefined;
+  startup?.progress('engine');
   await measureValidation(timing, 'browser.metadata.initialize', initializeBrowserMetadata);
-  const snapshot=()=>publish('snapshot',0);if(timing)document.addEventListener('lociview-timing-snapshot',snapshot);
+  startup?.signal.throwIfAborted();
   const observed = <T extends object>(target: T, label: (method: string, args: unknown[]) => string): T => !timing ? target : new Proxy(target, {
     get(object, key) {
       const value: unknown = Reflect.get(object, key, object);
@@ -80,11 +86,17 @@ export async function createValidationBrowserWorkspace(document: Document, compo
       return (...args: unknown[]) => measureValidation(timing, label(key, args), () => Reflect.apply(value, object, args));
     },
   });
+  startup?.progress('storage');
   const base = observed(await OpfsFS.open(), (method, args) => {
     const path = typeof args[0] === 'string' ? args[0] : '';
     const family = path.includes('/v2/local-restore/') ? 'restore-controls' : path.includes('/v2/packages/') ? 'packages' : path.includes('/v2/metadata/') ? 'metadata' : 'other';
     return `io.opfs.${family}.${method}`;
   }), locks = navigator.locks ?? null;
+  startup?.signal.throwIfAborted();
+  startup?.progress('home');
+  const raster = policy.nonGs.maxStaticPixels === undefined ? undefined : createRasterResources();
+  const rasterDecoders = raster ? createRasterDecoders(policy.nonGs, raster) : undefined;
+  const snapshot=()=>publish('snapshot',0);if(timing)document.addEventListener('lociview-timing-snapshot',snapshot);
   const openStorage = async (name: string, create: boolean) => {
     const connection = await openBrowserMetadataStorage(name, create);
     return { ...connection, factory: () => observed(connection.factory(), method => `io.idb.${method}`) };
@@ -99,6 +111,9 @@ export async function createValidationBrowserWorkspace(document: Document, compo
     store: new OriginBlobStore(base, { maxBlobBytes: Math.max(policy.nonGs.maxFileBytes,policy.gs.maxFileBytes),
       maxChunkBytes: 16 * 1024 * 1024, maxChunks: 100_000, metadata: validationMetadataLimits }, locks) };
   const storage = (id: string, create: boolean) => openStorage(`${validationArea}-${id}`, create);
+  const departure = composition.smoothDisplay ? new AbortController() : undefined;
+  const viewportFor = (resident: Parameters<typeof sceneViewportFactory>[0]) =>
+    sceneViewportFactory(resident, composition.residency, undefined, composition.smoothDisplay, departure?.signal);
   const workspace = createValidationWorkspace(document, { ...options,offline:composition.offline,smoothDisplay:!!composition.smoothDisplay,progressivePresentation:composition.progressivePresentation,initialFiles:composition.initialFiles,sampleFiles:composition.sampleFiles,openLegacy:composition.openLegacy,mountEditor:composition.mountEditor,introduction:composition.introduction,lastProject: uiState.lastProject,
     reviewTextureJpeg: rasterDecoders?.reviewTextureJpeg,
     storageEstimate: typeof navigator.storage?.estimate === 'function' ? () => navigator.storage.estimate() : undefined, localSettings: uiState.localSettings,
@@ -106,15 +121,19 @@ export async function createValidationBrowserWorkspace(document: Document, compo
     open: (id, initial, mode, workspaceFile, reviewEdit, firstBackup, standaloneWorkspace, reading, importReading) => measureValidation(timing, 'host.open.total', () => openValidationEntry({ ...options, run: id, initial, mode, workspaceFile, reviewEdit, firstBackup, standaloneWorkspace, reading, importReading, openStorage: create => storage(id, create) })),
     renderModelCandidate: async (host, display) => {
       const resident = await prepareReadonlyResidents(display.models, { modelContent: record => host.content.modelContent(record, true), serialTextures: true }, undefined, false, raster, timing);
-      return { factory: sceneViewportFactory(resident,composition.residency,undefined,composition.smoothDisplay), dispose: () => resident.dispose() };
+      return { factory: viewportFor(resident), dispose: () => resident.dispose() };
     },
     renderReview: async view => {
-      const resident = await prepareReadonlyResidents(view.models, view.content,
-        (source, signal) => decodeValidationModel(source, signal, raster, view.isReinspectedGlb(source)), false, raster, timing, view.models);
+      // Keep a single review GLB under the same texture budget as its editor.
+      // The review still owns admission and supplies every original image.
+      const sole = view.models.length === 1 ? view.models[0] : undefined;
+      const serial = raster && sole?.shape === 'render-glb' && !sole.proxy;
+      const resident = await prepareReadonlyResidents(view.models, serial ? { ...view.content, serialTextures: true } : view.content,
+        serial ? undefined : (source, signal) => decodeValidationModel(source, signal, raster, view.isReinspectedGlb(source)), false, raster, timing, view.models);
       try {
         const display = view.display(null, null);
         for (const model of view.models) resident.validate(model, display.savedMaterials?.[model.assetId]);
-        return { factory: sceneViewportFactory(resident,composition.residency,undefined,composition.smoothDisplay), idle:()=>resident.idle(), dispose: () => resident.dispose() };
+        return { factory: viewportFor(resident), idle:()=>resident.idle(), dispose: () => resident.dispose() };
       } catch (error) { return failedDisplay(resident,error); }
     },
     render: async (host, renderOptions) => {
@@ -143,7 +162,7 @@ export async function createValidationBrowserWorkspace(document: Document, compo
         }});void ready.catch(()=>{});
         if(!composition.progressivePresentation)await ready;
         const detach = host.setDisplayPreparation(prepare);
-        return { factory: sceneViewportFactory(resident,composition.residency,undefined,composition.smoothDisplay), ready, idle:async()=>{await resident.idle?.();}, detachPreparation:detach, dispose: () => { detach(); resident.dispose(); } };
+        return { factory: viewportFor(resident), ready, idle:async()=>{await resident.idle?.();}, detachPreparation:detach, dispose: () => { detach(); resident.dispose(); } };
       } catch (error) { return failedDisplay(resident,error); }
     },
     selected: (id, mode) => {
@@ -153,7 +172,7 @@ export async function createValidationBrowserWorkspace(document: Document, compo
       history.replaceState(null, '', url);
     },
   }, run, new URL(location.href).searchParams.get('access') === 'view' ? 'view' : 'edit');
-  const dispose = createValidationBrowserDisposal({detach(){window.removeEventListener('pagehide',dispose);document.removeEventListener('lociview-timing-snapshot',snapshot);},workspace:()=>workspace.dispose(),raster:()=>raster?.dispose()});
+  const dispose = createValidationBrowserDisposal({departure,detach(){window.removeEventListener('pagehide',dispose);document.removeEventListener('lociview-timing-snapshot',snapshot);},workspace:()=>workspace.dispose(),raster:()=>raster?.dispose()});
   window.addEventListener('pagehide', dispose);
   return { root: workspace.root,ready:workspace.ready, hasChanges: workspace.hasChanges, dispose };
 }

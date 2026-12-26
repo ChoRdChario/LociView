@@ -152,7 +152,7 @@ export function createWorkspaceMarkers(document: Document, options: WorkspaceMar
     node.type = 'button';
     node.className = 'lv-project-marker';
     node.dataset.captionId = captionId;
-    node.style.transform = 'translate(-50%, -50%)';
+    node.style.left = node.style.top = '0';
 
     const onClick = (event: MouseEvent) => {
       if (!node.disabled) activateMarker(node, event);
@@ -228,6 +228,8 @@ export function createWorkspaceMarkers(document: Document, options: WorkspaceMar
       if (!options.navigateCamera({ phase: 'move', id: held.id, dx, dy })) finishNavigation();
     };
     const onPointerEnd = (event: PointerEvent) => {
+      // PinCameraSurface owns touch through touchend, including a held tap.
+      if (event.pointerType === 'touch') return;
       options.pressedPointers.delete(event.pointerId);
       options.invalidateGesture();
       if (navigation?.pointer === event.pointerId) finishNavigation();
@@ -316,12 +318,9 @@ export function createWorkspaceMarkers(document: Document, options: WorkspaceMar
       entry.node.hidden = nextHidden;
       entry.hidden = nextHidden;
     }
-    if (entry.x !== x) {
-      entry.node.style.left = `${x}px`;
+    if (entry.x !== x || entry.y !== y) {
+      entry.node.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
       entry.x = x;
-    }
-    if (entry.y !== y) {
-      entry.node.style.top = `${y}px`;
       entry.y = y;
     }
     if (entry.opacity !== nextOpacity) {

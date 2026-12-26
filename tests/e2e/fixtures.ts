@@ -56,7 +56,7 @@ export function sourceMaterialPanelsGlb(change?:(json:any)=>void,vertexAlpha=.8)
 }
 
 /** Embedded owned texture plus UVs; exercises bitmap lifetime on GPU recovery. */
-export function texturedTriangleGlb(image=smallPng()) {
+export function texturedTriangleGlb(image=smallPng(), mimeType:'image/png'|'image/jpeg'='image/png') {
   const bin=new Uint8Array(60+image.length);
   new Float32Array(bin.buffer,0,9).set([-1,0,0,1,0,0,0,2,0]);
   new Float32Array(bin.buffer,36,6).set([0,0,1,0,.5,1]);bin.set(image,60);
@@ -65,7 +65,7 @@ export function texturedTriangleGlb(image=smallPng()) {
     bufferViews:[{buffer:0,byteOffset:0,byteLength:36},{buffer:0,byteOffset:36,byteLength:24},{buffer:0,byteOffset:60,byteLength:image.length}],
     accessors:[{bufferView:0,componentType:5126,count:3,type:'VEC3',min:[-1,0,0],max:[1,2,0]}, {bufferView:1,componentType:5126,count:3,type:'VEC2'}],
     materials:[{name:'Panel paint',pbrMetallicRoughness:{baseColorTexture:{index:0},metallicFactor:0,roughnessFactor:.7}}],
-    textures:[{source:0}],images:[{bufferView:2,mimeType:'image/png'}]},bin));
+    textures:[{source:0}],images:[{bufferView:2,mimeType}]},bin));
 }
 
 /** Existing admitted Native recipe-1 shape, synthesized locally for real browser entry. */
