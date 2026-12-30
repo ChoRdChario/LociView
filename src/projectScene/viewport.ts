@@ -22,9 +22,63 @@ import type {TargetLayout} from '../viewer/targetBudget';
 import {smoothCoverage} from '../viewer/smoothMaterial';
 import { rasterBytes, type RasterLease } from '../viewer/rasterResources';
 
+// Orbit still owns pointer capture, two-finger tracking and motion start/end.
+// Only replace rotation after the second touch commits to a vertical drag.
+function bindTouchZoom(surface: HTMLElement, orbit: OrbitControls) {
+  const listeners = new AbortController(), options = { signal: listeners.signal };
+  let tap: { x: number; y: number; time: number } | undefined;
+  let contact: { id: number; x: number; y: number; time: number; second: boolean } | undefined;
+  let zoom: { x: number; y: number; lastY: number } | undefined;
+  const reset = () => {
+    if (zoom) orbit.enableRotate = true;
+    contact = zoom = undefined;
+  };
+  surface.addEventListener('pointerdown', event => {
+    const previous = tap;
+    reset(); tap = undefined;
+    if (!orbit.enabled || !orbit.enableZoom || !orbit.enableRotate || event.pointerType !== 'touch' || !event.isPrimary) return;
+    const { clientX: x, clientY: y, timeStamp: time } = event;
+    const second = !!previous && time - previous.time <= 320 && Math.hypot(x - previous.x, y - previous.y) <= 32;
+    contact = { id: event.pointerId, x, y, time, second };
+  }, options);
+  surface.addEventListener('pointermove', event => {
+    if (!contact || contact.id !== event.pointerId) return;
+    if (!orbit.enabled) { reset(); return; }
+    if (!zoom) {
+      const dx = event.clientX - contact.x, dy = event.clientY - contact.y;
+      if (Math.hypot(dx, dy) <= 8) {
+        if (contact.second) event.stopPropagation();
+        return;
+      }
+      if (!contact.second || Math.abs(dx) >= Math.abs(dy)) { reset(); return; }
+      const rect = surface.getBoundingClientRect();
+      zoom = { x: contact.x - rect.left - rect.width / 2, y: contact.y - rect.top - rect.height / 2, lastY: contact.y };
+      orbit.enableRotate = false;
+    }
+    // Keep the point on the target plane under the original tap. Scale in
+    // CSS pixels so reversing the drag recovers the previous magnification.
+    const factor = 2 ** ((event.clientY - zoom.lastY) / 160);
+    zoom.lastY = event.clientY;
+    if (factor === 1) return;
+    orbit.dollyIn(1 / factor);
+    orbit.pan(zoom.x * (1 - factor), zoom.y * (1 - factor));
+  }, options);
+  const finish = (event: PointerEvent) => {
+    if (!contact || contact.id !== event.pointerId) return;
+    if (event.type === 'pointerup' && !zoom && event.timeStamp - contact.time <= 300 &&
+        Math.hypot(event.clientX - contact.x, event.clientY - contact.y) <= 8) {
+      tap = { x: contact.x, y: contact.y, time: event.timeStamp };
+    }
+    reset();
+  };
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) surface.addEventListener(type, finish, options);
+  return () => { reset(); listeners.abort(); };
+}
+
 /** Application viewport. Actual saved residents are required; geometry adapters own any non-file preview. */
 export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: GsResidency, geometry?: (model:RenderDisplay['models'][number],appearance:NonNullable<EditableDisplay['materials']>[string]|undefined)=>ResidentSurface,presentation?:SmoothPresentation, departure?: AbortSignal): ViewportFactory => (canvas, changed, proposePin, proposeModel) => {
   let renderer: THREE.WebGLRenderer | null = null, controls: OrbitControls | null = null;
+  let detachTouchZoom: (() => void) | undefined;
   let camera: THREE.PerspectiveCamera | THREE.OrthographicCamera | null = null;
   const scene = new THREE.Scene(), models = new THREE.Group(); scene.add(models); scene.background = new THREE.Color(PROJECT_SCENE_STANDARD_BACKGROUND_HEX);
   const resident = new Map<string, ResidentSurface>();
@@ -196,6 +250,19 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         ? { kind: 'perspective', verticalFov: THREE.MathUtils.degToRad(camera.fov) }
         : { kind: 'orthographic', verticalSpan: (camera.top - camera.bottom) / camera.zoom } };
   }
+  function cameraChanged() {
+    if (applying) return;
+    axis = null;
+    observePose();
+    updateClipping();
+    serial++; pickEpoch++;
+  }
+  function syncFinePan() {
+    // OrbitControls suppresses small world-space changes. At close range a
+    // single such step can move the model several visible pixels.
+    const target = controls?.target;
+    if (target && (target.x !== pose.target[0] || target.y !== pose.target[1] || target.z !== pose.target[2])) cameraChanged();
+  }
   function useCapture(input: DisplayCapture) {
     const c = readProjectCamera(input.camera), b = readSolidBackground(input.background);
     pose = { position: c.position, target: c.target, up: c.up, projection: c.projection.kind === 'perspective'
@@ -315,6 +382,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     pickEpoch++;
     pinPointerActive = false;
     const oldGizmo=gizmo,oldControls=controls,oldRenderer=renderer,oldTarget=rendererTarget;
+    detachTouchZoom?.(); detachTouchZoom = undefined;
     if (dragging) cameraMotion(false, true);
     observePose();cancelAnimationFrame(raf);raf=0;gizmo=null;controls=null;camera=null;renderer=null;rendererTarget=undefined;modelKey='';dragging=false;modelFailures.clear();
     // Retire demand and surfaces before disposing their renderer. A new
@@ -441,7 +509,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       controls.addEventListener('start', () => { dragging = true; serial++; cameraMotion(true); });
       controls.addEventListener('end', () => { dragging = false; observePose(); serial++; cameraMotion(false); });
       controls.addEventListener('change', () => {
-        if (!applying) { try { axis = null; observePose(); updateClipping(); serial++; pickEpoch++; } catch (e) { fail(e); } }
+        try { cameraChanged(); } catch (e) { fail(e); }
       });
       controls.update();
       scene.background = new THREE.Color().setRGB(...background.colorSrgb, THREE.SRGBColorSpace);
@@ -450,6 +518,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       previousGizmo?.dispose(); gizmo?.update(display?.modelEdit ?? display?.pinEdit); syncOrbit();
       // The old OrbitControls.disconnect resets this shared element to auto.
       input.style.touchAction = 'none';
+      detachTouchZoom?.();
+      detachTouchZoom = bindTouchZoom(input, controls);
     } catch (e) {
       if (controls !== previousControls) controls?.dispose();
       if (gizmo !== previousGizmo) gizmo?.dispose(); gizmo = previousGizmo;
@@ -573,6 +643,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       checkMotionFrame();
       if (!active || disposed || !renderer || !camera) return;
       if (rawPixelRatio !== (globalThis.devicePixelRatio || 1)) ensure();
+      if (dragging || navigation) syncFinePan();
       const owner = { display, generation: frameGeneration, renderer, camera, serial };
       const frameChanged = visualDirty || lastDrawSerial !== serial;
       const overlayOnly = !visualDirty && overlaySerial === serial;
@@ -923,7 +994,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if(!Number.isFinite(event.dx)||!Number.isFinite(event.dy))return false;
       if(owner.kind==='pan')controls.pan(event.dx,event.dy);
       else{controls.rotateLeft(2*Math.PI*event.dx/Math.max(1,height));controls.rotateUp(2*Math.PI*event.dy/Math.max(1,height));}
-      controls.update();if(!presentationListeners.size)notify();return true;
+      if(!presentationListeners.size)notify();return true;
     },
     camera(intent) {
       if (!active || !renderer || issue || !display || dragging || navigation || gizmo?.dragging) throw new Error('3D表示を確認してください。');

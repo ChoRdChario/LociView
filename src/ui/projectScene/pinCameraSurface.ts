@@ -9,6 +9,13 @@ export function createPinCameraSurface(
   surface.className = 'lv-pin-camera-surface';
   // Preserve canvas → search → pins in keyboard order.
   surface.append(canvas, shortcut, pins);
+  canvas.setAttribute('aria-description', 'ダブルタップの2回目に指を離さず、下に動かすと拡大、上に動かすと縮小します。');
+  // The camera and pin controls use pointer events. Do not let a hold start
+  // Safari's text selection on a nearby label or suppress the search button.
+  surface.addEventListener('touchstart', event => {
+    if (event.cancelable && (event.target === canvas || pins.contains(event.target as Node))) event.preventDefault();
+  }, { passive: false });
+  surface.addEventListener('selectstart', event => event.preventDefault());
   shortcut.addEventListener('pointerdown', event => event.stopPropagation());
   shortcut.addEventListener('wheel', event => event.stopPropagation());
   const touches = new Set<number>();

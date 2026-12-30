@@ -102,6 +102,13 @@
 .lv-project-stage { position: relative; min-height: 360px; overflow: hidden; background: #e8e6e2; }
 .lv-project-stage canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; -webkit-touch-callout: none; }
 .lv-pin-camera-surface { position: absolute; inset: 0; touch-action: none; }
+/* A hold on the canvas can select the nearest tab label in iOS Safari. */
+:is(.lv-compact-navigation, .lv-pin-camera-surface, .lv-project-camera),
+:is(.lv-compact-navigation, .lv-pin-camera-surface, .lv-project-camera) :is(button, canvas, span, select) {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 .lv-project-markers { position: absolute; inset: 0; pointer-events: none; }
 .lv-project-markers[inert] { opacity: .35; }
 .lv-project-workspace .lv-project-marker { position: absolute; pointer-events: auto; touch-action: none; transform: translate(-50%, -50%); width: 44px; height: 44px; min-height: 44px; padding: 0; max-width: none; overflow: visible; border: 0; box-shadow: none; background: transparent !important; font-size: 0; }

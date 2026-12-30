@@ -117,10 +117,45 @@ for (const touch of [false, true]) test(`autosaved text and photos survive file 
     // The selected marker covers the centre handle. Use real input through
     // that overlap and check that only the provisional position changes.
     const pinTask = page.locator('.lv-pin-task'), marker = page.locator('.lv-project-marker');
+    const camera = () => page.locator('.lv-camera-axes button').evaluateAll(nodes => nodes.map(n => n.getAttribute('style')));
     const client = touch ? await context.newCDPSession(page) : null;
     if (client) {
       await stage.tap();
       await expect(marker).toBeVisible();
+      await expect(page.getByRole('tab', { name: '描画', exact: true })).toHaveCSS('user-select', 'none');
+      await expect(marker).toHaveCSS('user-select', 'none');
+      const start = (await marker.boundingBox())!, orientation = await camera();
+      const point = { x: start.x + start.width / 2 - 64, y: start.y + start.height / 2 };
+      expect(await firstCanvas.evaluate((node, p) => document.elementFromPoint(p.x, p.y) === node, point)).toBe(true);
+      const left = () => marker.evaluate(n => n.getBoundingClientRect().left);
+      const move = (dy: number) => client.send('Input.dispatchTouchEvent', {
+        type: 'touchMove', touchPoints: [{ x: point.x, y: point.y + dy }],
+      });
+      await page.touchscreen.tap(point.x, point.y);
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await move(80);
+      await expect.poll(left).toBeGreaterThan(start.x + 10);
+      await move(-60);
+      await expect.poll(left).toBeLessThan(start.x - 5);
+      await move(0);
+      await expect.poll(async () => Math.abs(await left() - start.x)).toBeLessThan(1);
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      expect(await camera()).toEqual(orientation);
+      await expect(pinTask).toBeHidden();
+      // Check the live projection before releasing the hand, including a
+      // fine correction. A redraw on pointerup alone must not pass.
+      const hand = (await page.getByRole('button', { name: '平行移動', exact: true }).boundingBox())!;
+      const pan = (dx: number) => client.send('Input.dispatchTouchEvent', {
+        type: dx ? 'touchMove' : 'touchStart',
+        touchPoints: [{ x: hand.x + hand.width / 2 + dx, y: hand.y + hand.height / 2 }],
+      });
+      await pan(0);
+      for (const dx of [-12, -13, -1]) {
+        await pan(dx);
+        await expect.poll(async () => Math.abs(await left() - start.x - dx), {message: `pan by ${dx}px before release`}).toBeLessThan(0.4);
+      }
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      expect(await camera()).toEqual(orientation);
       const dot = (await marker.boundingBox())!;
       await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: dot.x + dot.width / 2, y: dot.y + dot.height / 2 }] });
       await page.waitForTimeout(550);
@@ -136,7 +171,6 @@ for (const touch of [false, true]) test(`autosaved text and photos survive file 
     const overlap = (await marker.boundingBox())!;
     const centre = { x: overlap.x + overlap.width / 2, y: overlap.y + overlap.height / 2 };
     expect(await firstCanvas.evaluate((node, p) => document.elementFromPoint(p.x, p.y) === node, centre)).toBe(true);
-    const camera = () => page.locator('.lv-camera-axes button').evaluateAll(nodes => nodes.map(n => n.getAttribute('style')));
     const position = () => pinTask.locator('input').evaluateAll(inputs => inputs.map(n => (n as HTMLInputElement).valueAsNumber));
     const orientation = await camera(), original = await position();
     expect(orientation.length).toBeGreaterThan(0);

@@ -322,13 +322,16 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
         update(next) {
           if (closed) return; state = next; viewportScene = next.sceneId; refreshPreview?.();
           const snapshot = host.authority.read();
-          const anchor = next.photoContext && next.selectedId ? sceneMembers(snapshot, next.sceneId).anchors.get(next.selectedId) : undefined;
+          // Photo handoff eligibility changes when a drag starts. It belongs
+          // to setActive only: replacing the display would end the live pan.
+          const { photoContext, previousRecordToken, recordEdit, ...displayInput } = next;
+          const anchor = photoContext && next.selectedId ? sceneMembers(snapshot, next.sceneId).anchors.get(next.selectedId) : undefined;
           const photo = anchor?.kind === 'value' && anchor.value.kind === 'asset' && next.selectedId &&
-            next.available && (!next.readOnly || next.recordEdit && next.visible === false) &&
+            next.available && (!next.readOnly || recordEdit && next.visible === false) &&
             snapshot.state.token === next.token && host.mode?.current === 'edit'
             ? { token: next.token, sceneId: next.sceneId, captionId: next.selectedId, assetId: anchor.value.assetId,
-              previousToken: next.previousRecordToken,
-              assetFrameId: anchor.value.assetFrameId, returning: next.photoContext === 'return' } : undefined;
+              previousToken: previousRecordToken,
+              assetFrameId: anchor.value.assetFrameId, returning: photoContext === 'return' } : undefined;
           const setActive = (active: boolean) => {
             if (photo) runtime.setActive(active, photo);
             else runtime.setActive(active);
@@ -338,7 +341,7 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
           // A renderer observation can request another UI render. Identical typed
           // input must retain the exact display and must not start a new renderer
           // revision/notification cycle (which would repeatedly replace controls).
-          const input = JSON.stringify(next);
+          const input = JSON.stringify(displayInput);
           if (input === renderedInput) {
             runtime.setPinPointerActive?.(pointerHeld || !!next.windowMoving); setActive(true); return;
           }
