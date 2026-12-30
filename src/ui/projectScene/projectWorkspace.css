@@ -667,15 +667,15 @@
 .lv-project-body[data-records] > aside { border-top: 1px solid var(--lv-rule); }
 .lv-project-shell .lv-project-body[data-records="panel"] { grid-template-rows: minmax(0, 34fr) minmax(0, 66fr); }
 .lv-project-shell .lv-project-body[data-records="panel"]:where(:has(.lv-caption-task[data-mobile-surface="detail"])) {
-  grid-template-rows: minmax(0, 41fr) minmax(0, 59fr);
+  grid-template-rows: minmax(0, 39fr) minmax(0, 61fr);
   & > aside { padding-block: 4px; gap: 0; }
-  & .lv-sidebar-toolbar:not(:has(details[open], form:not([hidden]))) { display: none; }
+  & .lv-sidebar-toolbar > [aria-label="シーン"] { padding-bottom: 4px; }
   & .lv-caption-heading > nav > button:not(.lv-caption-next, .lv-caption-previous) { min-height: 44px; margin-inline: 0; padding-inline: 4px; font-size: 13px; }
   & .lv-caption-heading .lv-media-add { font-size: 13px; padding-inline: 8px; }
   & .lv-caption-content label:has(> input[aria-label="タイトル"]) { display: flex; flex-direction: row; gap: 8px; align-items: center; }
   & .lv-caption-content input[aria-label="タイトル"] { min-width: 0; flex: 1; }
   & .lv-caption-content textarea { min-height: 84px; }
-  & .lv-caption-content > :is(div, section, details) { margin-block: 4px; }
+  & .lv-caption-content > :is(div, section, details, p) { margin-block: 4px; }
 }
 .lv-project-body[data-records="panel"] :is(.lv-project-camera, .lv-camera-positions, .lv-stage-search) { display: none; }
 @media (min-height: 641px) {
