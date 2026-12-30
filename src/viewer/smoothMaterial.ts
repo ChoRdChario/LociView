@@ -26,20 +26,23 @@ diffuseColor.a=clamp(lvSourceAlpha*lvSmoothOpacity*lvChroma,0.0,1.0);
 }
 
 /** Reapply coverage explicitly: Three.clone intentionally omits shader hooks. */
-export function smoothAccumulationMaterial(source:CoverageMaterial):CoverageMaterial{
+export function smoothAccumulationMaterial(source:CoverageMaterial,half=false):CoverageMaterial{
   const plan=smoothCoverage(source);if(!plan)throw Error('透過する面を確認してください。');const result=source.clone();patchSmoothCoverage(result,plan);
   const coverageHook=result.onBeforeCompile,key=result.customProgramCacheKey();
-  result.onBeforeCompile=(shader,renderer)=>{coverageHook(shader,renderer);shader.fragmentShader=mrtShader(shader.fragmentShader,false);};
-  result.customProgramCacheKey=()=>`${key}:mrt-1`;configureAccumulation(result);applyVirtualMap(result);return result;
+  result.onBeforeCompile=(shader,renderer)=>{coverageHook(shader,renderer);shader.fragmentShader=mrtShader(shader.fragmentShader,false,half);};
+  result.customProgramCacheKey=()=>`${key}:mrt-1${half?':half':''}`;configureAccumulation(result);applyVirtualMap(result);return result;
 }
 export function configureAccumulation(material:THREE.Material):void{
   material.transparent=true;material.depthWrite=false;material.depthTest=true;material.toneMapped=false;material.blending=THREE.CustomBlending;
   material.blendSrc=material.blendSrcAlpha=material.blendDst=material.blendDstAlpha=THREE.OneFactor;
   material.blendEquation=material.blendEquationAlpha=THREE.AddEquation;
 }
-export function mrtShader(source:string,premultiplied:boolean):string{
+export function mrtShader(source:string,premultiplied:boolean,half=false):string{
   const main=/void\s+main\s*\(\s*\)/g;if([...source.matchAll(main)].length!==1)throw Error('透過表示のshaderを確認できません。');
   if(premultiplied){if(source.split('out vec4 fragColor;').length!==2)throw Error('GSの透過表示を確認できません。');source=source.replace('out vec4 fragColor;','layout(location=0) out vec4 fragColor;');}
   const output=premultiplied?'fragColor':'gl_FragColor';
-  return 'layout(location=1) out vec4 lvOptical;\n'+source.replace(main,'void lvSurfaceMain()')+'\nvoid main(){lvSurfaceMain();\n'+compositionOutputShader.replaceAll('LV_OUTPUT',output).replaceAll('LV_PREMULTIPLIER',premultiplied?'1.0':'lvA')+'\n}';
+  // The resolve divides RGB by weight. Scale both by the same exact power
+  // of two for half-float storage. Optical depth must stay unscaled.
+  const normalize=half?'\n'+output+' *= 0.03125;':'';
+  return 'layout(location=1) out vec4 lvOptical;\n'+source.replace(main,'void lvSurfaceMain()')+'\nvoid main(){lvSurfaceMain();\n'+compositionOutputShader.replaceAll('LV_OUTPUT',output).replaceAll('LV_PREMULTIPLIER',premultiplied?'1.0':'lvA')+normalize+'\n}';
 }

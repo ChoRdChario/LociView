@@ -142,7 +142,7 @@ export function createCameraGizmo(document: Document, onAxis: (axis: AxisAction)
   compass.addEventListener('pointermove', event => hover(event));
   compass.addEventListener('pointerover', event => hover(event));
   compass.addEventListener('pointerleave', () => hover());
-  return { root, render(state: { camera: unknown; axis: string | null; blocked: boolean;navigationBlocked?:boolean;navigating?:boolean;navigationAvailable?:boolean;selectedPinOffscreen?:boolean }) {
+  return { root, touchTargets: [compass, pan], cancelTouch: blur, render(state: { camera: unknown; axis: string | null; blocked: boolean;navigationBlocked?:boolean;navigating?:boolean;navigationAvailable?:boolean;selectedPinOffscreen?:boolean }) {
     if (disposed) return;
     navigationAvailable=!!navigate&&state.navigationAvailable!==false;
     const nextNav = String(navigationAvailable);

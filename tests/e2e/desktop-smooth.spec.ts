@@ -1,14 +1,38 @@
 import { desktopOrigin, desktopEntry } from './desktopEntry';
 import { chooseHomeFiles, beginMaterialEditing } from './workspaceUi';
 import { lookAlongFront } from './workspaceUi';
-import {test,expect} from '@playwright/test';
+import {test,expect,type Locator,type Page} from '@playwright/test';
 import * as THREE from 'three';
 import {sourceMaterialPanelsGlb,meshSources} from './fixtures';
 import {defaultPose,fittedPose} from '../../src/projectScene/viewportModel';
-import {presentedCanvas} from './presentedCanvas';
+import {presentedCanvas,surfaceScreenshot} from './presentedCanvas';
 import {gsFixture} from '../helpers/gsFixture';
 
-test('01g small mixed Mesh and GS keeps current variants through preview, cancel and camera frames',async({page:p},info)=>{
+// Mask only the unavailable capability. The remaining GPU operations, shader
+// compilation, framebuffer probes, pixels and camera controls are real.
+async function limitBlend(page:Page, mode:'weighted16'|'standard') {
+  await page.addInitScript(mode=>{
+    const original=WebGL2RenderingContext.prototype.getExtension;
+    WebGL2RenderingContext.prototype.getExtension=function(this:WebGL2RenderingContext,name:string) {
+      if(name==='EXT_float_blend'||(mode==='standard'&&name==='EXT_color_buffer_float'))return null;
+      return Reflect.apply(original,this,[name]);
+    } as typeof original;
+  },mode);
+}
+
+async function panelPixel(canvas:Locator,x:number) {
+  const box=(await canvas.boundingBox())!;
+  const pose=fittedPose({min:[-4,-1,0],max:[4,1,0]},defaultPose(),box.width/box.height,'+z');
+  if(pose.projection.kind!=='perspective')throw Error('camera');
+  const camera=new THREE.PerspectiveCamera(pose.projection.verticalFov*180/Math.PI,box.width/box.height,.000001,1e9);
+  camera.position.set(...pose.position);camera.up.set(...pose.up);camera.lookAt(new THREE.Vector3(...pose.target));camera.updateMatrixWorld(true);
+  const n=new THREE.Vector3(x,0,0).project(camera);
+  return (await presentedCanvas(canvas,n.x*box.width/2,-n.y*box.height/2)).sample;
+}
+
+for (const mode of ['weighted32','weighted16'] as const)
+test('01g small mixed Mesh and GS keeps current variants through preview, cancel and camera frames '+mode,async({page:p},info)=>{
+  if(mode==='weighted16')await limitBlend(p,mode);
   const errors:string[]=[];p.on('pageerror',error=>errors.push(error.message));
   await p.route('**/*',route=>{const url=new URL(route.request().url());return url.origin===desktopOrigin||['blob:','data:'].includes(url.protocol)?route.continue():route.abort('blockedbyclient');});
   const gs=Buffer.from(gsFixture(4,[[0,1.2,.5,0,0,0,1,-1,-1,...Array(72).fill(.001),0,...Array(3).fill(Math.log(.25)),1,0,0,0]]));
@@ -22,13 +46,37 @@ test('01g small mixed Mesh and GS keeps current variants through preview, cancel
   const withoutGs=(await presentedCanvas(canvas)).red;expect(withGs).toBeGreaterThan(withoutGs);
   await models.getByRole('button',{name:'表示',exact:true}).click();await ready();await expect.poll(async()=>(await presentedCanvas(canvas)).red).toBe(withGs);
   await p.getByRole('tab',{name:'描画',exact:true}).click();const panel=p.getByRole('region',{name:'材質',exact:true});await panel.getByLabel('モデル',{exact:true}).selectOption({label:'透過.glb'});await panel.getByLabel('マテリアル',{exact:true}).selectOption({label:'材質 3'});
-  const options={style:'.lv-project-markers,.lv-development-pin-layer,.lv-caption-windows,.lv-caption-window-line,.lv-context-help-note{visibility:hidden!important}'};
-  const original=await canvas.screenshot(options);await panel.getByLabel('不透明度（%）',{exact:true}).fill('50');await ready();const preview=await canvas.screenshot(options);expect(Buffer.compare(original,preview)).not.toBe(0);
-  await panel.getByRole('button',{name:'取り消す',exact:true}).click();await panel.getByRole('button',{name:'変更を取り消す',exact:true}).click();await ready();expect(Buffer.compare(original,await canvas.screenshot(options))).toBe(0);
+  const original=await surfaceScreenshot(canvas,true);await panel.getByLabel('不透明度（%）',{exact:true}).fill('50');await ready();const preview=await surfaceScreenshot(canvas,true);expect(Buffer.compare(original,preview)).not.toBe(0);
+  await panel.getByRole('button',{name:'取り消す',exact:true}).click();await panel.getByRole('button',{name:'変更を取り消す',exact:true}).click();await ready();expect(Buffer.compare(original,await surfaceScreenshot(canvas,true))).toBe(0);
   const rect=(await canvas.boundingBox())!;await p.mouse.move(rect.x+rect.width/2,rect.y+rect.height/2);await p.mouse.down();await p.mouse.move(rect.x+rect.width/2+30,rect.y+rect.height/2+10,{steps:8});await p.mouse.up();await ready();
   const allocation=await canvas.evaluate((node:HTMLCanvasElement)=>({width:node.width,height:node.height,view:Number(node.dataset.compositionBytes),document:Number(node.dataset.compositionDocumentBytes)}));
-  expect(allocation.view).toBe(allocation.width*allocation.height*36);expect(allocation.document).toBe(allocation.view);expect(allocation.document).toBeLessThan(64*1024*1024);expect(errors).toEqual([]);
+  await expect(canvas).toHaveAttribute('data-composition-mode',mode);
+  expect(allocation.view).toBe(allocation.width*allocation.height*(mode==='weighted32'?36:24));expect(allocation.document).toBe(allocation.view);expect(allocation.document).toBeLessThan(64*1024*1024);expect(errors).toEqual([]);
   await p.screenshot({path:info.outputPath('mixed-current-variants.png')});await info.attach('mixed-render',{body:JSON.stringify({withGs,withoutGs,allocation,errors}),contentType:'application/json'});
+});
+
+for (const mode of ['weighted16','standard'] as const)
+test('01g Mesh opacity remains visible with limited blending '+mode, async({page:p})=>{
+  await limitBlend(p,mode);
+  const errors:string[]=[];
+  p.on('pageerror',e=>errors.push(e.message));
+  await p.goto(desktopEntry);
+  await chooseHomeFiles(p,{name:'色と透過.glb',mimeType:'model/gltf-binary',buffer:sourceMaterialPanelsGlb(j=>{j.materials[2].alphaMode='BLEND';})});
+  await p.getByRole('textbox',{name:'プロジェクト名',exact:true}).fill('透過');
+  await p.getByRole('button',{name:'プロジェクトを作成',exact:true}).click();
+  const canvas=p.getByLabel('3Dモデルの表示',{exact:true});
+  await expect(canvas).toHaveAttribute('data-composition-mode',mode,{timeout:90000});
+  await lookAlongFront(p);
+  const pixel=async(x:number)=>(await panelPixel(canvas,x)).slice(0,3);
+  const background=[232,230,226];
+  await expect.poll(()=>pixel(2.5)).toEqual(background);
+  expect(await pixel(3.5)).not.toEqual(background);
+  expect(await pixel(-3)).not.toEqual(background);
+  const allocated=await canvas.evaluate((c:HTMLCanvasElement)=>[c.width*c.height,Number(c.dataset.compositionBytes),Number(c.dataset.compositionDocumentBytes)]);
+  expect(allocated[1]).toBe(allocated[0]!*(mode==='weighted16'?24:0));
+  expect(allocated[2]).toBe(allocated[1]);
+  await expect(p.locator('.lv-project-viewport-status')).not.toContainText('非表示');
+  expect(errors).toEqual([]);
 });
 
 test('01g Mesh-only smooth displays with shared-depth budget, resize and local fallback',async({page:p},info)=>{
@@ -43,7 +91,7 @@ test('01g Mesh-only smooth displays with shared-depth budget, resize and local f
     await p.getByRole('textbox',{name:'プロジェクト名',exact:true}).fill('透過表示の統合');await p.getByRole('button',{name:'プロジェクトを作成',exact:true}).click();
     const status=p.locator('.lv-project-viewport-status'),canvas=p.getByLabel('3Dモデルの表示',{exact:true});await expect(p.locator('.lv-drawing-notice')).toContainText('透過表示（近似）',{timeout:180000});await expect(canvas).toHaveAttribute('aria-busy','false');
     await lookAlongFront(p);
-    const sample=async(x:number)=>{const box=(await canvas.boundingBox())!,pose=fittedPose({min:[-4,-1,0],max:[4,1,0]},defaultPose(),box.width/box.height,'+z');if(pose.projection.kind!=='perspective')throw Error('camera');const camera=new THREE.PerspectiveCamera(pose.projection.verticalFov*180/Math.PI,box.width/box.height,.000001,1e9);camera.position.set(...pose.position);camera.up.set(...pose.up);camera.lookAt(new THREE.Vector3(...pose.target));camera.updateMatrixWorld(true);const n=new THREE.Vector3(x,0,0).project(camera);return(await presentedCanvas(canvas,n.x*box.width/2,-n.y*box.height/2)).sample;};
+    const sample=(x:number)=>panelPixel(canvas,x);
     const background=[232,230,226];await expect.poll(async()=> (await sample(2.5)).slice(0,3)).toEqual(background);const blended=await sample(3.5);expect(blended.slice(0,3)).not.toEqual(background);
     const before=await canvas.evaluate((c:HTMLCanvasElement)=>({width:c.width,height:c.height,css:c.getBoundingClientRect().toJSON(),bytes:Number(c.dataset.compositionBytes)}));expect(before.bytes).toBe(before.width*before.height*36);expect(before.bytes).toBeLessThan(64*1024*1024);
     await p.setViewportSize({width:3840,height:2160});await expect(p.locator('.lv-drawing-notice')).toContainText('表示の細かさを自動調整');await expect(canvas).toHaveAttribute('aria-busy','false');

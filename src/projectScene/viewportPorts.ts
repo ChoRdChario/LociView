@@ -31,12 +31,13 @@ export interface ViewportPresentationFrame {
   readonly navigating: boolean;
   readonly pins: readonly { readonly id: string; readonly x: number; readonly y: number; readonly visible: boolean }[];
 }
-export interface PhotoPinTarget {
+export type PhotoPinTarget = {
   /** Only a confirmed local record edit can advance a paused surface. */
   readonly previousToken?: string;
   readonly token: string; readonly sceneId: string; readonly captionId: string;
-  readonly assetId: string; readonly assetFrameId: string; readonly returning: boolean;
-}
+  readonly assetId: string;
+} & ({ readonly assetFrameId: string; readonly reviewKey?: never; readonly returning: boolean } |
+     { readonly reviewKey: string; readonly assetFrameId?: never; readonly returning: false; readonly previousToken?: never });
 export interface ProjectViewport {
   isDragging?(): boolean;
   /** Owned display preparation/retirement only; no storage or readiness authority. */
@@ -46,6 +47,8 @@ export interface ProjectViewport {
   update(display: RenderDisplay): void; setActive(active: boolean, photo?: PhotoPinTarget): void;
   /** Reserve placement input before Orbit receives pointerdown; independent of gizmo activity. */
   setPinPointerActive?(active: boolean): void;
+  cancelTouch?(): void;
+  copyStill?(target: HTMLCanvasElement): boolean;
   read(): ViewportObservation; camera(intent: ViewCameraIntent): void; retry(): void; dispose(): void;
   navigateCamera?(event:CameraNavigationEvent):boolean;
   revealPin?(display: RenderDisplay, captionId: string, destination: { x: number; y: number }): boolean;

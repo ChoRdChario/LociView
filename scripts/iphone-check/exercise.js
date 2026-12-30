@@ -1,4 +1,5 @@
 // Drive the actual controls. No access to a Session, package internals or storage.
+import { compositionModes } from './diagnostics.js?v=__CHECK_VERSION__';
 const app = document.getElementById('app');
 const shown = selector => [...app.querySelectorAll(selector)].filter(el => el.getClientRects().length && el.offsetWidth);
 const button = text => shown('button').find(el => !el.disabled && (el.getAttribute('aria-label') || el.textContent.trim()) === text);
@@ -7,6 +8,10 @@ const active = id => pins().find(pin => pin.dataset.captionId === id && pin.getA
 const stageCanvas = () => shown('canvas[aria-label="3Dモデルの表示"]')[0];
 const interactive = (canvas = stageCanvas()) => canvas?.getAttribute('aria-busy') === 'false';
 const ready = (canvas = stageCanvas()) => interactive(canvas) && canvas.dataset.textureDetail !== 'pending';
+function noteComposition(renderNote, canvas) {
+  const mode = canvas?.dataset.compositionMode;
+  if (compositionModes.has(mode)) renderNote(mode);
+}
 function noteReturn(note, offset) {
   const state = stageCanvas()?.dataset.recordView;
   if (!state) return;
@@ -19,7 +24,7 @@ const saveState = () => app.querySelector('.lv-caption-detail [data-save-state]'
 const caption = () => shown('.lv-mobile-pin-card h3, .lv-caption-window[data-active="true"] .lv-caption-window-title')[0];
 const project = () => new URL(location.href).searchParams.get('run');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const photoButton = () => shown('.lv-caption-window[data-active="true"] .lv-media-thumbnails button, .lv-caption-detail .lv-media-thumbnails button')
+const photoButton = () => shown('.lv-mobile-pin-card .lv-media-thumbnails button, .lv-caption-window[data-active="true"] .lv-media-thumbnails button, .lv-caption-detail .lv-media-thumbnails button')
   .find(el => !el.disabled && el.textContent === '画像を表示' && el.hasAttribute('aria-describedby'));
 const stage = (note) => {
   const view = button('3D');
@@ -64,7 +69,10 @@ function inspectStage(renderNote) {
   if (status.includes('JPEGの画像を表示できません。')) throw Error('jpeg');
   if (status.includes('PNGの画像を表示できません。')) throw Error('png');
   if (status.includes('モデルのテクスチャを表示できません。')) throw Error('texture');
-  if (!retry) return;
+  const canvas = stageCanvas();
+  const limited = canvas?.dataset.textureDetail === 'limited';
+  if (limited) renderNote('limited_' + canvas.dataset.textureDetailFailure);
+  if (!retry) return limited ? 'limited' : undefined;
   const detail = tools.querySelector('.lv-failure-details:not([hidden]) pre')?.textContent ?? '';
   if (status.includes('描画環境の復旧') || status.includes('描画環境が復旧')) throw Error('contextLost');
   if (detail.includes('Error creating WebGL')) throw Error('webgl');
@@ -76,7 +84,7 @@ function inspectStage(renderNote) {
     renderNote('stopped');
     throw Error('renderStopped');
   }
-  if (!status.includes('透過の面は非表示です。')) return 'partial';
+  if (!status.includes('透過の面は非表示です。')) return limited ? 'limited' : 'partial';
   renderNote('smooth');
   const signal = smoothSignals.find(([message]) => status.startsWith(message));
   if (signal) renderNote(signal[1]);
@@ -109,6 +117,7 @@ async function waitForPins(id, note, renderNote, mode = 'first') {
       note?.(7);
       if (mode === 'return') noteReturn(note, 8);
       if (mode === 'camera' || ready(canvas)) {
+        if (mode !== 'camera') noteComposition(renderNote, canvas);
         if (warning) renderNote('partial', warning);
         note?.(4); note?.(5);
         return true;
@@ -181,12 +190,6 @@ async function choosePin(id, sample) {
     await until(() => active(candidate) && caption());
     if (sample && caption().textContent.trim() !== 'パネルの傷') throw Error('record');
     if (id || photoButton()) return candidate;
-    if (shown('.lv-mobile-pin-media').length) {
-      await openDetails(candidate);
-      if (photoButton()) return candidate;
-      stage();
-      await until(ready, 120000);
-    }
   }
   throw Error(id ? 'record' : 'noPhoto');
 }
@@ -242,6 +245,24 @@ async function edit(id, expected, note) {
   note(3);
 }
 
+// The record list works before the compact 3D view is started. Locate the
+// original record by identity even when the list has virtualized its rows.
+async function verifyRecord(resume, expected, note) {
+  const search = await until(() => shown('.lv-caption-search input[type="search"]').find(el => !el.disabled));
+  search.value = expected;
+  search.dispatchEvent(new Event('input', { bubbles: true }));
+  const row = await until(() => shown('.lv-caption-select').find(el => el.dataset.recordId === resume.pin && !el.disabled));
+  row.click();
+  const text = await until(body);
+  if (!row.isConnected || row.dataset.recordId !== resume.pin ||
+      row.getAttribute('aria-current') !== 'true' || project() !== resume.run) throw Error('record');
+  note(0);
+  const saved = app.querySelector('.lv-caption-detail [data-caption-field="body"] p');
+  note(1);
+  if (saved?.textContent !== expected || text.value !== expected || saveState() !== 'saved') throw Error('record');
+  note(2);
+}
+
 async function turnCamera(note, renderNote) {
   const axis = await until(() => shown('.lv-project-camera button[data-axis]')
     .find(el => !el.disabled && el.dataset.sign === '1' && el.getAttribute('aria-pressed') === 'false'));
@@ -254,7 +275,9 @@ async function turnCamera(note, renderNote) {
     const warning = inspectStage(renderNote);
     if (!interactive() || axis.getAttribute('aria-pressed') !== 'true' || geometry() === before) return false;
     note(5);
-    if (!ready()) return false;
+    const canvas = stageCanvas();
+    if (!ready(canvas)) return false;
+    noteComposition(renderNote, canvas);
     if (warning) renderNote('partial', warning);
     return true;
   });
@@ -298,21 +321,20 @@ export async function exercise({ step, file, resume, entry, report, mark, verify
     if (!/^[0-9a-f]{32}$/.test(project()) || resume && project() !== resume.run) throw Error('record');
     mark(resume ? 1 : file ? 5 : 2);
   }, openDeadline);
+  if (resume) await step('readback', () => verifyRecord(resume, expected, mark));
   await step(resume ? 'check3d' : 'stage', async renderNote => {
     stage(mark);
+    // The wide view may already have markers when its scene was just
+    // installed. Allow the viewport to present the selected record first.
+    if (resume) await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     await waitForPins(resume?.pin, mark, renderNote, resume ? 'reopen' : 'first');
-  });
-  if (resume) {
-    await step('readback', async () => {
+    if (resume) {
       const id = await choosePin(resume.pin, report.sample);
-      mark(0);
       const text = await openDetails(id);
-      mark(1);
       if (text.value !== expected || saveState() !== 'saved') throw Error('record');
-      mark(2);
-    });
-    return;
-  }
+    }
+  });
+  if (resume) return;
   const run = project();
   let pin;
   for (let i = 0; i < report.rounds; i++) {

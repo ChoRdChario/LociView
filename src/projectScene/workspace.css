@@ -257,6 +257,21 @@
 .lv-mobile-pin-reading > p { box-sizing: border-box; width: 100%; height: 100%; margin: 0; padding: 6px 18px 6px 8px; overflow: auto;
   overscroll-behavior: contain; touch-action: pan-y; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; scrollbar-width: none; }
 .lv-mobile-pin-reading > p::-webkit-scrollbar { display: none; }
+.lv-mobile-pin-reading:has(> .lv-pin-photos:not([hidden])) > p { width: calc(100% - 80px); }
+.lv-mobile-pin-reading:has(> .lv-pin-photos:not([hidden])) .lv-mobile-pin-scrollbar { right: 86px; }
+.lv-mobile-pin-reading > .lv-pin-photos { position: absolute; inset: 4px 4px 4px auto; width: 76px; margin: 0; overflow: auto; overscroll-behavior: contain; }
+.lv-mobile-pin-reading .lv-media-grid figure { padding: 0; margin: 0; border: 0; }
+.lv-mobile-pin-reading .lv-media-grid .lv-media-thumbnail-action { min-height: 48px; margin: 0; padding: 2px; font-size: 12px; }
+.lv-mobile-pin-reading .lv-media-grid .lv-media-thumbnail-action:has(img) { font-size: 0; gap: 0; }
+.lv-mobile-pin-reading .lv-media-grid img { height: 64px; }
+.lv-mobile-pin-reading .lv-media-grid figcaption { display: none; }
+.lv-mobile-pin-reading .lv-media-image .lv-operation-status:empty { display: none; }
+.lv-mobile-pin-card[data-short="true"] h3 { margin-right: 86px; }
+.lv-mobile-pin-card[data-short="true"] .lv-mobile-pin-media { display: none; }
+.lv-mobile-pin-card[data-short="true"] .lv-mobile-pin-actions { grid-row: 1; grid-column: 1; justify-self: end; margin-right: 44px; border: 0; z-index: 1; }
+.lv-mobile-pin-card[data-short="true"] > header { grid-column: 1; }
+.lv-mobile-pin-card[data-short="true"] .lv-mobile-pin-actions > button { white-space: nowrap; }
+.lv-mobile-pin-card[data-short="true"] .lv-media-grid img { height: 44px; }
 .lv-mobile-pin-scrollbar { position: absolute; top: 5px; right: 6px; bottom: 5px; width: 5px; border-radius: 3px;
   background: var(--lv-rule); pointer-events: none; }
 .lv-mobile-pin-scrollbar > span { position: absolute; top: 0; left: 0; width: 100%; border-radius: inherit; background: var(--lv-ink); }
@@ -394,6 +409,13 @@
 .lv-validation-home .lv-update-destination > button:first-of-type { background: var(--lv-action); color: var(--lv-field); }
 .lv-validation-host button:active:not(:disabled) { box-shadow: inset 0 1px 3px var(--lv-line); }
 .lv-validation-home button:disabled { border-style: dashed; }
+.lv-validation-home [data-continuation="true"] > .lv-recent-project:not(:has(.lv-restore-next)) { display: none; }
+.lv-validation-home .lv-recent-actions button.lv-restore-next {
+  min-height: 44px;
+  color: var(--lv-field);
+  background: var(--lv-action, #504b3e);
+  font-weight: 600;
+}
 
 /* The same saved-file confirmation also starts a new browser's first session. */
 .lv-recovery-refusal { box-sizing: border-box; max-width: 640px; margin: 16px auto; padding: 16px 20px; background: var(--lv-panel); color: var(--lv-ink); border: 1px solid var(--lv-rule); border-radius: 6px; overflow-wrap: anywhere; }

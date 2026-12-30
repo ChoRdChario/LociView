@@ -1,6 +1,6 @@
 import { displayBlobRef } from '../domain/portableMedia';
 import { createProjectWorkspace } from '../ui/projectScene/projectWorkspace';
-import { localModelEditIssue, type WorkspaceReadingSelection, type WorkspaceSurface, type WorkspaceViewport, type WorkspaceViewportState } from '../ui/projectScene/projectWorkspacePorts';
+import { localModelEditIssue, type WorkspaceReadingSelection, type ProjectWorkspacePorts, type WorkspaceSurface, type WorkspaceViewport, type WorkspaceViewportState } from '../ui/projectScene/projectWorkspacePorts';
 import { projectDisplay, pointInProject, type EditableDisplay } from './viewportModel';
 import type { ViewportFactory,ProjectViewport } from './viewportPorts';
 import type { createValidationModeHost } from './validationModeHost';
@@ -20,7 +20,7 @@ type Host = ReturnType<typeof createValidationModeHost>;
 type Tools = ReturnType<typeof createValidationReceiveControls>;
 /** Validation-only adapter. No synthetic Session or string-map writes enter product UI. */
 export function createProductWorkspace(document: Document, host: Host, factory: ViewportFactory, tools?: Tools, renderCandidate?: ModelCandidateRenderer,
-  navigation?: { captionAutosave?:boolean;utilitiesRoot?:HTMLElement;fileActionsRoot?:HTMLElement;compactFiles?:boolean;smoothDisplay?:boolean;presentation?():{busy:boolean;reason:string}|null;projectNavigationBlocked?():boolean;openProject(): void; resumedLastProject(): boolean; changed(): void; storageEstimate?(): Promise<Readonly<{ usage?: number; quota?: number }>>;localSettings?:{read():string;save(displayName:string):boolean}; initialReading?: WorkspaceReadingSelection; initialSceneId?: string }) {
+  navigation?: { captionAutosave?:boolean;utilitiesRoot?:HTMLElement;fileActionsRoot?:HTMLElement;compactFiles?:boolean;smoothDisplay?:boolean;presentation?():{busy:boolean;reason:string}|null;projectNavigationBlocked?():boolean;openProject(): void; resumedLastProject(): boolean; changed(): void; storageEstimate?(): Promise<Readonly<{ usage?: number; quota?: number }>>;localSettings?:{read():string;save(displayName:string):boolean}; entrySelection?: ProjectWorkspacePorts['entrySelection']; initialReading?: WorkspaceReadingSelection; initialSceneId?: string }) {
   const root = document.createElement('section'), mode = document.createElement('button'), status = document.createElement('p');
   root.className = 'lv-project-shell';
   const utilitiesParent=navigation?.utilitiesRoot?.parentElement;
@@ -196,6 +196,7 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
     captionAutosave: navigation?.captionAutosave,
     ...sources,
     openProject: navigation?.openProject, projectNavigationBlocked: navigation?.projectNavigationBlocked, resumedLastProject: navigation?.resumedLastProject, storageEstimate: navigation?.storageEstimate,
+    entrySelection: navigation?.entrySelection,
     initialReading: navigation?.initialReading,
     initialSceneId: navigation?.initialSceneId,
     localSettings: navigation?.localSettings,
@@ -322,13 +323,16 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
         update(next) {
           if (closed) return; state = next; viewportScene = next.sceneId; refreshPreview?.();
           const snapshot = host.authority.read();
-          const anchor = next.photoContext && next.selectedId ? sceneMembers(snapshot, next.sceneId).anchors.get(next.selectedId) : undefined;
+          // Photo handoff eligibility changes when a drag starts. It belongs
+          // to setActive only: replacing the display would end the live pan.
+          const { photoContext, previousRecordToken, recordEdit, ...displayInput } = next;
+          const anchor = photoContext && next.selectedId ? sceneMembers(snapshot, next.sceneId).anchors.get(next.selectedId) : undefined;
           const photo = anchor?.kind === 'value' && anchor.value.kind === 'asset' && next.selectedId &&
-            next.available && (!next.readOnly || next.recordEdit && next.visible === false) &&
+            next.available && (!next.readOnly || recordEdit && next.visible === false) &&
             snapshot.state.token === next.token && host.mode?.current === 'edit'
             ? { token: next.token, sceneId: next.sceneId, captionId: next.selectedId, assetId: anchor.value.assetId,
-              previousToken: next.previousRecordToken,
-              assetFrameId: anchor.value.assetFrameId, returning: next.photoContext === 'return' } : undefined;
+              previousToken: previousRecordToken,
+              assetFrameId: anchor.value.assetFrameId, returning: photoContext === 'return' } : undefined;
           const setActive = (active: boolean) => {
             if (photo) runtime.setActive(active, photo);
             else runtime.setActive(active);
@@ -338,7 +342,7 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
           // A renderer observation can request another UI render. Identical typed
           // input must retain the exact display and must not start a new renderer
           // revision/notification cycle (which would repeatedly replace controls).
-          const input = JSON.stringify(next);
+          const input = JSON.stringify(displayInput);
           if (input === renderedInput) {
             runtime.setPinPointerActive?.(pointerHeld || !!next.windowMoving); setActive(true); return;
           }
@@ -394,6 +398,8 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
           return !closed && !!rendered && rendered.token === read().token && runtime.revealPin?.(rendered, captionId, destination) === true;
         },
         reservePointer(active) { pointerHeld = active; if (!closed) runtime.setPinPointerActive?.(active || !!state?.windowMoving); },
+        cancelTouch() { if (!closed) runtime.cancelTouch?.(); },
+        copyStill(target) { return !closed && !!runtime.copyStill?.(target); },
         pick(x, y, assetId, directCreation = false) {
           if (closed || !state || state.readOnly || host.authority.readOnly || !state.choosing && !directCreation) return null;
           const before = observation();

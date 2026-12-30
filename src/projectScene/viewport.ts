@@ -22,9 +22,63 @@ import type {TargetLayout} from '../viewer/targetBudget';
 import {smoothCoverage} from '../viewer/smoothMaterial';
 import { rasterBytes, type RasterLease } from '../viewer/rasterResources';
 
+// Orbit still owns pointer capture, two-finger tracking and motion start/end.
+// Only replace rotation after the second touch commits to a vertical drag.
+function bindTouchZoom(surface: HTMLElement, orbit: OrbitControls) {
+  const listeners = new AbortController(), options = { signal: listeners.signal };
+  let tap: { x: number; y: number; time: number } | undefined;
+  let contact: { id: number; x: number; y: number; time: number; second: boolean } | undefined;
+  let zoom: { x: number; y: number; lastY: number } | undefined;
+  const reset = () => {
+    if (zoom) orbit.enableRotate = true;
+    contact = zoom = undefined;
+  };
+  surface.addEventListener('pointerdown', event => {
+    const previous = tap;
+    reset(); tap = undefined;
+    if (!orbit.enabled || !orbit.enableZoom || !orbit.enableRotate || event.pointerType !== 'touch' || !event.isPrimary) return;
+    const { clientX: x, clientY: y, timeStamp: time } = event;
+    const second = !!previous && time - previous.time <= 320 && Math.hypot(x - previous.x, y - previous.y) <= 32;
+    contact = { id: event.pointerId, x, y, time, second };
+  }, options);
+  surface.addEventListener('pointermove', event => {
+    if (!contact || contact.id !== event.pointerId) return;
+    if (!orbit.enabled) { reset(); return; }
+    if (!zoom) {
+      const dx = event.clientX - contact.x, dy = event.clientY - contact.y;
+      if (Math.hypot(dx, dy) <= 8) {
+        if (contact.second) event.stopPropagation();
+        return;
+      }
+      if (!contact.second || Math.abs(dx) >= Math.abs(dy)) { reset(); return; }
+      const rect = surface.getBoundingClientRect();
+      zoom = { x: contact.x - rect.left - rect.width / 2, y: contact.y - rect.top - rect.height / 2, lastY: contact.y };
+      orbit.enableRotate = false;
+    }
+    // Keep the point on the target plane under the original tap. Scale in
+    // CSS pixels so reversing the drag recovers the previous magnification.
+    const factor = 2 ** ((event.clientY - zoom.lastY) / 160);
+    zoom.lastY = event.clientY;
+    if (factor === 1) return;
+    orbit.dollyIn(1 / factor);
+    orbit.pan(zoom.x * (1 - factor), zoom.y * (1 - factor));
+  }, options);
+  const finish = (event: PointerEvent) => {
+    if (!contact || contact.id !== event.pointerId) return;
+    if (event.type === 'pointerup' && !zoom && event.timeStamp - contact.time <= 300 &&
+        Math.hypot(event.clientX - contact.x, event.clientY - contact.y) <= 8) {
+      tap = { x: contact.x, y: contact.y, time: event.timeStamp };
+    }
+    reset();
+  };
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) surface.addEventListener(type, finish, options);
+  return () => { reset(); listeners.abort(); };
+}
+
 /** Application viewport. Actual saved residents are required; geometry adapters own any non-file preview. */
-export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: GsResidency, geometry?: (model:RenderDisplay['models'][number],appearance:NonNullable<EditableDisplay['materials']>[string]|undefined)=>ResidentSurface,presentation?:SmoothPresentation): ViewportFactory => (canvas, changed, proposePin, proposeModel) => {
+export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: GsResidency, geometry?: (model:RenderDisplay['models'][number],appearance:NonNullable<EditableDisplay['materials']>[string]|undefined)=>ResidentSurface,presentation?:SmoothPresentation, departure?: AbortSignal): ViewportFactory => (canvas, changed, proposePin, proposeModel) => {
   let renderer: THREE.WebGLRenderer | null = null, controls: OrbitControls | null = null;
+  let detachTouchZoom: (() => void) | undefined;
   let camera: THREE.PerspectiveCamera | THREE.OrthographicCamera | null = null;
   const scene = new THREE.Scene(), models = new THREE.Group(); scene.add(models); scene.background = new THREE.Color(PROJECT_SCENE_STANDARD_BACKGROUND_HEX);
   const resident = new Map<string, ResidentSurface>();
@@ -53,11 +107,12 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   let photoRequest: AbortController | undefined;
   const forgetPhoto = () => { photoWitness = undefined; photoRequest?.abort(); photoRequest = undefined; };
   const samePin = (a: PhotoPinTarget, b?: PhotoPinTarget) => a.token === b?.token && a.sceneId === b.sceneId &&
-    a.captionId === b.captionId && a.assetId === b.assetId && a.assetFrameId === b.assetFrameId;
+    a.captionId === b.captionId && a.assetId === b.assetId && a.assetFrameId === b.assetFrameId && a.reviewKey === b.reviewKey;
   function photoModel(view: RenderDisplay | null, target: PhotoPinTarget) {
-    if (!view || view.readOnly || view.materialPreview || view.preview || view.pinEdit || view.modelEdit || view.token !== target.token || view.sceneId !== target.sceneId ||
+    if (!view || view.materialPreview || view.preview || view.pinEdit || view.modelEdit || view.token !== target.token || view.sceneId !== target.sceneId ||
       view.models.length !== 1 || view.hiddenAssetIds?.includes(target.assetId) || !view.pins.some(p => p.id === target.captionId && p.status === 'normal')) return;
     const model = view.models[0];
+    if (view.readOnly && model?.shape === 'render-glb' && !model.proxy && model.assetId === target.assetId && model.key === target.reviewKey) return model;
     if (model?.shape === 'saved-glb' && !model.proxy && model.binding.assetId === target.assetId && model.assetFrame.id === target.assetFrameId) return model;
   }
   const requestModels = (next: RenderDisplay | null, photo?: { representationId: string; signal: AbortSignal }) => {
@@ -107,7 +162,11 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   function cameraMotion(moving: boolean, silent = false) {
     clearTimeout(poseTimer);
     if (disposed) return;
-    if (!moving) poseTimer = setTimeout(rememberPose, 3000);
+    if (moving) detail?.pause(false);
+    else {
+      checkMotionFrame();
+      poseTimer = setTimeout(rememberPose, 3000);
+    }
     const motion = moving ? 'moving' : 'stopped';
     if (silent) changed(motion);
     else notify(motion);
@@ -191,6 +250,19 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         ? { kind: 'perspective', verticalFov: THREE.MathUtils.degToRad(camera.fov) }
         : { kind: 'orthographic', verticalSpan: (camera.top - camera.bottom) / camera.zoom } };
   }
+  function cameraChanged() {
+    if (applying) return;
+    axis = null;
+    observePose();
+    updateClipping();
+    serial++; pickEpoch++;
+  }
+  function syncFinePan() {
+    // OrbitControls suppresses small world-space changes. At close range a
+    // single such step can move the model several visible pixels.
+    const target = controls?.target;
+    if (target && (target.x !== pose.target[0] || target.y !== pose.target[1] || target.z !== pose.target[2])) cameraChanged();
+  }
   function useCapture(input: DisplayCapture) {
     const c = readProjectCamera(input.camera), b = readSolidBackground(input.background);
     pose = { position: c.position, target: c.target, up: c.up, projection: c.projection.kind === 'perspective'
@@ -208,7 +280,26 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     }
     poses.set(display.sceneId, pose); backgrounds.set(display.sceneId, background); entryPending = false; axis = null;
   }
-  function clearSmooth(){if(!presentation)return;smoothGeneration++;smoothAbort?.abort();smoothAbort=null;composite?.dispose();composite=null;smoothPending=false;smoothLayout=null;smoothIssue=null;smoothPresented=false;waitingBudget=false;delete canvas.dataset.compositionBytes;delete canvas.dataset.renderScale;}
+  function forgetComposition() {
+    delete canvas.dataset.compositionMode;
+    delete canvas.dataset.compositionBytes;
+    delete canvas.dataset.renderScale;
+  }
+  function clearSmooth() {
+    if (!presentation) return;
+    smoothGeneration++;
+    smoothAbort?.abort();
+    smoothAbort = null;
+    const previous = composite;
+    composite = null;
+    smoothPending = false;
+    smoothLayout = null;
+    smoothIssue = null;
+    smoothPresented = false;
+    waitingBudget = false;
+    forgetComposition();
+    previous?.dispose();
+  }
   const retiring = new Set<Promise<void>>(); let cleanupFailure: unknown;
   function trackRetirement(work: Promise<void>) {
     const owned = work.catch(error => { cleanupFailure ??= error; }).finally(() => retiring.delete(owned)); retiring.add(owned);
@@ -291,6 +382,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     pickEpoch++;
     pinPointerActive = false;
     const oldGizmo=gizmo,oldControls=controls,oldRenderer=renderer,oldTarget=rendererTarget;
+    detachTouchZoom?.(); detachTouchZoom = undefined;
     if (dragging) cameraMotion(false, true);
     observePose();cancelAnimationFrame(raf);raf=0;gizmo=null;controls=null;camera=null;renderer=null;rendererTarget=undefined;modelKey='';dragging=false;modelFailures.clear();
     // Retire demand and surfaces before disposing their renderer. A new
@@ -417,7 +509,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       controls.addEventListener('start', () => { dragging = true; serial++; cameraMotion(true); });
       controls.addEventListener('end', () => { dragging = false; observePose(); serial++; cameraMotion(false); });
       controls.addEventListener('change', () => {
-        if (!applying) { try { axis = null; observePose(); updateClipping(); serial++; pickEpoch++; } catch (e) { fail(e); } }
+        try { cameraChanged(); } catch (e) { fail(e); }
       });
       controls.update();
       scene.background = new THREE.Color().setRGB(...background.colorSrgb, THREE.SRGBColorSpace);
@@ -426,6 +518,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       previousGizmo?.dispose(); gizmo?.update(display?.modelEdit ?? display?.pinEdit); syncOrbit();
       // The old OrbitControls.disconnect resets this shared element to auto.
       input.style.touchAction = 'none';
+      detachTouchZoom?.();
+      detachTouchZoom = bindTouchZoom(input, controls);
     } catch (e) {
       if (controls !== previousControls) controls?.dispose();
       if (gizmo !== previousGizmo) gizmo?.dispose(); gizmo = previousGizmo;
@@ -464,7 +558,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   }
   function syncSmoothLayout(meshes:readonly SmoothMesh[]){
     if(!renderer||!presentation)return;
-    if(!meshes.length||smoothIssue){const hadLayout=!!smoothLayout;smoothPresented=false;if(!meshes.length)clearSmooth();else{composite?.dispose();composite=null;smoothLayout=null;delete canvas.dataset.compositionBytes;delete canvas.dataset.renderScale;}
+    if(!meshes.length||smoothIssue){const hadLayout=!!smoothLayout;smoothPresented=false;if(!meshes.length)clearSmooth();else{composite?.dispose();composite=null;smoothLayout=null;forgetComposition();}
       if(hadLayout){const ratio=Math.min(rawPixelRatio||1,2);sizeDrawingBuffer(Math.max(1,Math.floor(width*ratio+.5)),Math.max(1,Math.floor(height*ratio+.5)));configurePoints();pickEpoch++;}return;}
     if(smoothLayout&&smoothLayout.cssWidth===width&&smoothLayout.cssHeight===height&&smoothLayout.devicePixelRatio===rawPixelRatio)return;
     try{const gl=renderer.getContext(),available=presentation.budget.available+(composite?.leaseBytes??0)+(gsRender?.targetBytes??0);
@@ -473,20 +567,45 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       smoothLayout=next;sizeDrawingBuffer(next.width,next.height);configurePoints();coverageProbe?.dispose();coverageProbe=null;pickEpoch++;serial++;
     }catch(error){smoothIssue=errorText(error);waitingBudget=true;refusedAvailable=presentation.budget.available;serial++;notify();}
   }
+  function rejectComposite(error: unknown, fallback?: () => void) {
+    smoothIssue = errorText(error);
+    const failed = composite;
+    composite = null;
+    failed?.dispose();
+    forgetComposition();
+    smoothPresented = false;
+    fallback?.();
+    serial++;
+    notify();
+  }
+  function checkMotionFrame() {
+    try { composite?.checkMotion?.(); }
+    catch (error) { rejectComposite(error); }
+  }
   function drawSmooth(meshes:readonly SmoothMesh[],before:()=>void,frame?:GsFrame){
     if(!renderer||!camera||!presentation)return;
     const fallback=()=>hideSmooth(meshes,()=>{if(frame)frame.renderBase();else{before();renderer!.render(scene,camera!);}});
     if(!smoothLayout||smoothIssue){smoothPresented=false;fallback();return;}
     if(!composite&&!smoothPending){smoothPending=true;smoothAbort=new AbortController();const generation=smoothGeneration,current=renderer,layout=smoothLayout;
       void presentation.create(current,presentation.budget,layout,frame,smoothAbort.signal).then(created=>{
-        if(disposed||renderer!==current||generation!==smoothGeneration){created.dispose();return;}composite=created;smoothPending=false;smoothAbort=null;serial++;notify();
+        if(disposed||renderer!==current||generation!==smoothGeneration){created.dispose();return;}composite=created;smoothLayout=created.layout;smoothPending=false;smoothAbort=null;serial++;notify();
       },error=>{if(generation!==smoothGeneration||disposed)return;smoothIssue=errorText(error);waitingBudget=smoothIssue.includes('空き容量');refusedAvailable=presentation.budget.available;smoothPending=false;serial++;notify();});
     }
     if(!composite){fallback();return;}
     const helper=gizmo?.helper,wasVisible=helper?.visible;
-    try{if(helper)helper.visible=false;before();composite.render(scene,camera,meshes,frame);smoothPresented=true;
-      canvas.dataset.compositionBytes=String(composite.layout.bytes);canvas.dataset.renderScale=String(smoothLayout.renderScale);
-    }catch(error){smoothIssue=errorText(error);const failed=composite;composite=null;failed.dispose();delete canvas.dataset.compositionBytes;delete canvas.dataset.renderScale;smoothPresented=false;fallback();serial++;notify();}
+    try{
+      if(helper)helper.visible=false;
+      before();
+      // A second model may still be uploading on the same GL context.
+      const moving = smoothPresented && display?.models.length === 1 &&
+        (dragging || !!navigation) && !textureSwap && !wasVisible;
+      composite.render(scene,camera,meshes,frame,moving);
+      if (!smoothPresented) {
+        canvas.dataset.compositionMode=composite.mode;
+        canvas.dataset.compositionBytes=String(composite.layout.bytes);canvas.dataset.renderScale=String(smoothLayout.renderScale);
+      }
+      smoothPresented=true;
+    }catch(error){rejectComposite(error, fallback);}
     finally{if(helper)helper.visible=wasVisible!;}
     if(smoothPresented&&helper&&wasVisible){const parent=helper.parent,auto=renderer.autoClear;try{overlayScene.add(helper);renderer.autoClear=false;renderer.clearDepth();renderer.render(overlayScene,camera);}finally{helper.removeFromParent();parent?.add(helper);renderer.autoClear=auto;}}
   }
@@ -510,7 +629,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     else if(presentation&&smooth.length)drawSmooth(smooth,before);else{before();renderer.render(scene,camera);}
     textureSwap = false;
     detail?.frame(models, camera, modelKey, dragging || !!navigation);
-    if(presentation)canvas.dataset.compositionDocumentBytes=String(presentation.budget.used);
+    if(presentation && canvas.dataset.compositionDocumentBytes!==String(presentation.budget.used))
+      canvas.dataset.compositionDocumentBytes=String(presentation.budget.used);
     // New draw owners have acquired their program refs before the old source table retires.
     for(const surface of resident.values())surface.materialFrameSeen?.();
   }
@@ -519,7 +639,11 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     try {
       // Reserve before notification: ready -> host render -> ensure may reenter synchronously.
       raf = requestAnimationFrame(draw);
+      // Also runs on idle ticks if the pointer has stopped moving but is still down.
+      checkMotionFrame();
+      if (!active || disposed || !renderer || !camera) return;
       if (rawPixelRatio !== (globalThis.devicePixelRatio || 1)) ensure();
+      if (dragging || navigation) syncFinePan();
       const owner = { display, generation: frameGeneration, renderer, camera, serial };
       const frameChanged = visualDirty || lastDrawSerial !== serial;
       const overlayOnly = !visualDirty && overlaySerial === serial;
@@ -538,8 +662,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         if (frameChanged && current) {
           painted = owner.display;
           const model = painted?.models.length === 1 ? painted.models[0] : undefined;
-          paintedModelKey = model?.shape === 'saved-glb' && !modelFailures.has(model.binding.assetId) &&
-            !smoothIssue && !smoothPending && !waitingBudget ? residentModelKeys.get(model.binding.assetId) : undefined;
+          paintedModelKey = (model?.shape === 'saved-glb' || model?.shape === 'render-glb') && !modelFailures.has(renderOwner(model)) &&
+            !smoothIssue && !smoothPending && !waitingBudget ? residentModelKeys.get(renderOwner(model)) : undefined;
           if (photoRequest && paintedModelKey === photoWitness?.modelKey && paintedModelKey) {
             photoRequest = undefined; photoWitness = undefined;
           }
@@ -579,9 +703,11 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
           gpuBytes: presentation.budget.available + presentation.budget.used + 1 }, '透過表示の資源');
         renderer = new THREE.WebGLRenderer({ canvas, antialias: true }); renderer.outputColorSpace = THREE.SRGBColorSpace;renderer.toneMapping=THREE.NoToneMapping;
         const owner = renderer;
+        if (departure) drawingContext = owner.getContext();
         if (saved.rasterResources && saved.bindTextureUpload) {
-          detail = createTextureDetail(owner, saved.rasterResources, swapped => {
+          detail = createTextureDetail(owner, saved.rasterResources, (swapped, statusChanged) => {
             if (swapped) { pickEpoch++; textureSwap = true; }
+            if (statusChanged) { serial++; semanticRevision++; }
             visualDirty = true;
           }, fail);
         }
@@ -609,8 +735,8 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     } catch (e) { fail(e); }
   }
   const resize = new ResizeObserver(ensure); resize.observe(canvas);
-  const lost = (event: Event) => { event.preventDefault(); contextLost = true; fail(new Error('描画環境の復旧を待って再試行してください。')); };
-  const restored = () => { contextLost = false; issue = '描画環境が復旧しました。3D表示を再試行してください。'; serial++; notify(); };
+  const lost = (event: Event) => { if (departing) return; event.preventDefault(); contextLost = true; fail(new Error('描画環境の復旧を待って再試行してください。')); };
+  const restored = () => { if (departing) return; contextLost = false; issue = '描画環境が復旧しました。3D表示を再試行してください。'; serial++; notify(); };
   function pickSample(x: number, y: number) {
     if(presentation)renderFrame();
     const ndc = new THREE.Vector2(x * 2 / width - 1, 1 - y * 2 / height);
@@ -650,6 +776,31 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
   }
   function reportPickIssue() { if (coverageIssue) { serial++; notify(); } }
   function presentedPick<T>(action:()=>T):T{return presentation&&!smoothPresented?hideSmooth(smoothMeshes(),action):action();}
+  // Workspace shutdown may await file operations. A departing document cannot
+  // wait for those before the replacement page starts allocating GPU storage.
+  let drawingContext: WebGLRenderingContext | WebGL2RenderingContext | undefined;
+  let departing = false;
+  const retireDrawing = () => {
+    if (disposed || departing) return;
+    departing = true;
+    active = false;
+    forgetPhoto();
+    try { release(); }
+    catch (error) { cleanupFailure ??= error; }
+    // Only a permanently departing document can relinquish its context.
+    // visibilitychange may already have disposed the renderer.
+    if (canvas.width > 1) canvas.width = 1;
+    if (canvas.height > 1) canvas.height = 1;
+    const gl = drawingContext;
+    drawingContext = undefined;
+    try {
+      if (gl && !gl.isContextLost()) {
+        gl.flush();
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+      }
+    } catch (error) { cleanupFailure ??= error; }
+  };
+  departure?.addEventListener('abort', retireDrawing, { once: true });
   canvas.addEventListener('webglcontextlost', lost);
   canvas.addEventListener('webglcontextrestored', restored);
   const unsubscribeTargets=presentation?.budget.subscribe(()=>{if(!waitingBudget||disposed||!active||presentation.budget.available<=refusedAvailable)return;waitingBudget=false;smoothIssue=null;smoothLayout=null;serial++;notify();});
@@ -664,6 +815,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
     isDragging,
     observePresentation(listener) { if(disposed)return()=>{};presentationListeners.add(listener);return()=>{presentationListeners.delete(listener);}; },
     update(next) {
+      if (departing) return;
       if (photoPaused && !matchesPausedPhoto(next) && !retirePhoto()) return;
       requestModels(next);
       if(!admitDisplay(next))return;
@@ -703,6 +855,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if (diameter === (pointDiameters.get(assetId) ?? 3)) return;
       pointDiameters.set(assetId, diameter); configurePoints(); pickEpoch++; serial++; notify(); },
     setActive(next, photo) {
+      if (departing) return;
       if (cleanupFailure) {
         if (photoPaused) retirePhoto();
         active = false; issue = errorText(cleanupFailure); return;
@@ -724,7 +877,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         forgetPhoto();
         canvas.dataset.recordView = photo ? 'changed' : 'released';
         const model = photo && photoModel(painted, photo);
-        const modelKey = model && residentModelKeys.get(model.binding.assetId);
+        const modelKey = model && residentModelKeys.get(renderOwner(model));
         const pin = photo && painted?.pins.find(row => row.id === photo.captionId);
         if (photo && modelKey && modelKey === paintedModelKey && pin && projectPosition(pin.position).visible && !issue && !contextLost &&
           !modelFailures.has(photo.assetId) && !smoothIssue && !smoothPending && !waitingBudget) {
@@ -768,6 +921,29 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if(!retained)ensure();
     },
     setPinPointerActive(next) { pinPointerActive = next; syncOrbit(); },
+    cancelTouch() {
+      if (disposed) return;
+      gizmo?.cancelTouch();
+      // Reconnect only on a broken gesture. disconnect clears OrbitControls'
+      // private pointer list and document listeners without replacing the pose.
+      const input = controls?.domElement;
+      if (controls && input instanceof HTMLElement) {
+        detachTouchZoom?.();
+        controls.connect(input);
+        detachTouchZoom = bindTouchZoom(input, controls);
+      }
+      syncOrbit();
+      if (dragging) { dragging = false; observePose(); serial++; cameraMotion(false); }
+    },
+    copyStill(target) {
+      if (!active || disposed || !renderer || !camera || issue || contextLost || isDragging()) return false;
+      const context = target.getContext('2d');
+      if (!context) return false;
+      // WebGL uses a transient drawing buffer. Copy in the same task as the draw.
+      renderFrame();
+      context.drawImage(canvas, 0, 0, target.width, target.height);
+      return !renderer.getContext().isContextLost();
+    },
     pick(target, x, y) {
       if (textureSwap || !active || disposed || !renderer || !camera || issue || contextLost || dragging || navigation || gizmo?.dragging || !display || display.readOnly || display.materialPreview) return null;
       try { if ([...resident.values()].some(s => s.points&&s.asset.visible&&s.points.object.visible)) { const hit = pointPick([target], x, y); reportPickIssue(); return coverageIssue ? null : hit?.position ?? null; }
@@ -799,11 +975,12 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
         display: display ?? undefined,
         pickToken: textureSwap || display?.materialPreview ? undefined : String(pickEpoch),
         placementNotice: alphaPicking && !display?.readOnly ? presentation ? '透過の面は位置指定に使えません。座標で調整できます。' : '半透明・切り抜きの面は位置指定に使えません。座標で調整できます。' : null,
-        ready: Boolean(active && renderer && camera && !issue&&!capacityIssue&&!pendingGsTarget&&!pending.length), cameraReady:Boolean(active&&renderer&&camera&&controls&&!issue&&!contextLost&&display), loading, issue,retryAvailable:failedResident||!!blockedFailures.length||!!modelFailures.size||!!capacityIssue||!!gsIssue||!!smoothIssue||[...resident.values()].some(s=>s.gs?.issue!==null&&s.gs?.issue!==undefined&&!s.gs.preparing&&s.gs.issue!=='GSの表示を準備しています。'),
+        ready: Boolean(active && renderer && camera && !issue&&!capacityIssue&&!pendingGsTarget&&!pending.length), cameraReady:Boolean(active&&renderer&&camera&&controls&&!issue&&!contextLost&&display), loading, issue,retryAvailable:detail?.limited||failedResident||!!blockedFailures.length||!!modelFailures.size||!!capacityIssue||!!gsIssue||!!smoothIssue||[...resident.values()].some(s=>s.gs?.issue!==null&&s.gs?.issue!==undefined&&!s.gs.preparing&&s.gs.issue!=='GSの表示を準備しています。'),
         drawingNotice: smoothPresented ? (smoothLayout && smoothLayout.renderScale < Math.min(1, 2 / (rawPixelRatio || 1))
           ? '透過表示（近似）　3D表示の細かさを自動調整しています。元データと記録は変わりません。'
           : '透過表示（近似）') : null,
         notice: [smoothPending?'透過表示を準備しています。':null,smoothIssue?`${smoothIssue} 透過の面は非表示です。設定と記録は保持しています。`:null,pendingGsTarget&&(blockedFailures.length?'次の表示を準備できません。前の表示と記録は保持しています。':'モデルを準備しています。前の表示を保持しています。'),blockedFailures.join(' / '),pending.join(' / '),capacityIssue, notice, coverageIssue, gsIssue, pointDiameterNotice, ...new Set([...resident.values()].flatMap(s => [s.points?.issue,s.asset.visible && s.gs ? s.gs.issue ?? (!s.gs.ready && !gsIssue ? 'GSの表示を準備しています。' : null) : null].filter(Boolean))),
+          detail?.limited && '細部を読み込めませんでした。今の表示で3Dを操作できます。',
           ...new Set(materialNotices),
           ...new Set(display?.pins.flatMap(p => p.notice ? [p.notice] : []) ?? []),
           ...(display?.materialNotices ?? []), ...Object.values(display?.materials ?? {}).flatMap(m => 'issue' in m ? [m.issue] : []),
@@ -840,7 +1017,7 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if(!Number.isFinite(event.dx)||!Number.isFinite(event.dy))return false;
       if(owner.kind==='pan')controls.pan(event.dx,event.dy);
       else{controls.rotateLeft(2*Math.PI*event.dx/Math.max(1,height));controls.rotateUp(2*Math.PI*event.dy/Math.max(1,height));}
-      controls.update();if(!presentationListeners.size)notify();return true;
+      if(!presentationListeners.size)notify();return true;
     },
     camera(intent) {
       if (!active || !renderer || issue || !display || dragging || navigation || gizmo?.dragging) throw new Error('3D表示を確認してください。');
@@ -879,11 +1056,21 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       catch (e) { pose = previousPose; background = previousBackground; axis = previousAxis; throw e; }
       poses.set(display.sceneId, pose); backgrounds.set(display.sceneId, background); notice = null; serial++; notify();
     },
-    retry() { painted = null; forgetPhoto(); saved.retry?.(); if(blockedNext){this.update(blockedNext);ensure();return;} if (contextLost) throw new Error('描画環境の復旧を待って再試行してください。'); release(); issue = null; requestModels(display); ensure(); },
+    retry() {
+      if (detail?.limited && !contextLost && !blockedNext && !smoothIssue && !gsIssue && !modelFailures.size &&
+          this.read().ready && ![...resident.values()].some(s => s.gs?.issue)) {
+        detail.retry();
+        return;
+      }
+      painted = null; forgetPhoto(); saved.retry?.();
+      if (blockedNext) { this.update(blockedNext); ensure(); return; }
+      if (contextLost) throw new Error('描画環境の復旧を待って再試行してください。');
+      release(); issue = null; requestModels(display); ensure();
+    },
     dispose() {
       if (dragging || navigation) changed('stopped');
       clearTimeout(poseTimer); painted = null; forgetPhoto(); disposed = true;presentationListeners.clear();unsubscribeTargets?.();unsubscribeResidents?.();unsubscribeAdmission?.(); try { release(); }
-      finally { resize.disconnect(); canvas.removeEventListener('pointerdown', mouseNavigation, true);
+      finally { departure?.removeEventListener('abort', retireDrawing); resize.disconnect(); canvas.removeEventListener('pointerdown', mouseNavigation, true);
       canvas.removeEventListener('webglcontextlost', lost); canvas.removeEventListener('webglcontextrestored', restored); } },
   };
   const unsubscribeResidents=saved.subscribe?.(()=>{if(disposed||!display&&!blockedNext)return;

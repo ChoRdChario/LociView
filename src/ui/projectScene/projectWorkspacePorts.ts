@@ -97,6 +97,8 @@ export interface WorkspaceViewport {
   setPointDiameter?(assetId: string, diameter: number): void;
   pointDiameter?(assetId: string): number;
   reservePointer(active: boolean): void;
+  cancelTouch?(): void;
+  copyStill?(target: HTMLCanvasElement): boolean;
   read(): { token: string; sceneId: string; pickToken: string; ready: boolean; dragging: boolean; issue: string | null; notice: string | null;readonly loading?:boolean;readonly retryAvailable?:boolean;readonly camera?:CameraOrientation;readonly navigating?:boolean;readonly cameraReady?:boolean;
     readonly placementNotice?: string | null;
     readonly drawingNotice?: string | null;
@@ -139,6 +141,10 @@ export interface ProjectWorkspacePorts {
   /** Product Caption input lane only; harnesses retain explicit Apply. */
   readonly captionAutosave?: boolean;
   readonly initialReading?: WorkspaceReadingSelection;
+  readonly entrySelection?: {
+    readonly last?: { sceneId: string; captionId: string };
+    remember(sceneId: string, captionId: string | null): void;
+  };
   readonly initialSceneId?: string;
   readonly rasterResources?: RasterResources;
   readonly imageDimensions?:(bytes:Uint8Array,mime:string)=>{readonly width:number;readonly height:number}|null;

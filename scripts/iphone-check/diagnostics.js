@@ -1,15 +1,21 @@
 // This module describes observations, never authority to start, resume, or clean a check.
 export const maxRows = 30;
-export const revision = '検証18';
+const revisionNumber = 25;
+export const revision = `検証${revisionNumber}`;
 export function knownRevision(build) {
-  return typeof build === 'string' ? /^[^ ]+ · (検証(?:[1-9]|1[0-8]))$/.exec(build)?.[1] : undefined;
+  const match = typeof build === 'string' && /^[^ ]+ · (検証([1-9][0-9]?))$/.exec(build);
+  return match && Number(match[2]) <= revisionNumber ? match[1] : undefined;
 }
 export function warningText(code) {
   if (code === 'smooth') return '透過の面が非表示でした。';
   if (code === 'partial') return '3Dの一部に再試行の案内が残りました。';
+  if (code === 'limited') return '一部の細部を読み込めず、直前の3D表示を維持しました。';
   return '';
 }
 // Fixed identifiers only. No GL strings, filenames or raw diagnostics.
+export const compositionModes = new Map([
+  ['weighted32', '32ビット'], ['weighted16', '16ビット'], ['standard', '標準合成'],
+]);
 export const renderNotes = [
   ['retry', '再試行の案内'], ['idle', '準備中の表示が終了'], ['target', '対象ピンあり'],
   ['detail', '細部を準備中'], ['partial', 'ピンを操作して続行'],
@@ -17,9 +23,15 @@ export const renderNotes = [
   ['targetFailed', '透過描画の領域不足'], ['precision', '色の精度検査で停止'],
   ['blend', '透過の重なり検査で停止'], ['depth', '奥行き検査で停止'],
   ['smoothDraw', '透過の描画検査で停止'], ['noFloat', '浮動小数点の描画先が未対応'],
-  ['noBlend', '浮動小数点の合成が未対応'], ['syncFailed', 'GPUの完了確認に失敗'],
+  ['noBlend', '32ビットの合成が未対応'], ['syncFailed', 'GPUの完了確認に失敗'],
   ['stopped', '3D表示が停止'], ['transfer', '画像転送に失敗'],
   ['extensionFailed', 'WebGLの機能確認で例外'],
+  ...compositionModes,
+  ['uploadDrained', '最初の転送分のGPU処理完了を確認'],
+  ['limited_source', '細部の画像を準備できず表示を維持'],
+  ['limited_transfer', '細部の転送に失敗し表示を維持'],
+  ['limited_sync', '細部の転送完了を確認できず表示を維持'],
+  ['limited_capacity', '細部の表示に必要な領域が不足し表示を維持'],
 ];
 export const details = {
   clean: ['保存先の一覧', '検証用DBを削除', '専用フォルダを整理'],
@@ -131,6 +143,8 @@ export function diagnosticReport(report, { stages, reasons, titles, checkpoints,
   const lines = ['LociView · Safari', [source, round, started, layout, build].join(' · '),
     startError ? '中断時の最後の保存記録：' + known(reasons, startError, reasons.error) : known(titles, report.state, titles.failed),
     result + warningText(report.warning) + (checkpoint ? '（' + checkpoint + '）' : '')
+      + (!passed && report.current === 'check3d' && report.steps?.some(row => row?.[0] === 'readback')
+        ? '再開後の記録一覧で保存済みの本文は確認できました。' : '')
       + (!passed && report.reason === 'unmatched' && detail !== -1 ? '［診断 R' + (detail + 1) + '］' : '')
       + (report.previousListing === true ? '一覧に残っていた別の検証データは分けて扱いました。' : ''), '工程：'];
   const steps = Array.isArray(report.steps) ? report.steps.slice(0, maxRows) : [];

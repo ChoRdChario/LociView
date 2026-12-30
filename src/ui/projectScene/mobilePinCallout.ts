@@ -21,12 +21,14 @@ export interface MobilePinCalloutContent {
   readonly pinIssue?: string;
   readonly filtered?: boolean;
   readonly locateAvailable?: boolean;
-  /** Attached media count, shown as a quiet cue; media itself stays in the detail view. */
   readonly mediaCount?: number;
 }
 
-/** A light, pin-linked reading surface. Media stays in the existing detail view. */
-export function createMobilePinCallout(document: Document, openDetail: () => void, close: () => void, locate: () => void) {
+type PinGallery = { root: HTMLElement; render(active: boolean): void; dispose(): void };
+
+export function createMobilePinCallout(document: Document, openDetail: () => void, close: () => void, locate: () => void,
+  galleryFor?: (captionId: string) => PinGallery) {
+  let gallery: PinGallery | undefined;
   const root = document.createElement('div');
   root.className = 'lv-mobile-pin-callout';
   root.hidden = true;
@@ -126,9 +128,11 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
     showPin.hidden = !current || !!pin || !!content.filtered || !!content.pinIssue;
     showPin.disabled = !content.locateAvailable;
     const hasStatus = !pin || !!content.warning;
-    const boxWidth = Math.min(200, width - 24);
-    const boxHeight = Math.min(height - 24, Math.max(hasStatus ? 136 : 112,
-      content.body.trim() ? 156 : 112));
+    const short = height < 360 && !hasStatus;
+    const boxWidth = Math.min(gallery ? 232 : 200, width - 24, width >= 400 && height < 360 ? width / 2 - 36 : width);
+    const boxHeight = Math.min(height - 24, short ? Math.max(100, Math.min(136, height / 2 - 36)) :
+      Math.max(hasStatus ? 136 : 112, gallery ? (hasStatus ? 204 : 160) : content.body.trim() ? 156 : 112));
+    if (card.dataset.short !== String(short)) card.dataset.short = String(short);
     const margin = 12;
     const candidates = [
       { left: margin, top: margin }, { left: width - boxWidth - margin, top: margin },
@@ -199,9 +203,16 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
       visible = show;
       if (!next) focusPending = false;
       const nextReadingKey = next ? `${next.sceneId}:${next.id}` : '';
-      if (nextReadingKey !== readingKey) { readingKey = nextReadingKey; body.scrollTop = 0; }
       if (title.textContent !== next?.title) title.textContent = next?.title ?? '';
       const count = typeof next?.mediaCount === 'number' && Number.isFinite(next.mediaCount) && next.mediaCount > 0 ? Math.floor(next.mediaCount) : 0;
+      if (gallery && (!show || !count || nextReadingKey !== readingKey)) { gallery.dispose(); gallery = undefined; }
+      if (nextReadingKey !== readingKey) { readingKey = nextReadingKey; body.scrollTop = 0; }
+      if (show && next && count && galleryFor && !gallery) {
+        gallery = galleryFor(next.id);
+        gallery.root.className += ' lv-pin-photos';
+        reading.append(gallery.root);
+      }
+      gallery?.render(true);
       mediaBadge.hidden = count === 0;
       if (count > 0) {
         mediaBadge.textContent = `添付 ${count}`;
@@ -216,6 +227,6 @@ export function createMobilePinCallout(document: Document, openDetail: () => voi
     invalidateObstacles() { cachedOccupiedKey = ''; },
     project(next: WindowProjection) { projection = next; paint(); },
     focus() { if (!root.hidden) title.focus({ preventScroll: true }); else focusPending = true; },
-    dispose() { if (scrollFrame !== undefined) document.defaultView?.cancelAnimationFrame(scrollFrame); root.remove(); },
+    dispose() { gallery?.dispose(); if (scrollFrame !== undefined) document.defaultView?.cancelAnimationFrame(scrollFrame); root.remove(); },
   };
 }

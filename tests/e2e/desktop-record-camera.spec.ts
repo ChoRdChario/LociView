@@ -161,7 +161,17 @@ test('record list, pin actions and direct camera navigation remain coherent thro
     await hit(pin.getByRole('button',{name:'位置を確定',exact:true}));await hit(pin.getByRole('button',{name:'取り消す',exact:true}));await pin.getByRole('button',{name:'取り消す',exact:true}).click();
     await p.setViewportSize({width:1280,height:600});
     await p.reload();await expect(p.getByRole('heading',{name:'プロジェクト名',exact:true})).toHaveText('記録とカメラの確認',{timeout:90_000});await expect(gizmo.getByRole('button',{name:'Z',exact:true})).toBeEnabled({timeout:90_000});await task('記録');await list.locator('.lv-caption-select').filter({hasText:'確認点A'}).click();await expect(detail.getByLabel('本文',{exact:true})).toHaveValue('一覧を見ながら確認する本文');await expect(list).toBeInViewport();
-    await expect(scale).toHaveAttribute('aria-valuetext','1.02倍');expect(await p.locator('.lv-project-marker').filter({hasText:'確認点A'}).evaluate(n=>getComputedStyle(n,'::before').transform)).toContain('matrix(1.02');
+    // The focused or hovered list row magnifies its marker during the CSS transition.
+    // Verify both the linked highlight and the persisted size at rest.
+    const reopenedMarker = p.locator('.lv-project-marker').filter({hasText:'確認点A'});
+    const transform = () => reopenedMarker.evaluate(n=>getComputedStyle(n,'::before').transform);
+    await expect(scale).toHaveAttribute('aria-valuetext','1.02倍');
+    await list.locator('.lv-caption-select').filter({hasText:'確認点A'}).hover();
+    await expect(reopenedMarker).toHaveAttribute('data-linked-hover','true');
+    await expect.poll(transform).toContain('matrix(1.275');
+    await scale.focus(); await scale.hover();
+    await expect(reopenedMarker).not.toHaveAttribute('data-linked-hover','true');
+    await expect.poll(transform).toContain('matrix(1.02');
     await task('描画');await drawing.getByLabel('モデル',{exact:true}).selectOption({label:'模型A.glb'});await face.selectOption((await face.locator('option').evaluateAll(nodes=>nodes.map(n=>(n as HTMLOptionElement).value).find(Boolean)))!);await expect(opacity).toHaveValue('70');await task('記録');
     await revealCameraPositions(p);await expect(p.getByRole('button',{name:'開始視点を更新',exact:true})).toBeEnabled();await expect(p.getByLabel('記録した視点',{exact:true})).toHaveCount(0);await p.locator('.lv-camera-positions > summary').click();
     const removeRow=list.locator('li').filter({hasText:'確認点B'});await removeRow.locator('.lv-caption-select').focus();await removeRow.getByRole('button',{name:'削除',exact:true}).click();const deletion=p.getByRole('region',{name:'削除の確認',exact:true});await expect(deletion).toBeVisible();await expect(deletion.getByRole('button',{name:'取り消す',exact:true})).toBeFocused();await deletion.getByRole('button',{name:'取り消す',exact:true}).click();await expect(p.getByRole('searchbox',{name:'検索',exact:true})).toBeFocused();await expect(list.locator('li')).toHaveCount(3);await removeRow.locator('.lv-caption-select').focus();await removeRow.getByRole('button',{name:'削除',exact:true}).click();await deletion.getByRole('button',{name:'削除する',exact:true}).click();await ready('プロジェクトから削除しました。');await expect(list.locator('li')).toHaveCount(2);await expect(p.getByRole('searchbox',{name:'検索',exact:true})).toBeFocused();await backup('after-delete');await p.reload();await expect(list.locator('li')).toHaveCount(2,{timeout:90_000});

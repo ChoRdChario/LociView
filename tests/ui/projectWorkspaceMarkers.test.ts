@@ -56,22 +56,17 @@ describe('createWorkspaceMarkers', () => {
     syncAll();
 
     const first = root.children.find(c => c.className === 'lv-project-marker' && c.dataset.captionId === 'cap_a')!;
-    let leftWrites = 0, topWrites = 0, attrWrites = 0;
-    let leftVal = first.style.left, topVal = first.style.top;
-    Object.defineProperty(first.style, 'left', {
-      get: () => leftVal,
-      set: (v: string) => { leftWrites++; leftVal = v; },
-    });
-    Object.defineProperty(first.style, 'top', {
-      get: () => topVal,
-      set: (v: string) => { topWrites++; topVal = v; },
+    let moves = 0, attrWrites = 0;
+    let position = first.style.transform;
+    Object.defineProperty(first.style, 'transform', {
+      get: () => position,
+      set: (v: string) => { moves++; position = v; },
     });
     const origSetAttr = first.setAttribute.bind(first);
     first.setAttribute = (k: string, v: string) => { attrWrites++; origSetAttr(k, v); };
 
     syncAll();
-    expect(leftWrites).toBe(0);
-    expect(topWrites).toBe(0);
+    expect(moves).toBe(0);
     expect(attrWrites).toBe(0);
 
     const unchangedFrame = markers.projectFrame('scn-1', 'cap_a', [
@@ -79,18 +74,16 @@ describe('createWorkspaceMarkers', () => {
       { id: 'cap_b', x: 240, y: 30, visible: true },
     ]);
     expect(unchangedFrame.ok).toBe(true);
-    expect(leftWrites).toBe(0);
-    expect(topWrites).toBe(0);
+    expect(moves).toBe(0);
 
     const movedFrame = markers.projectFrame('scn-1', 'cap_a', [
       { id: 'cap_a', x: 145, y: 195, visible: true },
       { id: 'cap_b', x: 240, y: 30, visible: true },
     ]);
     expect(movedFrame.ok).toBe(true);
-    expect(leftWrites).toBe(1);
-    expect(topWrites).toBe(1);
-    expect(first.style.left).toBe('145px');
-    expect(first.style.top).toBe('195px');
+    expect(moves).toBe(1);
+    expect([first.style.left, first.style.top]).toEqual(['0', '0']);
+    expect(first.style.transform).toBe('translate(145px, 195px) translate(-50%, -50%)');
     markers.dispose();
   });
 

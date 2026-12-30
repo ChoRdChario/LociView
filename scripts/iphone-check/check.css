@@ -38,6 +38,8 @@
 #lv-check .selection { border-block: 1px solid var(--line); margin: 1.2rem 0; padding-top: 1rem; }
 #lv-check .selection strong { display: block; overflow-wrap: anywhere; }
 #lv-check .selection p, #lv-check .hint, #lv-check #screen { font-size: .83rem; color: #56564b; }
+#lv-check .manual { margin-top: 1.25rem; padding-top: .5rem; border-top: 1px solid var(--line); }
+#lv-check .manual a { display: inline-flex; min-height: 44px; align-items: center; color: var(--ink); font-weight: 600; text-decoration: underline; text-underline-offset: .25em; }
 #lv-check button {
   box-sizing: border-box;
   display: block;

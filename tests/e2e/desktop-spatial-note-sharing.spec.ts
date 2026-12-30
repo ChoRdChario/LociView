@@ -70,23 +70,23 @@ async function checkPinTouchNavigation(page: Page, pin: Locator, canvasFirst: bo
   } finally { await client.detach(); }
 }
 
-type SceneReadFault = { mode: 'normal' | 'hold' | 'fail'; held: boolean; release(): void };
+type SceneReadFault = { mode: 'normal' | 'hold' | 'fail'; held: boolean; failedAt?: 'digest' | 'bitmap'; release(): void };
 async function installSceneReadFault(page: Page) {
   await page.evaluate(() => {
     const state: SceneReadFault = { mode: 'normal', held: false, release() {} };
     Object.assign(window, { sceneReadFault: state });
-    async function beforeRead() {
+    async function beforeRead(at: 'digest' | 'bitmap') {
       const mode = state.mode; state.mode = 'normal';
-      if (mode === 'fail') throw Error('確認用のシーン読み込み失敗');
+      if (mode === 'fail') { state.failedAt = at; throw Error('確認用のシーン読み込み失敗'); }
       if (mode === 'hold') {
         state.held = true;
         await new Promise<void>(resolve => { state.release = resolve; });
       }
     }
     const digest = crypto.subtle.digest.bind(crypto.subtle);
-    crypto.subtle.digest = async (...args: Parameters<SubtleCrypto['digest']>) => { await beforeRead(); return digest(...args); };
+    crypto.subtle.digest = async (...args: Parameters<SubtleCrypto['digest']>) => { await beforeRead('digest'); return digest(...args); };
     const bitmap = window.createImageBitmap.bind(window);
-    window.createImageBitmap = (async (...args: Parameters<typeof bitmap>) => { await beforeRead(); return bitmap(...args); }) as typeof createImageBitmap;
+    window.createImageBitmap = (async (...args: Parameters<typeof bitmap>) => { await beforeRead('bitmap'); return bitmap(...args); }) as typeof createImageBitmap;
   });
 }
 
@@ -197,6 +197,10 @@ for (const touch of [false, true])
         await title.dispatchEvent('compositionend');
         if (touch) {
           await action(page, '3D').click(); await page.setViewportSize({ width: 320, height: 568 });
+          await expect(page.locator('.lv-caption-list')).toBeVisible();
+          await expect(page.locator('.lv-caption-pin-options')).toBeHidden();
+          await action(page, '記録の窓を閉じる').tap();
+          await expect(page.locator('.lv-camera-positions > summary')).toBeVisible();
           const a = (await action(page, '記録を検索').boundingBox())!;
           const b = (await page.locator('.lv-camera-positions > summary').boundingBox())!;
           expect(a.x >= b.x + b.width || a.x + a.width <= b.x || a.y >= b.y + b.height || a.y + a.height <= b.y).toBe(true);
@@ -266,6 +270,10 @@ for (const touch of [false, true])
         }
 
         await page.getByRole('combobox', { name: 'シーン', exact: true }).selectOption({ label: reviewSceneName });
+        if (touch) {
+          await action(page, '3D').tap();
+          await action(page, '記録の窓を閉じる').tap();
+        }
         await revealCameraPositions(page);
         const projection = page.locator('.lv-project-camera').getByLabel('投影方式', exact);
         await action(page, '開始視点を記録').click();
@@ -381,7 +389,10 @@ for (const touch of [false, true])
           await scenes.selectOption({ label: 'シーン 1' });
           const retry = action(other, '再試行');
           await expect(progress).toHaveAttribute('data-busy', 'false');
-          await expect(progress).toContainText('確認用のシーン読み込み失敗');
+          const failedAt = await other.evaluate(() => (window as unknown as { sceneReadFault: SceneReadFault }).sceneReadFault.failedAt);
+          expect(failedAt).toBeDefined();
+          // The PNG decoder wraps native exceptions. Digest errors retain their own message.
+          await expect(progress).toContainText(failedAt === 'bitmap' ? 'PNGの画像を表示できません。' : '確認用のシーン読み込み失敗');
           await expect(opening.getByRole('region', { name: '共有シーンの記録' })).toBeVisible();
           await expect(action(other, '編集コピーを作る')).toHaveCount(0);
           await expect(retry).toBeFocused();
@@ -475,9 +486,9 @@ for (const touch of [false, true])
           await expect(pinCard).toBeVisible();
           await expect(pinCard).toContainText(sharedBody);
           await expect(other.locator('.lv-mobile-pin-callout > .lv-caption-window-line')).toBeVisible();
-          await expect(pinCard.locator('img')).toHaveCount(0);
+          await expect(pinCard.locator('img').first()).toBeVisible();
           const cardLayout = await pinCard.evaluate(node => {
-            const body = node.querySelector('p:not(.lv-mobile-pin-status)')!, action = node.querySelector('div > button:last-child')!;
+            const body = node.querySelector('.lv-mobile-pin-reading > p')!, action = node.querySelector('.lv-mobile-pin-actions > button:last-child')!;
             return { bodyScrolls: body.scrollHeight > body.clientHeight,
               actionVisible: action.getBoundingClientRect().bottom <= node.getBoundingClientRect().bottom };
           });

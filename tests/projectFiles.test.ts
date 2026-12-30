@@ -7766,9 +7766,9 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     const before=h.host.authority.read(),marker=h.all(h.editor).find(n=>n.className==='lv-project-marker')!;expect(marker).toBeDefined();marker.focus();
     const reads=h.runtimeReads(),authority=vi.spyOn(h.host.authority,'read').mockImplementation(()=>{throw Error('visual frame must not read authority');});
     try{
-      expect(h.present(10)).toBe(true);expect(marker.style.left).toBe('80px');expect(marker.style.top).toBe('90px');expect(marker.document.activeElement).toBe(marker);
+      expect(h.present(10)).toBe(true);expect(marker.style.transform).toBe('translate(80px, 90px) translate(-50%, -50%)');expect(marker.document.activeElement).toBe(marker);
       expect(h.runtimeReads()).toBe(reads);expect(authority).not.toHaveBeenCalled();expect(h.dispatch).not.toHaveBeenCalled();expect(h.pick).not.toHaveBeenCalled();
-      expect(h.present(10,{pins:[]})).toBe(false);expect(marker.style.left).toBe('80px');
+      expect(h.present(10,{pins:[]})).toBe(false);expect(marker.style.transform).toBe('translate(80px, 90px) translate(-50%, -50%)');
       expect(h.present(11,{display:{...h.display()!,sceneId:'foreign-scene'}})).toBe(false);
       expect(h.present(11,{pins:[{id:'unknown-visible',x:1,y:2,visible:true}]})).toBe(false);
       const id=h.display()!.pins[0]!.id;expect(h.present(12,{pins:[{id,x:120,y:130,visible:false}]})).toBe(true);
@@ -7785,7 +7785,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     const marker=markers.children[0]!,dataset=h.status.dataset;h.status.dataset=new Proxy(dataset,{set(target,key,value){if(key==='busy')rebuild();return Reflect.set(target,key,value);}});
     scene.focus();
     try{
-      for(let i=0;i<20;i++)h.pinPoint({x:30+i,y:40+i});expect(frames.size).toBe(1);expect(rebuild).not.toHaveBeenCalled();expect(markers.children[0]!.style.left).toBe('30px');flush();expect(rebuild).toHaveBeenCalledOnce();expect(markers.children[0]!.style.left).toBe('49px');expect(markers.children[0]!.style.top).toBe('59px');expect(markers.children[0]).toBe(marker);expect(scene.children).toEqual(choices);expect(scene.document.activeElement).toBe(scene);expect(h.host.read().source!.token).toBe(before);expect(h.dispatch).not.toHaveBeenCalled();
+      for(let i=0;i<20;i++)h.pinPoint({x:30+i,y:40+i});expect(frames.size).toBe(1);expect(rebuild).not.toHaveBeenCalled();expect(markers.children[0]!.style.transform).toBe('translate(30px, 40px) translate(-50%, -50%)');flush();expect(rebuild).toHaveBeenCalledOnce();expect(markers.children[0]!.style.transform).toBe('translate(49px, 59px) translate(-50%, -50%)');expect(markers.children[0]).toBe(marker);expect(scene.children).toEqual(choices);expect(scene.document.activeElement).toBe(scene);expect(h.host.read().source!.token).toBe(before);expect(h.dispatch).not.toHaveBeenCalled();
       h.setIssue('最初の表示エラー');h.refresh();h.setIssue('最新の表示エラー');h.refresh();expect(frames.size).toBe(1);flush();expect(h.all(h.editor).find(n=>n.className==='lv-project-viewport-status')!.textContent).toContain('最新の表示エラー');
       h.setIssue('');h.refresh();const cancelled=[...frames.values()][0]!;const count=rebuild.mock.calls.length;h.button('モデル',h.editor).fire('click');expect(frames.size).toBe(0);expect(rebuild).toHaveBeenCalledTimes(count+1);cancelled(0);expect(rebuild).toHaveBeenCalledTimes(count+1);
       h.button('記録',h.editor).fire('click');expect(h.button('新規ピンを追加',h.editor).disabled).toBe(false);h.dragging(true);expect(frames.size).toBe(1);h.button('新規ピンを追加',h.editor).fire('click');expect(h.pick).not.toHaveBeenCalled();expect(h.dispatch).not.toHaveBeenCalled();expect(frames.size).toBe(0);h.dragging(false);flush();
@@ -8019,6 +8019,8 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     const pause=vi.spyOn(h.f.fs,'writeText').mockImplementation(async(path,text)=>{
       if(once&&path.endsWith('/published.json')){once=false;await held;}return write(path,text);
     });
+    // Recorded DOM has no layout. Exercise the zero-size path of the linked window.
+    Object.assign(h.all(h.editor).find(n => n.className === 'lv-stage-display')!, {getBoundingClientRect: () => ({width:0,height:0})});
     body.value='保存中でも一覧へ';body.fire('input');
     await vi.waitFor(()=>expect(h.status.dataset.busy).toBe('true'),{timeout:10000});
     h.button('3D',h.editor).click();expect(area.dataset.surface).toBe('stage');
@@ -8708,7 +8710,13 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     h.f.fs.reject = () => false; await edited(() => button('更新を再試行', editor).fire('click'));
     expect(host.read().source!.originalChanges()).toHaveLength(changes + 1);
     expect(h.display()!.pins.filter(p => [first.captionId, second.captionId].includes(p.id)).map(p => p.scale)).toEqual([2.51, 2.51]);
-    expect(markerStyles.every(style=>style['--lv-pin-scale']==='2.51')).toBe(true);expect(all(editor).filter(n=>n.className==='lv-project-marker').every(n=>n.style.transform==='translate(-50%, -50%)')).toBe(true);
+    expect(markerStyles.every(style=>style['--lv-pin-scale']==='2.51')).toBe(true);
+    const resizedPins = all(editor).filter(n => n.className === 'lv-project-marker');
+    expect(resizedPins.length).toBeGreaterThanOrEqual(2);
+    for (const pin of resizedPins) {
+      expect([pin.style.left, pin.style.top]).toEqual(['0', '0']);
+      expect(pin.style.transform).toBe('translate(30px, 40px) translate(-50%, -50%)');
+    }
     expect(h.payload()).toEqual(camera);
     const model = host.authority.read().modelVersions![0]!, edge = Object.values(host.authority.read().state.assetMemberships).find(e => e.resourceId === model.assetId)!;
     await host.dispatch(host.read().source!.token, { kind: 'exclude', resourceKind: 'asset', membershipId: edge.id, eventId: `evt_${newId()}` }); h.refresh();
@@ -12923,7 +12931,7 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
     else { await cold.authority.retry!(); const p = cold.read().provider!; if (p.kind !== 'scene-provider') throw Error('provider'); expect(cold.read().state).toBe('ready'); expect(Object.values(p.details.attachments).filter(f => f.kind === 'value')).toHaveLength(3); }
     expect(await Promise.all(parts.map(p => f.fs.readBytes(p)))).toEqual(saved); await cold.dispose();
   });
-  it('releases an initially hidden product viewport, edits Captions, and reveals a current surface only after preparation',async()=>{
+  it('keeps an initially hidden product viewport lazy until Caption selection and gates pin editing on current preparation',async()=>{
     const f=await openFileCaption(),document=new RecordedDocument().asDocument();let narrow=true,active=false,ready=true,notify=()=>{};
     Object.assign(document,{defaultView:{innerWidth:720,innerHeight:500,matchMedia:(query:string)=>({matches:narrow&&!query.includes('pointer: coarse')}),addEventListener(){},removeEventListener(){},setTimeout,clearTimeout}});
     const mode=createValidationModeHost(f.host,async()=>{throw Error('unexpected mode change');},()=>{}),activation=vi.fn((next:boolean)=>{active=next;});
@@ -12935,23 +12943,23 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       expect(activation).toHaveBeenLastCalledWith(false);nodes().find(n=>n.className==='lv-caption-select')!.fire('click');
       const body=named('本文');body.value='非表示でも編集';body.fire('input');button('変更を適用').fire('click');
       await vi.waitFor(()=>expect(f.host.authority.read().resources.captions[f.captionId]!.body).toMatchObject({value:'非表示でも編集'}));
-      expect(activation).toHaveBeenLastCalledWith(false);expect(f.host.hasPending()).toBe(false);
+      expect(activation).toHaveBeenLastCalledWith(true);expect(f.host.hasPending()).toBe(false);
       const saved=await f.host.workspaceOutput.download(await f.host.workspaceOutput.generate(f.host.read().source!.token));expect(saved.size).toBeGreaterThan(0);
       ready=false;button('位置を調整').fire('click');expect(activation).toHaveBeenLastCalledWith(true);expect(display?.pinEdit).toBeUndefined();
       const pinTask=named('位置の調整'),cancel=all(pinTask).find(n=>n.tag==='button'&&n.textContent==='取り消す')!;
       expect(cancel.hidden).toBe(false);cancel.fire('click');ready=true;notify();ui.render();expect(display?.pinEdit).toBeUndefined();
-      expect(activation).toHaveBeenLastCalledWith(false);
+      expect(activation).toHaveBeenLastCalledWith(true);
       ready=false;button('位置を調整').fire('click');expect(named('本文').readOnly).toBe(true);expect(named('メディアを追加').disabled).toBe(true);
       await f.host.dispatch(f.host.read().source!.token,{kind:'renameScene',sceneId:f.s.sceneId,name:'更新されたシーン'});
       ui.render();ready=true;notify();ui.render();expect(display?.pinEdit).toBeUndefined();expect(pinTask.hidden).toBe(true);
       ready=false;button('位置を調整').fire('click');ready=true;notify();ui.render();
       expect(display?.pinEdit?.target).toMatchObject({token:f.host.read().source!.token,sceneId:f.s.sceneId,assetId:f.s.snapshot.modelVersions![0]!.assetId});
       expect(named('本文').value).toBe('非表示でも編集');cancel.fire('click');
-      body.value='未確定の入力';body.fire('input');body.fire('compositionstart');button('位置を調整').fire('click');expect(activation).toHaveBeenLastCalledWith(false);expect(body.value).toBe('未確定の入力');body.fire('compositionend');
+      body.value='未確定の入力';body.fire('input');body.fire('compositionstart');button('位置を調整').fire('click');expect(activation).toHaveBeenLastCalledWith(true);expect(display?.pinEdit).toBeUndefined();expect(body.value).toBe('未確定の入力');body.fire('compositionend');
       narrow=false;ui.render();expect(activation).toHaveBeenLastCalledWith(true);expect(display?.pinEdit).toBeUndefined();
     }finally{await ui.dispose();await mode.dispose();await f.workspace.dispose();}
   });
-  it('keeps the existing viewport visible for compact drawing and releases it on returning to records', async () => {
+  it('keeps the existing viewport visible for compact drawing and when returning to records', async () => {
     const f = await openFileCaption(), document = new RecordedDocument().asDocument(); let active = false, compact = true;
     Object.assign(document, { defaultView: { innerWidth: 390, innerHeight: 844, matchMedia: () => ({ get matches() { return compact; } }), addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout } });
     const mode = createValidationModeHost(f.host, async () => { throw Error('unexpected mode change'); }, () => {});
@@ -12974,7 +12982,9 @@ describe('limited real-format validation (synthetic GLB bytes, injected PNG deco
       button('モデル').fire('click'); expect(body.dataset.inlinePreview).toBe('true'); expect(activation).toHaveBeenLastCalledWith(true);
       button('3D').fire('click'); expect(body.dataset.inlinePreview).toBe('false'); expect(activation).toHaveBeenLastCalledWith(true);
       button('描画').fire('click'); expect(body.dataset.inlinePreview).toBe('true'); expect(activation).toHaveBeenLastCalledWith(true);
-      button('記録').fire('click'); expect(body.dataset.inlinePreview).toBe('false'); expect(activation).toHaveBeenLastCalledWith(false);
+      button('記録').fire('click'); expect(body.dataset.inlinePreview).toBe('false'); expect(activation).toHaveBeenLastCalledWith(true);
+      expect(body.dataset.records).toBe('panel');
+      expect(activation.mock.calls.slice(before).some(([value]) => !value)).toBe(false);
       nodes().find(n => n.className === 'lv-caption-select')!.fire('click'); button('位置を調整').fire('click');
       expect(body.dataset.surface).toBe('stage'); expect(button('描画').disabled).toBe(true);
       button('描画').fire('click'); expect(body.dataset.surface).toBe('stage');

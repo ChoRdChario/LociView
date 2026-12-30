@@ -5,6 +5,12 @@ import {createSyntheticProject} from '../src/harness/projectScene/fixture';
 import {syntheticVersions} from '../src/harness/projectScene/modelFixture';
 
 describe('browser workspace owned disposal',()=>{
+  it.each([true,false,undefined])('retires the renderer before closing the workspace only for a final pagehide (%s)',async persisted=>{
+    const departure=new AbortController(), closed:boolean[]=[];
+    const dispose=createValidationBrowserDisposal({departure,detach(){},workspace:async()=>{closed.push(departure.signal.aborted);},raster(){}});
+    await dispose(persisted===undefined ? undefined : {persisted} as PageTransitionEvent);
+    expect(closed).toEqual([persisted===false]);
+  });
   it.each(['detach','workspace','raster'] as const)('attempts all owners and preserves a %s failure',async failing=>{
     const calls:string[]=[],error=Error(failing);
     const action=(name:string)=>{calls.push(name);if(name===failing)throw error;};
