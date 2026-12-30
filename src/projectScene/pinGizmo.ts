@@ -89,6 +89,7 @@ export function createPinGizmo<T = PinSurfaceTarget>(canvas: HTMLCanvasElement, 
   return {
     helper,
     get dragging() { return control.dragging; },
+    cancelTouch() { pointers.clear(); releasing = null; interrupt(); },
     update(next?: GizmoProposal<T>) {
       const same = JSON.stringify(current?.target) === JSON.stringify(next?.target);
       if (control.dragging && (!same || !next?.enabled || current?.manipulation?.mode !== next?.manipulation?.mode)) stop(false);

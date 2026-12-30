@@ -94,6 +94,8 @@ export function createDeferredViewport() {
       retry() { if(closed)return;if (cleanupFailure) throw cleanupFailure; if (runtime) runtime.retry(); else if(prepared)install(prepared); }, capture() { if (!runtime?.capture) throw Error('3Dモデルを読み込んでいます。'); return runtime.capture(); },
       recall: payload => runtime?.recall?.(payload), setBackground(input, verify) { if (!runtime?.setBackground) throw Error('3Dモデルを読み込んでいます。'); runtime.setBackground(input, verify); },
       setPinPointerActive: value => runtime?.setPinPointerActive?.(value), pointDiameter: id => runtime?.pointDiameter?.(id) ?? 3,
+      cancelTouch: () => runtime?.cancelTouch?.(),
+      copyStill: target => runtime?.copyStill?.(target) ?? false,
       setPointDiameter: (id, value) => runtime?.setPointDiameter?.(id, value), pick: (...args) => runtime?.pick?.(...args) ?? null,
       pickCreation: (...args) => runtime?.pickCreation?.(...args) ?? null,
       dispose() { if (closed) return; closed = true; installation++; if(attach===install)attach=undefined;presentationListeners.clear();retireCurrent(); },

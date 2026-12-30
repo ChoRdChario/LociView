@@ -47,6 +47,8 @@ export interface ProjectViewport {
   update(display: RenderDisplay): void; setActive(active: boolean, photo?: PhotoPinTarget): void;
   /** Reserve placement input before Orbit receives pointerdown; independent of gizmo activity. */
   setPinPointerActive?(active: boolean): void;
+  cancelTouch?(): void;
+  copyStill?(target: HTMLCanvasElement): boolean;
   read(): ViewportObservation; camera(intent: ViewCameraIntent): void; retry(): void; dispose(): void;
   navigateCamera?(event:CameraNavigationEvent):boolean;
   revealPin?(display: RenderDisplay, captionId: string, destination: { x: number; y: number }): boolean;

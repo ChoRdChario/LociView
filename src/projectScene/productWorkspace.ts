@@ -1,6 +1,6 @@
 import { displayBlobRef } from '../domain/portableMedia';
 import { createProjectWorkspace } from '../ui/projectScene/projectWorkspace';
-import { localModelEditIssue, type WorkspaceReadingSelection, type WorkspaceSurface, type WorkspaceViewport, type WorkspaceViewportState } from '../ui/projectScene/projectWorkspacePorts';
+import { localModelEditIssue, type WorkspaceReadingSelection, type ProjectWorkspacePorts, type WorkspaceSurface, type WorkspaceViewport, type WorkspaceViewportState } from '../ui/projectScene/projectWorkspacePorts';
 import { projectDisplay, pointInProject, type EditableDisplay } from './viewportModel';
 import type { ViewportFactory,ProjectViewport } from './viewportPorts';
 import type { createValidationModeHost } from './validationModeHost';
@@ -20,7 +20,7 @@ type Host = ReturnType<typeof createValidationModeHost>;
 type Tools = ReturnType<typeof createValidationReceiveControls>;
 /** Validation-only adapter. No synthetic Session or string-map writes enter product UI. */
 export function createProductWorkspace(document: Document, host: Host, factory: ViewportFactory, tools?: Tools, renderCandidate?: ModelCandidateRenderer,
-  navigation?: { captionAutosave?:boolean;utilitiesRoot?:HTMLElement;fileActionsRoot?:HTMLElement;compactFiles?:boolean;smoothDisplay?:boolean;presentation?():{busy:boolean;reason:string}|null;projectNavigationBlocked?():boolean;openProject(): void; resumedLastProject(): boolean; changed(): void; storageEstimate?(): Promise<Readonly<{ usage?: number; quota?: number }>>;localSettings?:{read():string;save(displayName:string):boolean}; initialReading?: WorkspaceReadingSelection; initialSceneId?: string }) {
+  navigation?: { captionAutosave?:boolean;utilitiesRoot?:HTMLElement;fileActionsRoot?:HTMLElement;compactFiles?:boolean;smoothDisplay?:boolean;presentation?():{busy:boolean;reason:string}|null;projectNavigationBlocked?():boolean;openProject(): void; resumedLastProject(): boolean; changed(): void; storageEstimate?(): Promise<Readonly<{ usage?: number; quota?: number }>>;localSettings?:{read():string;save(displayName:string):boolean}; entrySelection?: ProjectWorkspacePorts['entrySelection']; initialReading?: WorkspaceReadingSelection; initialSceneId?: string }) {
   const root = document.createElement('section'), mode = document.createElement('button'), status = document.createElement('p');
   root.className = 'lv-project-shell';
   const utilitiesParent=navigation?.utilitiesRoot?.parentElement;
@@ -196,6 +196,7 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
     captionAutosave: navigation?.captionAutosave,
     ...sources,
     openProject: navigation?.openProject, projectNavigationBlocked: navigation?.projectNavigationBlocked, resumedLastProject: navigation?.resumedLastProject, storageEstimate: navigation?.storageEstimate,
+    entrySelection: navigation?.entrySelection,
     initialReading: navigation?.initialReading,
     initialSceneId: navigation?.initialSceneId,
     localSettings: navigation?.localSettings,
@@ -397,6 +398,8 @@ export function createProductWorkspace(document: Document, host: Host, factory: 
           return !closed && !!rendered && rendered.token === read().token && runtime.revealPin?.(rendered, captionId, destination) === true;
         },
         reservePointer(active) { pointerHeld = active; if (!closed) runtime.setPinPointerActive?.(active || !!state?.windowMoving); },
+        cancelTouch() { if (!closed) runtime.cancelTouch?.(); },
+        copyStill(target) { return !closed && !!runtime.copyStill?.(target); },
         pick(x, y, assetId, directCreation = false) {
           if (closed || !state || state.readOnly || host.authority.readOnly || !state.choosing && !directCreation) return null;
           const before = observation();

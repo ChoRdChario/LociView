@@ -921,6 +921,29 @@ export const sceneViewportFactory = (saved: SavedModelResidentPort, residency?: 
       if(!retained)ensure();
     },
     setPinPointerActive(next) { pinPointerActive = next; syncOrbit(); },
+    cancelTouch() {
+      if (disposed) return;
+      gizmo?.cancelTouch();
+      // Reconnect only on a broken gesture. disconnect clears OrbitControls'
+      // private pointer list and document listeners without replacing the pose.
+      const input = controls?.domElement;
+      if (controls && input instanceof HTMLElement) {
+        detachTouchZoom?.();
+        controls.connect(input);
+        detachTouchZoom = bindTouchZoom(input, controls);
+      }
+      syncOrbit();
+      if (dragging) { dragging = false; observePose(); serial++; cameraMotion(false); }
+    },
+    copyStill(target) {
+      if (!active || disposed || !renderer || !camera || issue || contextLost || isDragging()) return false;
+      const context = target.getContext('2d');
+      if (!context) return false;
+      // WebGL uses a transient drawing buffer. Copy in the same task as the draw.
+      renderFrame();
+      context.drawImage(canvas, 0, 0, target.width, target.height);
+      return !renderer.getContext().isContextLost();
+    },
     pick(target, x, y) {
       if (textureSwap || !active || disposed || !renderer || !camera || issue || contextLost || dragging || navigation || gizmo?.dragging || !display || display.readOnly || display.materialPreview) return null;
       try { if ([...resident.values()].some(s => s.points&&s.asset.visible&&s.points.object.visible)) { const hit = pointPick([target], x, y); reportPickIssue(); return coverageIssue ? null : hit?.position ?? null; }

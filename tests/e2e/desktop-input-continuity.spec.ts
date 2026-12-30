@@ -71,6 +71,19 @@ for (const touch of [false, true]) test(`autosaved text and photos survive file 
       await page.waitForTimeout(550);
       await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
       await expect(proposal).toBeHidden();
+      // No pointerup or capture loss reaches the owner. The last touchend
+      // must cancel, not complete, this hold and unlock the next gesture.
+      await page.evaluate(() => {
+        for (const type of ['pointerup', 'lostpointercapture'])
+          document.addEventListener(type, event => event.stopImmediatePropagation(), { capture: true, once: true });
+      });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await page.waitForTimeout(550);
+      await expect(page.locator('.lv-pin-camera-surface')).toHaveAttribute('data-holding', 'true');
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await expect(page.locator('.lv-pin-camera-surface')).not.toHaveAttribute('data-holding', 'true');
+      await expect(stage).toBeEnabled();
+      await expect(proposal).toBeHidden();
       await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
       await page.waitForTimeout(550);
       await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
@@ -157,6 +170,14 @@ for (const touch of [false, true]) test(`autosaved text and photos survive file 
       await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
       expect(await camera()).toEqual(orientation);
       const dot = (await marker.boundingBox())!;
+      // A drag beginning at a marker must dismiss the hold affordance too.
+      const centre = { x: dot.x + dot.width / 2, y: dot.y + dot.height / 2 };
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [centre] });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...centre, x: centre.x + 18 }] });
+      await expect(page.locator('.lv-pin-camera-surface')).not.toHaveAttribute('data-holding', 'true');
+      await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [centre] });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await expect(pinTask).toBeHidden();
       await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: dot.x + dot.width / 2, y: dot.y + dot.height / 2 }] });
       await page.waitForTimeout(550);
       await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });

@@ -2,7 +2,7 @@ import type { MetadataEdit } from '../../projectMetadata/commands';
 import { chooseStartupScene, memberships } from '../../scene/resolve';
 import type { Issue } from '../../scene/types';
 import { createCaptionListControls } from './captionListControls';
-import { createPinCameraSurface } from './pinCameraSurface';
+import { createPinCameraSurface, watchStageTouches } from './pinCameraSurface';
 import { captionColorKey, captionListPlanIsCurrent, captionTitle, planCaptionList, type CaptionListContext, type CaptionListItem } from './captionListState';
 import { createCaptionDetailControls } from './captionDetailControls';
 import { createCaptionIncludeControls } from './captionIncludeControls';
@@ -346,7 +346,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       clearPin(); selectCaption(captionId, { openWindow: command.kind !== 'addPin' }); feedback = 'ピンの位置を確定しました。';
       queueMicrotask(() => {
         if (disposed || document.activeElement !== focusOrigin && document.activeElement !== document.body) return;
-        if (command.kind === 'addPin' && !mobileLayout?.matches) detail.focusTitle();
+        if (command.kind === 'addPin' && !mobileLayout?.matches) { list.revealSelected(); detail.focusTitle(); }
         else detailHeading.focus?.({ preventScroll: true });
       });
     });
@@ -453,7 +453,12 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       event.preventDefault(); event.stopPropagation(); closeReview();
     }
   });
-  const startup = ports.read().state, preferred = ports.initialSceneId;
+  const startup = ports.read().state, early = ports.initialReading;
+  const hint = !ports.initialSceneId && !early?.captionId && !early?.query && !early?.focus && !early?.firstVisibleId
+    ? ports.entrySelection?.last : undefined;
+  const returning = hint && fieldValue(startup.scenes[hint.sceneId]?.lifecycle)?.state === 'active' &&
+    projectCaptions(ports.read(), hint.sceneId).some(c => c.id === hint.captionId) ? hint : undefined;
+  const preferred = ports.initialSceneId ?? returning?.sceneId;
   let sceneId = (preferred && fieldValue(startup.scenes[preferred]?.lifecycle)?.state === 'active' ? preferred : chooseStartupScene(startup).sceneId) ?? '',
     disposed = false, busy = false, composing = false, feedback = '';
   let mobilePin: { sceneId: string; captionId: string } | null = null;
@@ -463,7 +468,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   let surfaceOpening: { action: PinAction; apply(target: WorkspaceSurface): void } | null = null;
   let surfaceFocus: PinAction | null = null;
   let numericTarget: WorkspaceSurface | null = null, numericKey = '', numericScope = '';
-  let originProposal = false, originNeedsOwner = false;
+  let originProposal: boolean | 'missedHold' = false, originNeedsOwner = false;
   let colorScope: { token: string; sceneId: string } | null = null;
   const addColors = new Map<string, string>(), addColorValue = () => addColors.get(sceneId) ?? '#a08045';
   let parentKey = '', parentScope = '';
@@ -493,7 +498,9 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   let recovery: ReturnType<typeof createProjectRecovery> | undefined;
   let organization: ReturnType<typeof createProjectOrganization> | undefined;
   const provider = () => ports.read();
-  const reading = ports.initialReading?.sceneId === sceneId && ports.initialReading.token === provider().token ? ports.initialReading : undefined;
+  const reading: typeof ports.initialReading = returning
+    ? { ...returning, token: provider().token, firstVisibleId: returning.captionId, query: '', surface: 'list', focus: null }
+    : early?.sceneId === sceneId && early.token === provider().token ? early : undefined;
   if (reading) {
     const captionId = projectCaptions(provider(), sceneId).some(caption => caption.id === reading.captionId) ? reading.captionId : null;
     memories.set(sceneId, { ...emptyMemory(), search: reading.query, selectedCaptionId: captionId });
@@ -1038,7 +1045,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     captionSurface = 'detail';
   }
   function setPin(next: WorkspacePinProposal) { pin = next; originProposal = false; originNeedsOwner = false; numericTarget = null; choosing = false; rawPosition = next.position.map(String);parent.open=false;numericAdd.open=false;addSettings.open=false; }
-  function proposeAtOrigin() {
+  function proposeAtOrigin(missedHold = false) {
     if (pinAction?.kind !== 'add') return;
     const assets = [...candidateAssets()];
     const assetId = pinAction.assetId ?? (assets.length === 1 ? assets[0] : undefined);
@@ -1048,7 +1055,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     }
     originNeedsOwner = false;
     beginSurfaceAction({ ...pinAction, assetId }, target => {
-      setPin({ target, position: [0, 0, 0], captionId: null }); originProposal = true;
+      setPin({ target, position: [0, 0, 0], captionId: null }); originProposal = missedHold ? 'missedHold' : true;
     });
   }
   function clearPin() { originNeedsOwner = false; originProposal = false; compactSurface = 'panel'; gesture = null; gestureGeneration++; pin = null; numericTarget = null; pinAction = null; surfaceOpening = null; surfaceFocus = null; choosing = false; placingCaption = null; rawPosition = ['', '', '']; adjustment.open = false; }
@@ -1135,8 +1142,42 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   // A successful local edit may advance the paused presentation once. The
   // Session still owns all command, persistence and recovery decisions.
   let recordCommit: { from: string; to: string } | undefined;
+  // Import retires the live viewport on compact devices. Retain just one
+  // bounded, disposable frame, never the renderer or a saved image.
+  let still: { scene: string; caption: string; release(): void } | undefined;
+  function releaseStill() { still?.release(); still = undefined; }
+  function keepMediaLocation() {
+    const caption = memory().selectedCaptionId;
+    if (!caption || !stageVisible() || !ports.rasterResources || !viewport.copyStill ||
+        !compactLayout() && !document.defaultView?.matchMedia?.('(pointer: coarse)').matches) return;
+    const seen = viewport.read(), rect = canvas.getBoundingClientRect();
+    if (!seen.ready || seen.sceneId !== sceneId || rect.width < 1 || rect.height < 1) return;
+    releaseStill();
+    const scale = Math.min(1, 640 / Math.max(rect.width, rect.height));
+    const width = Math.ceil(rect.width * scale), height = Math.ceil(rect.height * scale);
+    const image = make('canvas');
+    let lease: { release(): void } | undefined;
+    const release = () => { image.remove(); image.width = image.height = 1; lease?.release(); };
+    try {
+      lease = ports.rasterResources.reserve({ cpuBytes: width * height * 4, gpuBytes: width * height * 4 }, '添付中の位置表示');
+      image.width = width; image.height = height; image.className = 'lv-media-still';
+      image.setAttribute('aria-hidden', 'true');
+      if (!viewport.copyStill(image)) return;
+      const pin = seen.pins.find(p => p.visible && p.id === caption), ctx = image.getContext('2d');
+      if (pin && ctx) {
+        ctx.beginPath(); ctx.arc(pin.x * scale, pin.y * scale, 7, 0, Math.PI * 2);
+        ctx.fillStyle = pin.color || '#fff'; ctx.fill();
+        ctx.lineWidth = 4; ctx.strokeStyle = '#23231f'; ctx.stroke();
+        ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke();
+      }
+      stageDisplay.append(image);
+      still = { scene: sceneId, caption, release };
+    } catch { /* A still is optional and cannot block import. */ }
+    finally { if (!still) release(); }
+  }
   async function perform(action: () => Promise<unknown>, complete: () => void, owner?: EditOwner, after?: () => Promise<void>) {
     if (disposed) return;
+    if (owner === 'media') keepMediaLocation();
     document.defaultView?.clearTimeout(feedbackTimer); passiveFeedback = null; storageFailure=undefined; busy = true;
     feedback = owner === 'attachCreatedTag' ? 'タグを作成しました。記録に付けています。' : '変更を適用しています。';
     const recordToken = owner === 'tag' || owner === 'attachCreatedTag' ||
@@ -1325,7 +1366,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
   }, 'media');
   }
   const modifiedPointer = (event: PointerEvent) => event.altKey || event.ctrlKey || event.metaKey;
-  const invalidateGesture = () => { gesture = null; gestureGeneration++; };
+  function invalidateGesture() { gesture = null; gestureGeneration++; delete cameraSurface.dataset.holding; }
   canvas.addEventListener('pointerdown', event => {
     if (disposed) return;
     const hadMarkerNavigation = markersLayer.cancelNavigationForCanvas();
@@ -1357,6 +1398,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     gesture = { pointerId: event.pointerId, action: pinAction, token: read.token, sceneId, receipt: read.pickToken, x: event.clientX, y: event.clientY,
       left: rect.left, top: rect.top, width: rect.width, height: rect.height, generation: gestureGeneration, shifted: Boolean(event.shiftKey), color: addColorValue(),
       touchStarted: hold ? event.timeStamp : undefined };
+    if (hold) cameraSurface.dataset.holding = 'true';
   }
   canvas.addEventListener('contextmenu', event => { if (gesture?.touchStarted !== undefined) event.preventDefault(); });
   const cancelPointer = (event: PointerEvent) => { if (disposed) return; pressedPointers.delete(event.pointerId); invalidateGesture(); if (!pressedPointers.size) viewport.reservePointer(false); };
@@ -1372,6 +1414,12 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     else if (hold && event.type === 'pointermove') event.stopImmediatePropagation();
   };
   canvas.addEventListener('pointermove', movePointer, true);
+  // Marker taps are completed by the surface's touchend listener. A drag
+  // can cancel that tap without delivering a release to finishPlacement.
+  markers.addEventListener('pointermove', movePointer, true);
+  markers.addEventListener('touchend', event => {
+    if (!event.touches.length && gesture?.touchStarted !== undefined) invalidateGesture();
+  });
   function heldLongEnough(down: NonNullable<typeof gesture>, event: PointerEvent) {
     return down.touchStarted !== undefined && event.pointerType === 'touch' && event.timeStamp - down.touchStarted >= 500;
   }
@@ -1381,7 +1429,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     const down = gesture; movePointer(event); pressedPointers.delete(event.pointerId);
     if (!pressedPointers.size) viewport.reservePointer(false);
     if (!down || down !== gesture || !event.isPrimary || event.button !== 0 || down.pointerId !== event.pointerId || pressedPointers.size || modifiedPointer(event)) { invalidateGesture(); return; }
-    gesture = null;
+    gesture = null; delete cameraSurface.dataset.holding;
     const held = down.touchStarted !== undefined;
     if (held && !heldLongEnough(down, event)) return;
     const propose = () => {
@@ -1397,7 +1445,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
           if (!after.ready || after.dragging || after.token !== down.token || after.pickToken !== down.receipt ||
               provider().token !== down.token || sceneId !== down.sceneId) return;
           if (held && candidateAssets().size > 0) {
-            mobilePin = null; task = 'captions'; prepareAddition(); proposeAtOrigin();
+            mobilePin = null; task = 'captions'; prepareAddition(); proposeAtOrigin(true);
           } else if (!direct && pinAction?.kind === 'add') proposeAtOrigin();
           else { feedback = 'この場所にはピンを置けません。別の場所を選んでください。'; render(); }
           return;
@@ -1417,6 +1465,15 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
     try{return viewport.navigateCamera?.(event)??false;}catch(error){viewportFeedback=(error as Error).message;return false;}
   });
   cameraGizmo.root.append(views.cameraControls);stageDisplay.append(cameraGizmo.root);
+  const stopTouchWatch = watchStageTouches(document, [canvas, markers, ...cameraGizmo.touchTargets], ids => {
+    if (disposed) return;
+    invalidateGesture();
+    for (const id of ids) pressedPointers.delete(id);
+    if (!pressedPointers.size) viewport.reservePointer(false);
+    cameraGizmo.cancelTouch();
+    viewport.cancelTouch?.();
+    render();
+  });
   const cameraNavigationBlocked=()=>disposed||(busy||!!pending)&&!autosave?.saving||windowMoving||ports.otherPending()||composingInput()||pressedPointers.size>0;
   const viewBlocked = () => cameraNavigationBlocked() || viewportDragging();
   function paintLocatePin(pin: WorkspaceViewportPresentation['pins'][number] | undefined, compactRecord: boolean) {
@@ -1480,6 +1537,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         (compact ? compactNavigation : sidebarToolbar).append(taskTabs);
       }
       const p = provider(), blocked = mutationBlock(), selected = memory().selectedCaptionId;
+      if (ports.mode === 'edit' && !ports.readOnly) ports.entrySelection?.remember(sceneId, selected);
       if (hoverSceneId !== sceneId || choosing || mobileLayout?.matches) { hoverSceneId = sceneId; clearLinkedHover(); }
       if (markersLayer.navigatingMatches(p.token, sceneId)) markersLayer.finishNavigation();
       captionPanel.dataset.selected = String(!!selected);
@@ -1523,7 +1581,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       if (fileNameText.textContent !== saved.file.name) fileNameText.textContent = saved.file.name;
       fileNameText.hidden = !saved.file.name; fileNameText.title = saved.file.name;
       const nextGestureContext = JSON.stringify([p.token, sceneId, ports.readOnly, ports.imageScope(), ports.otherPending(), models?.hidden(), memory().pinColors]);
-      if (gestureContext !== nextGestureContext) { gestureContext = nextGestureContext; gesture = null; gestureGeneration++; }
+      if (gestureContext !== nextGestureContext) { gestureContext = nextGestureContext; invalidateGesture(); }
       const operationStatus=ports.status();
       const localTagSave = readingDuringTagSave() && operationStatus.kind !== 'failed';
       status.dataset.busy = String(busy);
@@ -1538,7 +1596,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       // The detail is visually primary during apply; its inert parent cannot own live announcements.
       status.dataset.captionApplying = String(busy && !!applyingCaption && ports.status().kind !== 'failed');
       status.dataset.passive = String(!busy && !pending && ports.status().kind === 'idle' && feedback === passiveFeedback);
-      retry.hidden = !pending; retry.disabled = busy || ports.readOnly || ports.otherPending() || ports.status().retryable === false;
+      retry.hidden = !pending || busy; retry.disabled = busy || ports.readOnly || ports.otherPending() || ports.status().retryable === false;
       if (autosave?.saving || localTagSave) retry.hidden = true;
       retry.textContent = pending?.owner === 'attachCreatedTag' ? 'タグの付与を再試行' :
         autosave && (pending?.owner === 'caption' || pending?.owner === 'media') ? '保存を再試行' : '更新を再試行';
@@ -1595,6 +1653,10 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         sceneId, sourceToken: p.token } : null,
       !!mobileLayout?.matches && compactSurface === 'stage' && document.hidden !== true && !positionInput());
       addPin.disabled = (!!blocked || dirty()) && !canFlushCaption() || !sceneId;
+      const moveParent = mobileDetail ? captionNavigation : recordTools;
+      if (movePin.parentElement !== moveParent) moveParent.insertBefore(movePin, mobileDetail ? windowTarget : addSettings);
+      if (mobileDetail && mediaLabel.parentElement !== captionSubject) captionSubject.append(mediaLabel);
+      if (!mobileDetail && mediaLabel.parentElement !== media) media.insertBefore(mediaLabel, cancelMedia);
       movePin.disabled = !!blocked || dirty() || !selected;movePin.hidden=!selected;
       excludeSelected.hidden = !selected; excludeSelected.disabled = !!blocked || dirty();
       movePin.textContent = selected && fieldValue(sceneMembers(p, sceneId).anchors.get(selected))?.kind === 'unplaced' ? 'ピンを配置' : '位置を調整';
@@ -1638,7 +1700,9 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         !addSurface.hidden ? (pinAction?.kind === 'add' ? '場所を選ぶとモデルの原点に仮置きします。表面に置くにはピン配置用モデルを選んでください。' : '表面に置くにはピン配置用モデルを選んでください。') :
         !chosen && !placementLabel.hidden && shapes.includes('gs') ? (shapes.every(shape => shape === 'gs') ? '記録するモデルを選んでください。' : 'モデル上で場所を選んでください。GSに置く場合は先にモデルを選びます。') :
         onlyPoints ? 'ピンを置きたい点を選んでください。' : 'モデル上で、ピンを置きたい場所を選んでください。';
-      pinStatus.textContent = [pinAction && !pinCurrent() ? '対象が更新されています。取り消して選び直してください。' : surfaceOpening ? 'モデルを準備しています。準備後に位置を表示します。' : choosing ? locationHint : pin ? originProposal ? 'モデルの原点に仮置きしました。矢印で位置を調整できます。' : '矢印でピンの位置を調整できます。' : numericTarget ? 'X・Y・Zを入力してください。' : '',
+      const placementHelp = originProposal === 'missedHold' ? '表面を特定できず、原点に仮置きしました。矢印で位置を調整できます。' :
+        originProposal ? 'モデルの原点に仮置きしました。矢印で位置を調整できます。' : '矢印でピンの位置を調整できます。';
+      pinStatus.textContent = [pinAction && busy && pending ? 'ピンの位置を確定しています。' : pinAction && !pinCurrent() ? '対象が更新されています。取り消して選び直してください。' : surfaceOpening ? 'モデルを準備しています。準備後に位置を表示します。' : choosing ? locationHint : pin ? placementHelp : numericTarget ? 'X・Y・Zを入力してください。' : '',
         choosing ? viewport.read().placementNotice : null,
         pinAction?.kind === 'reparent' && count?.kind === 'value' && count.value > 1 ? (p.semanticProfile === 'map2' ? 'ピンの位置はこのシーンだけで変わります。' : `${count.value}シーンに反映されます。変更先モデルがないシーンでは一覧のみになります。`) : ''].filter(Boolean).join(' ');
       coordinateInputs.forEach((input, i) => { input.disabled = !!blocked || !pinCurrent(); if (!composing) input.value = rawPosition[i]!; });
@@ -1726,8 +1790,11 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
       viewportFailureDetails.render([...new Set(viewportFailure.map(error => error.diagnostic).filter(Boolean))].join('\n') || undefined);
       const preparingPin = pinReturn && pinReturn.token === p.token && pinReturn.sceneId === sceneId && pinReturn.captionId === selected && !seen.ready;
       const loadingText = preparingPin ? '選んだ部位を3Dに表示しています。' : seen.loading ? '3Dを準備しています。' : '';
-      const viewportMessage = [mediaWork.active ? '画像のため3Dを休止しています。' : '', ...new Set(viewportFailure.map(error => error.message)), seen.notice,
-        !mediaWork.active && !viewportFailure.length && loadingText, resolved?.kind !== 'ready' && 'シーンを選択し、表示状態を確認してください。'].filter(Boolean).join(' ');
+      if (still && (document.hidden || !stageVisible() || still.scene !== sceneId || still.caption !== selected ||
+          viewportFailure.length || !mediaWork.active && !(busy && pending?.owner === 'media') && (seen.ready || !seen.loading))) releaseStill();
+      const viewportMessage = [still ? mediaWork.active ? '写真を追加中・静止画' : '3Dに戻しています・静止画' : mediaWork.active ? '画像のため3Dを休止しています。' : '',
+        ...new Set(viewportFailure.map(error => error.message)), !still && seen.notice,
+        !still && !mediaWork.active && !viewportFailure.length && loadingText, resolved?.kind !== 'ready' && 'シーンを選択し、表示状態を確認してください。'].filter(Boolean).join(' ');
       if (viewportStatus.textContent !== viewportMessage) viewportStatus.textContent = viewportMessage;
       viewportStatus.hidden = !viewportMessage;
       if (drawingNotice.textContent !== (seen.drawingNotice ?? '')) drawingNotice.textContent = seen.drawingNotice ?? '';
@@ -1813,7 +1880,7 @@ export function createProjectWorkspace(document: Document, ports: ProjectWorkspa
         root.removeEventListener('pointerdown', cancelPinReturn, true); root.removeEventListener('keydown', cancelPinReturn, true); root.removeEventListener('wheel', cancelPinReturn, true);
         sheets.dispose(); helpPanel.dispose();document.defaultView?.clearTimeout(feedbackTimer);document.defaultView?.removeEventListener('resize',renderResponsive);mobileLayout?.removeEventListener?.('change',renderResponsive);
       });
-      for (const stop of [clearLinkedHover, () => markersLayer.dispose(), () => cameraGizmo.dispose(), stopHelp, () => stopPresentation?.(), cancelObservation]) attempt(stop);
+      for (const stop of [stopTouchWatch, releaseStill, clearLinkedHover, () => markersLayer.dispose(), () => cameraGizmo.dispose(), stopHelp, () => stopPresentation?.(), cancelObservation]) attempt(stop);
       overlayBaseline=undefined;selectedMedia=null;pickerScope=null;gesture=null;gestureGeneration++;pressedPointers.clear();attempt(() => viewport.reservePointer(false));
       for (const stop of [() => recovery?.dispose(), () => organization?.dispose(), () => windows.dispose(), () => mobilePinCallout.dispose(), () => mediaManager?.dispose(), () => list.dispose(), () => inclusion.dispose(), () => detail.dispose()]) attempt(stop);
       for (const panel of panels.values()) attempt(() => panel.dispose());

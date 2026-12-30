@@ -114,7 +114,27 @@ export async function createValidationBrowserWorkspace(document: Document, compo
   const departure = composition.smoothDisplay ? new AbortController() : undefined;
   const viewportFor = (resident: Parameters<typeof sceneViewportFactory>[0]) =>
     sceneViewportFactory(resident, composition.residency, undefined, composition.smoothDisplay, departure?.signal);
-  const workspace = createValidationWorkspace(document, { ...options,offline:composition.offline,smoothDisplay:!!composition.smoothDisplay,progressivePresentation:composition.progressivePresentation,initialFiles:composition.initialFiles,sampleFiles:composition.sampleFiles,openLegacy:composition.openLegacy,mountEditor:composition.mountEditor,introduction:composition.introduction,lastProject: uiState.lastProject,
+  const mountEditor: MountedEditorFactory = (host, factory, tools, candidate, navigation) => {
+    const url = new URL(location.href), id = url.searchParams.get('run');
+    if (!id) return composition.mountEditor(host, factory, tools, candidate, navigation);
+    return composition.mountEditor(host, factory, tools, candidate, { ...navigation, entrySelection: {
+      get last() {
+        const hint = history.state?.record;
+        return host.mode?.current === 'edit' && hint?.run === id && typeof hint.sceneId === 'string' && typeof hint.captionId === 'string'
+          ? { sceneId: hint.sceneId, captionId: hint.captionId } : undefined;
+      },
+      remember(sceneId, captionId) {
+        try {
+          const previous = history.state?.record;
+          if (host.mode?.current !== 'edit' || (!captionId ? !previous :
+              previous?.run === id && previous.sceneId === sceneId && previous.captionId === captionId)) return;
+          if (new URL(location.href).searchParams.get('run') === id)
+            history.replaceState(captionId ? { record: { run: id, sceneId, captionId } } : null, '');
+        } catch { /* An unavailable history hint must not affect editing. */ }
+      },
+    } });
+  };
+  const workspace = createValidationWorkspace(document, { ...options,offline:composition.offline,smoothDisplay:!!composition.smoothDisplay,progressivePresentation:composition.progressivePresentation,initialFiles:composition.initialFiles,sampleFiles:composition.sampleFiles,openLegacy:composition.openLegacy,mountEditor,introduction:composition.introduction,lastProject: uiState.lastProject,
     reviewTextureJpeg: rasterDecoders?.reviewTextureJpeg,
     storageEstimate: typeof navigator.storage?.estimate === 'function' ? () => navigator.storage.estimate() : undefined, localSettings: uiState.localSettings,
     list: (reading,onlyRun) => measureValidation(timing, 'catalog.total', () => listValidationProjects(options, storage, composition.progressivePresentation ? reading : undefined,onlyRun)),
@@ -169,7 +189,8 @@ export async function createValidationBrowserWorkspace(document: Document, compo
       const url = new URL(location.href); url.searchParams.delete('create');
       if (id) url.searchParams.set('run', id); else url.searchParams.delete('run');
       if (id && mode === 'view') url.searchParams.set('access', 'view'); else url.searchParams.delete('access');
-      history.replaceState(null, '', url);
+      const keep = id && mode !== 'view' && history.state?.record?.run === id;
+      history.replaceState(keep ? history.state : null, '', url);
     },
   }, run, new URL(location.href).searchParams.get('access') === 'view' ? 'view' : 'edit');
   const dispose = createValidationBrowserDisposal({departure,detach(){window.removeEventListener('pagehide',dispose);document.removeEventListener('lociview-timing-snapshot',snapshot);},workspace:()=>workspace.dispose(),raster:()=>raster?.dispose()});
